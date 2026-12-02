@@ -135,6 +135,20 @@ class User(Base):
     application_inbox_digests: Mapped[list[ApplicationInboxDigest]] = relationship(back_populates="user",
                                                                                    passive_deletes=True)
 
+    outreach_countries: Mapped[list[OutreachCountry]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_companies: Mapped[list[OutreachCompany]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_sponsor_evidence: Mapped[list[OutreachSponsorEvidence]] = relationship(back_populates="user",
+                                                                                    passive_deletes=True)
+    outreach_sponsor_register_entries: Mapped[list[OutreachSponsorRegisterEntry]] = relationship(
+        back_populates="user", passive_deletes=True)
+    outreach_rounds: Mapped[list[OutreachRound]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_recruiters: Mapped[list[OutreachRecruiter]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_invites: Mapped[list[OutreachInvite]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_messages: Mapped[list[OutreachMessage]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_searches: Mapped[list[OutreachSearch]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_pauses: Mapped[list[OutreachPause]] = relationship(back_populates="user", passive_deletes=True)
+    outreach_events: Mapped[list[OutreachEvent]] = relationship(back_populates="user", passive_deletes=True)
+
 
 class UserSession(Base):
     """A signed-in browser. Only the SHA-256 of the cookie token is stored."""
@@ -3254,6 +3268,326 @@ class RagIndexEntry(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     run_now_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+# ───────────── Recruiter outreach (app.services.outreach) ─────────────
+# Job Hunt OS plans and remembers LinkedIn recruiter outreach; Claude, in the person's own browser, does every LinkedIn
+# action and records the result back here. Nothing in these tables is a LinkedIn credential, cookie or session, and
+# Job Hunt OS never makes a request to linkedin.com. Every status change goes through app.services.outreach.events,
+# which also writes an outreach_events row.
+
+OUTREACH_COMPANY_STATUSES = ("candidate", "active", "dropped")
+OUTREACH_EVIDENCE_KINDS = ("register", "job_listing", "curated_list", "careers_page", "other")
+OUTREACH_CONFIDENCES = ("high", "medium", "low")
+OUTREACH_RECRUITER_SOURCES = ("claude_browser", "apify", "import")
+# The person-facing status of a recruiter, in the tracker's own words: Not contacted → Invited → Accepted → Messaged →
+# Replied, or Skip. Only app.services.outreach.events moves it.
+OUTREACH_STAGES = ("not_contacted", "invited", "accepted", "messaged", "replied", "skip")
+OUTREACH_OUTCOMES = ("replied", "interview", "not_hiring", "no_sponsorship", "withdrawn", "ignored", "other")
+OUTREACH_INVITE_STATUSES = ("queued", "in_progress", "sent", "skipped_email_required", "skipped_already_pending",
+                            "skipped_name_mismatch", "failed", "limit_hit", "uncertain", "cancelled")
+# One live invite per recruiter: an invite that is waiting, being sent, sent, or might have been sent.
+LIVE_OUTREACH_INVITE_STATUSES = ("queued", "in_progress", "sent", "uncertain")
+OUTREACH_MESSAGE_KINDS = ("followup", "reply_in", "reply_out")
+OUTREACH_MESSAGE_STATUSES = ("draft", "approved", "sent", "skipped", "received")
+OUTREACH_ACTORS = ("claude", "user", "scheduler", "import")
+OUTREACH_SEARCH_SOURCES = ("claude_browser", "apify")
+
+
+class OutreachCountry(Base):
+    """A target market and its visa wording ("highly skilled migrant visa", "EU Blue Card")."""
+
+    __tablename__ = "outreach_countries"
+    __table_args__ = (UniqueConstraint("user_id", "code", name="uq_outreach_countries_user_code"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_countries")
+    user: Mapped[User] = relationship(back_populates="outreach_countries")
+    code: Mapped[str] = mapped_column(String(8))
+    name: Mapped[str] = mapped_column(String(80))
+    visa_label: Mapped[str] = mapped_column(String(120), default="")
+    visa_short: Mapped[str] = mapped_column(String(60), default="")
+    linkedin_geo_urn: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # Which official sponsor register answers "who sponsors here?" (app.services.outreach.registers); None: none.
+    register_kind: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    sponsor_source: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachCompany(Base):
+    __tablename__ = "outreach_companies"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name_key", "country", name="uq_outreach_companies_user_name_country"),
+        CheckConstraint(f"status IN ({_values(OUTREACH_COMPANY_STATUSES)})", name="ck_outreach_companies_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_companies")
+    user: Mapped[User] = relationship(back_populates="outreach_companies")
+    name: Mapped[str] = mapped_column(String(200))
+    # app.services.outreach.company_names.name_key: lower case, legal suffixes ("B.V.", "GmbH") removed.
+    name_key: Mapped[str] = mapped_column(String(200))
+    aliases: Mapped[list[str]] = mapped_column(JSON, default=list)
+    country: Mapped[str] = mapped_column(String(8))
+    city: Mapped[str] = mapped_column(String(120), default="")
+    linkedin_company_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    careers_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Over 1,000 staff lets the ranking take a fourth recruiter; None is unknown.
+    large: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="candidate")
+    drop_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachSponsorEvidence(Base):
+    """Why a company is believed to sponsor visas. No source URL means no evidence."""
+
+    __tablename__ = "outreach_sponsor_evidence"
+    __table_args__ = (
+        UniqueConstraint("company_id", "kind", "source_url", name="uq_outreach_sponsor_evidence_source"),
+        CheckConstraint(f"kind IN ({_values(OUTREACH_EVIDENCE_KINDS)})", name="ck_outreach_sponsor_evidence_kind"),
+        CheckConstraint(f"confidence IN ({_values(OUTREACH_CONFIDENCES)})",
+                        name="ck_outreach_sponsor_evidence_confidence"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_sponsor_evidence")
+    user: Mapped[User] = relationship(back_populates="outreach_sponsor_evidence")
+    company_id: Mapped[int] = mapped_column(
+        ForeignKey("outreach_companies.id", ondelete="CASCADE", name="fk_outreach_sponsor_evidence_company_id"),
+        index=True)
+    company: Mapped[OutreachCompany] = relationship()
+    kind: Mapped[str] = mapped_column(String(20))
+    detail: Mapped[str] = mapped_column(String(1000), default="")
+    source_url: Mapped[str] = mapped_column(String(500))
+    registered_name: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    confidence: Mapped[str] = mapped_column(String(10))
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachSponsorRegisterEntry(Base):
+    """A local copy of one line of an official sponsor register (NL: the IND public register, work section)."""
+
+    __tablename__ = "outreach_sponsor_register_entries"
+    __table_args__ = (
+        UniqueConstraint("user_id", "country", "name_key", name="uq_outreach_sponsor_register_entries_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_sponsor_register_entries")
+    user: Mapped[User] = relationship(back_populates="outreach_sponsor_register_entries")
+    country: Mapped[str] = mapped_column(String(8))
+    registered_name: Mapped[str] = mapped_column(String(300))
+    name_key: Mapped[str] = mapped_column(String(300))
+    registration_number: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachRound(Base):
+    """A batch of companies and invites ("NL & DE — 30 Nov"). Nothing in it is sent until it is approved."""
+
+    __tablename__ = "outreach_rounds"
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_outreach_rounds_user_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_rounds")
+    user: Mapped[User] = relationship(back_populates="outreach_rounds")
+    name: Mapped[str] = mapped_column(String(160))
+    countries: Mapped[list[str]] = mapped_column(JSON, default=list)
+    role_focus: Mapped[str] = mapped_column(String(300), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachRecruiter(Base):
+    """An in-house recruiter. The LinkedIn slug is the identity: never a second row for the same slug.
+
+    A row imported without a profile link has no slug yet (`needs_slug`) and is matched on name + company."""
+
+    __tablename__ = "outreach_recruiters"
+    __table_args__ = (
+        Index("uq_outreach_recruiters_user_slug", "user_id", "linkedin_slug", unique=True,
+              postgresql_where=text("linkedin_slug IS NOT NULL"), sqlite_where=text("linkedin_slug IS NOT NULL")),
+        Index("ix_outreach_recruiters_user_name", "user_id", "name_key"),
+        CheckConstraint(f"stage IN ({_values(OUTREACH_STAGES)})", name="ck_outreach_recruiters_stage"),
+        CheckConstraint(f"source IN ({_values(OUTREACH_RECRUITER_SOURCES)})", name="ck_outreach_recruiters_source"),
+        CheckConstraint(f"outcome IS NULL OR outcome IN ({_values(OUTREACH_OUTCOMES)})",
+                        name="ck_outreach_recruiters_outcome"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_recruiters")
+    user: Mapped[User] = relationship(back_populates="outreach_recruiters")
+    company_id: Mapped[int | None] = mapped_column(
+        ForeignKey("outreach_companies.id", ondelete="SET NULL", name="fk_outreach_recruiters_company_id"),
+        nullable=True, index=True)
+    company: Mapped[OutreachCompany | None] = relationship()
+    full_name: Mapped[str] = mapped_column(String(200))
+    first_name: Mapped[str] = mapped_column(String(100), default="")
+    # Lower-cased full name, for matching imported rows that carry no profile link.
+    name_key: Mapped[str] = mapped_column(String(200), default="")
+    linkedin_slug: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    needs_slug: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    profile_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Text read from LinkedIn: plain text, data only (app.services.outreach.text.plain).
+    headline: Mapped[str] = mapped_column(String(500), default="")
+    current_line: Mapped[str] = mapped_column(String(500), default="")
+    location: Mapped[str] = mapped_column(String(200), default="")
+    region: Mapped[str] = mapped_column(String(80), default="")
+    connection_degree: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    relevance_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    relevance_reasons: Mapped[list[str]] = mapped_column(JSON, default=list)
+    selected: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    stage: Mapped[str] = mapped_column(String(20), default="not_contacted")
+    skip_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("jobs.id", ondelete="SET NULL", name="fk_outreach_recruiters_job_id"), nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    source: Mapped[str] = mapped_column(String(20), default="claude_browser")
+    # Where the tracker import found this person (`tab:row`), so a re-import changes nothing.
+    import_keys: Mapped[list[str]] = mapped_column(JSON, default=list)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachInvite(Base):
+    """One LinkedIn connection request. Claude sends it; this row is the plan, the lease and the result.
+
+    An invite is handed out under a lease (`in_progress`); a lease that runs out without a result becomes `uncertain`
+    and is never handed out again, because the click may have happened."""
+
+    __tablename__ = "outreach_invites"
+    __table_args__ = (
+        Index("uq_outreach_invites_live", "user_id", "recruiter_id", unique=True,
+              postgresql_where=text(f"status IN ({_values(LIVE_OUTREACH_INVITE_STATUSES)})"),
+              sqlite_where=text(f"status IN ({_values(LIVE_OUTREACH_INVITE_STATUSES)})")),
+        Index("ix_outreach_invites_user_status", "user_id", "status"),
+        CheckConstraint(f"status IN ({_values(OUTREACH_INVITE_STATUSES)})", name="ck_outreach_invites_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_invites")
+    user: Mapped[User] = relationship(back_populates="outreach_invites")
+    recruiter_id: Mapped[int] = mapped_column(
+        ForeignKey("outreach_recruiters.id", ondelete="CASCADE", name="fk_outreach_invites_recruiter_id"), index=True)
+    recruiter: Mapped[OutreachRecruiter] = relationship()
+    round_id: Mapped[int | None] = mapped_column(
+        ForeignKey("outreach_rounds.id", ondelete="SET NULL", name="fk_outreach_invites_round_id"),
+        nullable=True, index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    note_text: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    with_note: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    approved: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    status: Mapped[str] = mapped_column(String(30), default="queued")
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # When the person confirmed the dialog shows the expected name and asks for no email.
+    target_confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachMessage(Base):
+    """A follow-up to a recruiter who accepted, or a reply. Only an approved draft can be marked sent."""
+
+    __tablename__ = "outreach_messages"
+    __table_args__ = (
+        Index("ix_outreach_messages_user_status", "user_id", "status"),
+        CheckConstraint(f"kind IN ({_values(OUTREACH_MESSAGE_KINDS)})", name="ck_outreach_messages_kind"),
+        CheckConstraint(f"status IN ({_values(OUTREACH_MESSAGE_STATUSES)})", name="ck_outreach_messages_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_messages")
+    user: Mapped[User] = relationship(back_populates="outreach_messages")
+    recruiter_id: Mapped[int] = mapped_column(
+        ForeignKey("outreach_recruiters.id", ondelete="CASCADE", name="fk_outreach_messages_recruiter_id"),
+        index=True)
+    recruiter: Mapped[OutreachRecruiter] = relationship()
+    kind: Mapped[str] = mapped_column(String(20))
+    body: Mapped[str] = mapped_column(Text, default="")
+    job_ids: Mapped[list[int]] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachSearch(Base):
+    """One LinkedIn people search, counted against the monthly search budget."""
+
+    __tablename__ = "outreach_searches"
+    __table_args__ = (
+        Index("ix_outreach_searches_user_at", "user_id", "searched_at"),
+        CheckConstraint(f"source IN ({_values(OUTREACH_SEARCH_SOURCES)})", name="ck_outreach_searches_source"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_searches")
+    user: Mapped[User] = relationship(back_populates="outreach_searches")
+    company_id: Mapped[int | None] = mapped_column(
+        ForeignKey("outreach_companies.id", ondelete="SET NULL", name="fk_outreach_searches_company_id"),
+        nullable=True, index=True)
+    query: Mapped[str] = mapped_column(String(300))
+    # Hash of the submitted results page: the same page submitted twice counts once.
+    page_hash: Mapped[str] = mapped_column(String(64))
+    result_count: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str] = mapped_column(String(20), default="claude_browser")
+    searched_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachPause(Base):
+    """LinkedIn said a limit was hit: every invite queue waits until `until` (the next weekly reset)."""
+
+    __tablename__ = "outreach_pauses"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_pauses")
+    user: Mapped[User] = relationship(back_populates="outreach_pauses")
+    until: Mapped[datetime] = mapped_column(DateTime)
+    reason: Mapped[str] = mapped_column(String(300), default="")
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+
+class OutreachEvent(Base):
+    """Append-only history of every outreach status change. `detail` holds codes and ids, never message text."""
+
+    __tablename__ = "outreach_events"
+    __table_args__ = (
+        Index("ix_outreach_events_entity", "user_id", "entity", "entity_id"),
+        CheckConstraint(f"actor IN ({_values(OUTREACH_ACTORS)})", name="ck_outreach_events_actor"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("outreach_events")
+    user: Mapped[User] = relationship(back_populates="outreach_events")
+    entity: Mapped[str] = mapped_column(String(20))
+    entity_id: Mapped[int] = mapped_column(Integer)
+    from_status: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    to_status: Mapped[str] = mapped_column(String(30))
+    actor: Mapped[str] = mapped_column(String(20))
+    at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 

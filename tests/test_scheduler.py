@@ -59,7 +59,7 @@ def test_app_scheduler_has_every_job_configured_from_settings():
     assert list(scheduler.specs) == ["hunter", "apify_sync", "ranking", "domain_classifier", "jd_parsing", "resume_parse", "jd_recovery",
                                      "listing_check",
                                      "compensation", "job_insights", "auto_tailor",
-                                     "applications", "followups", "inbox", "analytics", "ai_optimization",
+                                     "applications", "followups", "outreach_weekly_check", "inbox", "analytics", "ai_optimization",
                                      "litellm_telemetry", "model_health", "agent_graphs", "qualification", "preparation",
                                      "application_execution", "rag_index",
                                      "cleanup"]

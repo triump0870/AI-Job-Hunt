@@ -38,7 +38,9 @@ from app.models import (AgentEffect, ApplicationClaim, ApplicationClaimKey, Appl
                         ResumeExtractionFeedback, ResumeParseTask, ResumeVariant,
                         ResumeVersion, SavedSearch,
                         SearchProfile,
-                        SearchRun, TailorTask, WorkflowTransition)
+                        SearchRun, TailorTask, WorkflowTransition, OutreachCompany, OutreachCountry, OutreachEvent,
+                        OutreachInvite, OutreachMessage, OutreachPause, OutreachRecruiter, OutreachRound,
+                        OutreachSearch, OutreachSponsorEvidence, OutreachSponsorRegisterEntry)
 
 OWNED_MODELS = (CandidateProfile, AppSetting, ResumeDocument, KnowledgeAnswer, Evidence, Job, SearchRun, SearchProfile,
                 SavedSearch, ProviderCooldown, ProviderRateWindow, Application, ResumeVariant, WorkflowTransition, ApplicationEvent, FollowUp, TailorTask, ResumeVersion,
@@ -52,7 +54,9 @@ OWNED_MODELS = (CandidateProfile, AppSetting, ResumeDocument, KnowledgeAnswer, E
                 AgentThread, AgentEffect, EvidenceResumeLink, RagIndexVersion, RagIndexEntry, JobQualificationTask,
                 JobPreparationTask, ApprovedPacket, ApplicationClaim, ApplicationClaimKey, ApplicationExecutionTask,
                 ApplicationExecutionAttempt, SubmissionIntent, AtsRoute, AtsCredential, AtsSession, ResumeParseTask,
-                ResumeExtraction, ResumeExtractionFeedback)
+                ResumeExtraction, ResumeExtractionFeedback, OutreachCountry, OutreachCompany, OutreachSponsorEvidence,
+                OutreachSponsorRegisterEntry, OutreachRound, OutreachRecruiter, OutreachInvite, OutreachMessage,
+                OutreachSearch, OutreachPause, OutreachEvent)
 # Rows that inherit their owner from a parent row: model -> (relationship, foreign key, parent model).
 INHERITED_OWNER = {
     Application: ("job", "job_id", Job),

@@ -38,6 +38,7 @@ from app.application_inbox_api import router as application_inbox_router
 from app.auth import PASSWORD_MIN_LENGTH, CurrentUser, current_user, get_user_db
 from app.auth import router as auth_router
 from app.automation_api import router as automation_router
+from app.outreach_api import router as outreach_router
 from app.db import engine
 from app.db_migrations import run_migrations
 from app.discovery_api import router as discovery_router
@@ -199,6 +200,7 @@ app.include_router(setup_guide_router)
 app.include_router(agents_router)
 app.include_router(rag_router)
 app.include_router(automation_router)
+app.include_router(outreach_router)
 
 # Reachable without signing in. Cron and admin routes are protected by their own secrets.
 PUBLIC_PATHS = {"/health", "/login", "/signup", "/api/auth/login", "/api/auth/signup", "/api/auth/logout"}
