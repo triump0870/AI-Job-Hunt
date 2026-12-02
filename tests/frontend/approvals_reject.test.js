@@ -46,7 +46,7 @@ beforeEach(() => {
   }
   context.fetch = fetchMock; context.confirm = confirm;
   ui.S.forms = {}; ui.S.busy = {}; ui.S.screen = 'approvals'; ui.S.approvalJob = 7; ui.S.rejecting = null;
-  ui.S.overriding = null; ui.S.kitJob = null; ui.D.kit = null;
+  ui.S.overriding = null; ui.S.kitJob = null; ui.D.kit = null; clearTimeout(ui.S.pendingApprove?.timer); ui.S.pendingApprove = null;
   ui.S.pf = { tailor: { q: '', min_fit: 0, min_review: 0, board: 'all', status: 'all', sort: 'default' },
               approvals: { q: '', min_fit: 0, min_review: 0, board: 'all', status: 'all', sort: 'default' } };
   Object.assign(ui.D, {
@@ -66,16 +66,17 @@ describe('reviewer notes on Approvals', () => {
     return view().querySelector('#approval-review');
   };
 
-  it('shows the score and puts concerns ahead of strengths, blockers first', () => {
+  it('shows the score, leads with what holds up, then packet issues and job gaps', () => {
     const section = show({ reviewer_score: 45, review: [
       { tone: 'good', text: 'Strong Python backend' },
       { tone: 'warn', text: 'No Salesforce experience' },
       { tone: 'bad', text: 'Cites evidence that does not exist' }] });
     expect(section.textContent).toContain('45 / 100');
-    expect(section.textContent).toContain('TO WEIGH BEFORE APPROVING · 2');
+    expect(section.textContent).toContain('FIX BEFORE SENDING · 1');
+    expect(section.textContent).toContain("JOB REQUIREMENTS THE RESUME DOESN'T SHOW · 1");
     expect(section.textContent).toContain('WHAT HOLDS UP · 1');
     expect([...section.querySelectorAll('.pretty')].map(n => n.textContent)).toEqual(
-      ['Cites evidence that does not exist', 'No Salesforce experience', 'Strong Python backend']);
+      ['Strong Python backend', 'Cites evidence that does not exist', 'No Salesforce experience']);
   });
 
   it('treats a note as text, not markup', () => {
@@ -96,11 +97,44 @@ describe('reviewer notes on Approvals', () => {
   });
 });
 
+describe("this job's application questions on Approvals", () => {
+  const show = answers => { ui.D.approval = approval({ answers }); ui.render(); return view().textContent; };
+
+  it('says the questions are not known yet instead of listing other jobs\' answers', () => {
+    expect(show({ items: [], known: false })).toContain("This job's application questions aren't known yet");
+    expect(show([])).toContain("This job's application questions aren't known yet");
+  });
+
+  it('flags an answer written for another job and one that needs the person', () => {
+    const text = show({ known: true, items: [
+      { question: 'Why do you want to work here?', answer: 'I like it', state: 'other_job', origin: 'form',
+        label: 'Written for another job — check it fits' },
+      { question: 'Notice period?', answer: null, state: 'needs_input', origin: 'predicted', label: 'Needs your answer' }] });
+    expect(text).toContain('other job');
+    expect(text).toContain('Written for another job — check it fits');
+    expect(text).toContain('needs you');
+    expect(text).toContain('likely asked');
+  });
+});
+
+describe('the Approvals queue header and rows', () => {
+  it('counts what is left to decide and labels both scores', () => {
+    ui.D.approvals = [{ ...job(), reviewer_score: 45, age: 'tailored 3d ago', waiting: true, to_decide: true },
+                      { ...job({ id: 8, fit: 70 }), reviewer_score: 80, age: 'sent back', waiting: false, to_decide: true }];
+    ui.render();
+    const text = view().textContent;
+    expect(text).toContain('Queue · 2 to decide');
+    expect(view().querySelector('.appr-qhead [title="1 new · 1 sent back"]')).not.toBeNull();
+    expect(text).toContain('rev 45');
+    expect(text).toContain('fit 92');
+  });
+});
+
 describe('rejecting a job from Approvals', () => {
   it('offers Reject beside the other decisions', () => {
     const actions = [...view().querySelectorAll('[data-act]')].map(b => b.dataset.act);
     // This packet scored below the minimum, so the approve button routes through the override panel.
-    expect(actions).toEqual(expect.arrayContaining(['reject-open', 'revise', 'approve-override-open']));
+    expect(actions).toEqual(expect.arrayContaining(['reject-open', 'revise-open', 'approve-override-open']));
     expect(view().querySelector('[data-act="reject-open"]').textContent).toBe('Reject');
     expect(view().textContent).not.toContain('Reject this job?');
   });
@@ -169,7 +203,10 @@ describe('rejecting a job from Approvals', () => {
     expect(panel).toContain('your minimum does not change');
     expect(view().querySelector('a[href="#workers/settings"]').textContent).toBe('Change my minimum');
 
-    await ui.A.approve({ dataset: { id: '7', override: '1' } });
+    ui.A.approve({ dataset: { id: '7', override: '1' } });
+    expect(fetchMock.mock.calls.some(([u]) => u.endsWith('/approve'))).toBe(false);  // counting down: Undo still possible
+    expect(document.querySelector('.undo-bar').textContent).toContain('Undo');
+    await ui.A['approve-now']();
     const [url, options] = fetchMock.mock.calls.find(([u]) => u.endsWith('/approve'));
     expect(url).toBe('/api/jobs/7/approve');
     expect(JSON.parse(options.body).override).toBe(true);
@@ -182,9 +219,19 @@ describe('rejecting a job from Approvals', () => {
     expect(view().querySelector('[data-act="approve"]').textContent).toBe('Approve → apply kit');
     expect(view().querySelector('[data-act="approve-override-open"]')).toBeNull();
 
-    await ui.A.approve({ dataset: { id: '7' } });
+    ui.A.approve({ dataset: { id: '7' } });
+    await ui.A['approve-now']();
     const [, options] = fetchMock.mock.calls.find(([u]) => u.endsWith('/approve'));
     expect(JSON.parse(options.body)).toEqual({ override: false, note: '' });
+  });
+
+  it('cancels an approval that is still counting down, without telling the server anything', () => {
+    ui.D.approval = approval({ resume: { markdown: '# Rohan', reviewer_score: 80, generated: '3d ago', edits: [] } });
+    ui.render();
+    ui.A.approve({ dataset: { id: '7' } });
+    ui.A['approve-undo']();
+    expect(ui.S.pendingApprove).toBeNull();
+    expect(fetchMock.mock.calls.some(([u]) => u.endsWith('/approve'))).toBe(false);
   });
 
   it('says afterwards that a packet was approved below the minimum', () => {

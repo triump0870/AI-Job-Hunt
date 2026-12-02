@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const appSource = readFileSync('app/static/app.js', 'utf8').split('/* ───────────── boot ───────────── */')[0];
 let ui;
 const facets = (extra = {}) => ({ items: [], total: 12, total_all: 12, boards: ['Naukri', 'LinkedIn'], locations: [],
-  easy_apply: 3, status_counts: { all: 12, starred: 1, waiting: 7, sent_back: 2, approved: 2 }, ...extra });
+  easy_apply: 3, status_counts: { all: 12, starred: 1, waiting: 7, sent_back: 2, approved: 2, rejected: 3 }, ...extra });
 const view = (f = facets()) => { document.getElementById('view').innerHTML = ui.renderPacketFilters('approvals', f); return document.getElementById('view'); };
 
 beforeEach(() => {
@@ -24,13 +24,14 @@ beforeEach(() => {
     runInContext('load = async () => {}; render = () => {};', context);
   }
   ui.S.pf.approvals = ui.pfDefaults('approvals'); ui.S.rangeEdit = null; ui.S.rangeError = '';
+  ui.S.pfOpen = 'approvals';  // Approvals keeps these filters in its Filters popover
 });
 
 describe('Packet filter bar', () => {
   it('shows each status as a tab with its count, the current one selected', () => {
     ui.S.pf.approvals.status = 'waiting';
     const tabs = [...view().querySelectorAll('.pf-tab')];
-    expect(tabs.map(t => t.textContent)).toEqual(['All12', 'Starred1', 'Waiting7', 'Sent back2', 'Approved2']);
+    expect(tabs.map(t => t.textContent)).toEqual(['All12', 'Starred1', 'New7', 'Sent back2', 'Approved2', 'Rejected3']);
     expect(tabs.find(t => t.classList.contains('on')).dataset.status).toBe('waiting');
     ui.A['pf-status'](tabs[4]);
     expect(ui.S.pf.approvals.status).toBe('approved');
@@ -104,5 +105,19 @@ describe('Packet filter bar', () => {
     root.querySelector('#range-lo').value = '60'; root.querySelector('#range-hi').value = '';
     ui.A['range-apply']();
     expect([ui.S.pf.approvals.min_fit, ui.S.pf.approvals.max_fit, ui.S.rangeEdit]).toEqual([60, 0, null]);
+  });
+
+  it('keeps Approvals to one row: the other filters wait in a popover that counts the active ones', () => {
+    ui.S.pfOpen = null;
+    Object.assign(ui.S.pf.approvals, { min_fit: 70, work_mode: 'remote' });
+    let root = view(facets({ work_modes: { remote: 2 } }));
+    expect(root.querySelector('#pf-approvals-fit')).toBeNull();
+    const open = root.querySelector('[data-act="pf-open"]');
+    expect(open.textContent).toContain('Filters');
+    expect(open.querySelector('.pf-tab-count').textContent).toBe('2');
+    ui.S.pfOpen = 'approvals';
+    root = view(facets({ work_modes: { remote: 2 } }));
+    expect(root.querySelector('.pf-pop #pf-approvals-fit')).not.toBeNull();
+    expect(root.querySelector('.pf-pop #pf-approvals-work_mode').value).toBe('remote');
   });
 });
