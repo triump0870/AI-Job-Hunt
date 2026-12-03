@@ -181,7 +181,8 @@ def run(db: Session, path: str, round_ids: list[int] | None = None) -> dict:
         choices = INVITATION_STATUSES if tab == "Invitations" else TRACKER_STATUSES
         _write_tab(workbook, tab, columns, status_column, fill, rows, choices)
         written[tab] = (columns, status_column, len(rows) + 1)
-    found = [r for r in recruiters if not r.import_keys]
+    # Everyone not on one of the tracker's own tabs, including people re-imported from an earlier round tab.
+    found = [r for r in recruiters if all(_row_index(r, tab) is None for tab in LAYOUTS)]
     by_round: dict[int | None, list[OutreachRecruiter]] = {}
     for recruiter in found:
         invite = db.scalar(select(OutreachInvite).where(OutreachInvite.recruiter_id == recruiter.id)

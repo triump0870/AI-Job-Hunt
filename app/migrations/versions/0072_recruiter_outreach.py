@@ -5,13 +5,16 @@ recruiters (one row per LinkedIn slug), outreach rounds, connection invites (lea
 messages and replies, counted people searches, limit pauses, and an append-only history of every status change.
 Nothing here is a LinkedIn credential, cookie or session.
 
-Additive: new owned tables only. Downgrade drops them.
+Additive: new owned tables only. Downgrade drops them. An install that ran this step while it was numbered 0071 keeps
+its tables (only missing ones are created) and gets main's 0071 reason check re-applied where it was skipped.
 
 Revision ID: 0072
 Revises: 0071
 Create Date: 2026-12-02 12:00:00
 """
+import importlib.util
 from collections.abc import Sequence
+from pathlib import Path
 
 import sqlalchemy as sa
 from alembic import op
@@ -22,7 +25,32 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+TABLES = ('outreach_companies', 'outreach_countries', 'outreach_events', 'outreach_pauses', 'outreach_rounds', 'outreach_sponsor_register_entries', 'outreach_searches', 'outreach_sponsor_evidence', 'outreach_recruiters', 'outreach_invites', 'outreach_messages')
+
+
 def upgrade() -> None:
+    inspector = sa.inspect(op.get_bind())
+    existing = set(inspector.get_table_names())
+    # An install that ran this migration while it was numbered 0071 (before main's 0071 took that number) already has
+    # these tables and stands at '0071' without main's change: create only what is missing, and repair that change.
+    for table in TABLES:
+        if table not in existing:
+            globals()[f"_create_{table}"]()
+    _repair_insight_before_approval(inspector)
+
+
+def _repair_insight_before_approval(inspector) -> None:
+    checks = inspector.get_check_constraints('job_insight_tasks') if 'job_insight_tasks' in inspector.get_table_names() \
+        else []
+    reason = next((c for c in checks if c.get('name') == 'ck_job_insight_tasks_reason'), None)
+    if reason is not None and 'BEFORE_APPROVAL' not in str(reason.get('sqltext', '')):
+        spec = importlib.util.spec_from_file_location("_repair_0071", Path(__file__).parent / "0071_insight_before_approval.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.upgrade()
+
+
+def _create_outreach_companies() -> None:
     op.create_table('outreach_companies',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -44,6 +72,9 @@ def upgrade() -> None:
     sa.UniqueConstraint('user_id', 'name_key', 'country', name='uq_outreach_companies_user_name_country')
     )
     op.create_index('ix_outreach_companies_user_id', 'outreach_companies', ['user_id'], unique=False)
+
+
+def _create_outreach_countries() -> None:
     op.create_table('outreach_countries',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -61,6 +92,9 @@ def upgrade() -> None:
     sa.UniqueConstraint('user_id', 'code', name='uq_outreach_countries_user_code')
     )
     op.create_index('ix_outreach_countries_user_id', 'outreach_countries', ['user_id'], unique=False)
+
+
+def _create_outreach_events() -> None:
     op.create_table('outreach_events',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -79,6 +113,9 @@ def upgrade() -> None:
     )
     op.create_index('ix_outreach_events_entity', 'outreach_events', ['user_id', 'entity', 'entity_id'], unique=False)
     op.create_index('ix_outreach_events_user_id', 'outreach_events', ['user_id'], unique=False)
+
+
+def _create_outreach_pauses() -> None:
     op.create_table('outreach_pauses',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -91,6 +128,9 @@ def upgrade() -> None:
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index('ix_outreach_pauses_user_id', 'outreach_pauses', ['user_id'], unique=False)
+
+
+def _create_outreach_rounds() -> None:
     op.create_table('outreach_rounds',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -106,6 +146,9 @@ def upgrade() -> None:
     sa.UniqueConstraint('user_id', 'name', name='uq_outreach_rounds_user_name')
     )
     op.create_index('ix_outreach_rounds_user_id', 'outreach_rounds', ['user_id'], unique=False)
+
+
+def _create_outreach_sponsor_register_entries() -> None:
     op.create_table('outreach_sponsor_register_entries',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -121,6 +164,9 @@ def upgrade() -> None:
     sa.UniqueConstraint('user_id', 'country', 'name_key', name='uq_outreach_sponsor_register_entries_name')
     )
     op.create_index('ix_outreach_sponsor_register_entries_user_id', 'outreach_sponsor_register_entries', ['user_id'], unique=False)
+
+
+def _create_outreach_searches() -> None:
     op.create_table('outreach_searches',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -140,6 +186,9 @@ def upgrade() -> None:
     op.create_index('ix_outreach_searches_company_id', 'outreach_searches', ['company_id'], unique=False)
     op.create_index('ix_outreach_searches_user_at', 'outreach_searches', ['user_id', 'searched_at'], unique=False)
     op.create_index('ix_outreach_searches_user_id', 'outreach_searches', ['user_id'], unique=False)
+
+
+def _create_outreach_sponsor_evidence() -> None:
     op.create_table('outreach_sponsor_evidence',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -161,6 +210,9 @@ def upgrade() -> None:
     )
     op.create_index('ix_outreach_sponsor_evidence_company_id', 'outreach_sponsor_evidence', ['company_id'], unique=False)
     op.create_index('ix_outreach_sponsor_evidence_user_id', 'outreach_sponsor_evidence', ['user_id'], unique=False)
+
+
+def _create_outreach_recruiters() -> None:
     op.create_table('outreach_recruiters',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -202,6 +254,9 @@ def upgrade() -> None:
     op.create_index('ix_outreach_recruiters_user_id', 'outreach_recruiters', ['user_id'], unique=False)
     op.create_index('ix_outreach_recruiters_user_name', 'outreach_recruiters', ['user_id', 'name_key'], unique=False)
     op.create_index('uq_outreach_recruiters_user_slug', 'outreach_recruiters', ['user_id', 'linkedin_slug'], unique=True, postgresql_where=sa.text('linkedin_slug IS NOT NULL'), sqlite_where=sa.text('linkedin_slug IS NOT NULL'))
+
+
+def _create_outreach_invites() -> None:
     op.create_table('outreach_invites',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),
@@ -230,6 +285,9 @@ def upgrade() -> None:
     op.create_index('ix_outreach_invites_user_id', 'outreach_invites', ['user_id'], unique=False)
     op.create_index('ix_outreach_invites_user_status', 'outreach_invites', ['user_id', 'status'], unique=False)
     op.create_index('uq_outreach_invites_live', 'outreach_invites', ['user_id', 'recruiter_id'], unique=True, postgresql_where=sa.text("status IN ('queued', 'in_progress', 'sent', 'uncertain')"), sqlite_where=sa.text("status IN ('queued', 'in_progress', 'sent', 'uncertain')"))
+
+
+def _create_outreach_messages() -> None:
     op.create_table('outreach_messages',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('user_id', sa.Integer(), nullable=False),

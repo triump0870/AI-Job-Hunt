@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -25,7 +26,7 @@ LABEL_STAGES = {label.lower(): stage for stage, label in STAGE_LABELS.items()}
 INVITE_MOVES = {
     "queued": {"in_progress", "cancelled", "skipped_already_pending"},
     "in_progress": {"sent", "skipped_email_required", "skipped_already_pending", "skipped_name_mismatch", "failed",
-                    "limit_hit", "uncertain", "queued"},
+                    "limit_hit", "uncertain", "queued", "cancelled"},
     "uncertain": {"sent", "failed"},  # only a person resolves an uncertain invite
     "limit_hit": {"queued", "cancelled"},
     "failed": {"queued", "cancelled"},
@@ -88,8 +89,16 @@ def advance(db: Session, recruiter: OutreachRecruiter, to: str, actor: str,
 
 
 def skip(db: Session, recruiter: OutreachRecruiter, reason: str, actor: str) -> bool:
+    """Mark a recruiter Skip and cancel every invite to them that has not reached the click: a queued one, or a
+    leased one whose target was not yet confirmed. A confirmed one may already be sent, so it is left to finish."""
     recruiter.skip_reason = reason[:300] if reason else recruiter.skip_reason
     recruiter.selected = False
+    pending = db.scalars(select(OutreachInvite).where(
+        OutreachInvite.recruiter_id == recruiter.id, OutreachInvite.status.in_(("queued", "in_progress")))).all()
+    for row in pending:
+        if row.status == "queued" or row.target_confirmed_at is None:
+            row.lease_token = None
+            invite(db, row, "cancelled", actor, {"code": "recruiter_skipped"})
     return _move(db, "recruiter", recruiter, "stage", "skip", None, actor, {"reason_length": len(reason or "")})
 
 

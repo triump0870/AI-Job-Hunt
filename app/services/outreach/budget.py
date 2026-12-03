@@ -46,9 +46,13 @@ def windows(config: OutreachConfig, at: datetime | None = None) -> Windows:
 def used(db: Session, config: OutreachConfig, at: datetime | None = None) -> dict[str, int]:
     w = windows(config, at)
 
+    # A sent invite counts when it was sent; an uncertain one (its lease ran out, it may have been sent) when its
+    # lease ended. It uses up budget without being recorded as sent.
+    attempted = func.coalesce(OutreachInvite.sent_at, OutreachInvite.lease_expires_at)
+
     def invites(since: datetime, notes: bool = False) -> int:
         statement = select(func.count(OutreachInvite.id)).where(
-            OutreachInvite.status.in_(COUNTED_INVITE_STATUSES), OutreachInvite.sent_at >= since)
+            OutreachInvite.status.in_(COUNTED_INVITE_STATUSES), attempted >= since)
         if notes:
             statement = statement.where(OutreachInvite.with_note.is_(True))
         return db.scalar(statement) or 0

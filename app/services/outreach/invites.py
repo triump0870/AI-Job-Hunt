@@ -216,6 +216,10 @@ def next_invite(db: Session, round_id: int, actor: str = "claude") -> dict:
     if db.get_bind().dialect.name == "postgresql":
         statement = statement.with_for_update(skip_locked=True)
     invite = db.scalar(statement)
+    while invite is not None and (reason := _ineligible(invite.recruiter)):
+        events.invite(db, invite, "cancelled", "scheduler", {"code": reason})  # skipped or connected since queueing
+        db.flush()  # sessions here do not autoflush: without this the same invite comes back
+        invite = db.scalar(statement)
     if invite is None:
         unapproved = db.scalar(select(OutreachInvite.id).where(
             OutreachInvite.round_id == round_.id, OutreachInvite.status == "queued",
@@ -241,6 +245,15 @@ def next_invite(db: Session, round_id: int, actor: str = "claude") -> dict:
                     "clicking Send."}
 
 
+def _ineligible(recruiter: OutreachRecruiter) -> str | None:
+    """Why a recruiter may no longer be sent an invite, decided again right before each send."""
+    if recruiter.stage == "skip":
+        return "recruiter_skipped"
+    if recruiter.connection_degree == "1st":
+        return "already_connected"
+    return None
+
+
 def _leased(db: Session, invite_id: int, lease_token: str) -> OutreachInvite:
     invite = db.get(OutreachInvite, int(invite_id))
     if invite is None:
@@ -261,6 +274,12 @@ def confirm_target(db: Session, invite_id: int, lease_token: str, observed_name:
         raise Refused("LEASE_RAN_OUT", "The lease ran out; call outreach_next_invite for a fresh one")
     recruiter = invite.recruiter
     decision, status = "go", None
+    if reason := _ineligible(recruiter):
+        events.invite(db, invite, "cancelled", actor, {"code": reason})
+        invite.lease_token = None
+        db.commit()
+        return {"invite_id": invite.id, "decision": "skip", "status": "cancelled", "reason": reason,
+                "message": "Do not send: this recruiter is no longer eligible. Move on to outreach_next_invite."}
     if already_pending:
         decision, status = "skip", "skipped_already_pending"
     elif asks_for_email:

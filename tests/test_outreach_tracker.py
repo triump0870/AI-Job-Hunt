@@ -146,3 +146,23 @@ def test_real_tracker_imports_every_person_without_duplicate_slugs():
     assert stages.get("not_contacted", 0) < 20
     rerun = call(user_id, "outreach_import_tracker", path=str(path), dry_run=False)
     assert set(rerun["created"].values()) == {0}
+
+
+def test_people_reimported_from_a_round_tab_stay_in_the_next_export(tmp_path):
+    from openpyxl import load_workbook
+
+    from tests.outreach_support import profile
+
+    user_id = account()
+    saved = call(user_id, "outreach_save_search_results", company="Adyen", country="NL", query="tech recruiter Adyen",
+                 results=[profile("adyen-tr2", "Noor Adyen", "Tech Recruiter at Adyen")])
+    round_ = call(user_id, "outreach_create_round", name="Round trip")
+    call(user_id, "outreach_queue_invites", round_id=round_["round_id"],
+         recruiter_ids=[saved["results"][0]["recruiter_id"]])
+    target = tmp_path / "out.xlsx"
+    call(user_id, "outreach_export_tracker", path=str(target))
+    call(user_id, "outreach_import_tracker", path=str(target), dry_run=False)  # adds the round tab's import key
+    call(user_id, "outreach_export_tracker", path=str(target))
+    wb = load_workbook(target)
+    tab = next(n for n in wb.sheetnames if n.startswith(f"Round {round_['round_id']}"))
+    assert wb[tab]["D2"].value == "Noor Adyen"

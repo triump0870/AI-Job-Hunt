@@ -361,7 +361,9 @@ def test_a_lapsed_lease_becomes_uncertain_and_is_never_handed_out_again():
     assert stop["stop"] and stop["reason"] == "QUEUE_EMPTY"
     with session(user_id) as db:
         assert db.get(OutreachInvite, nxt["invite_id"]).status == "uncertain"
-        assert budget.used(db, config.load(db))["invites_day"] == 0  # no sent_at: not counted as sent
+        invite = db.get(OutreachInvite, nxt["invite_id"])
+        assert invite.sent_at is None  # not recorded as sent...
+        assert budget.used(db, config.load(db))["invites_day"] == 1  # ...but it may have been: it uses up budget
     settled = call(user_id, "outreach_resolve_uncertain_invite", invite_id=nxt["invite_id"], was_sent=True)
     assert settled["status"] == "sent"
 
@@ -525,3 +527,86 @@ def test_the_web_screen_approves_a_queue_and_edits_settings():
     assert client.put("/api/outreach/settings", json={"caps": {"invites_day": 500}}).status_code == 422
     assert client.put("/api/outreach/settings", json={"timezone": "Mars/Base"}).status_code == 422
     client.put("/api/outreach/settings", json={"caps": {"invites_day": 30}})
+
+
+# ───────────── review fixes (PR #152) ─────────────
+
+def test_skipping_a_recruiter_cancels_their_queued_and_leased_invites():
+    client = TestClient(web_app)
+    owner = ensure_test_user().id
+    with session(owner) as db:
+        config.save(db, {"note": dict(PITCH)})
+        budget.clear_pause(db, "user")
+    round_id, ids = ready_invites(owner, 3)
+    leased = call(owner, "outreach_next_invite", round_id=round_id)
+    queued_ids = [i for i in ids if i != leased["recruiter_id"]]
+    assert client.patch(f"/api/outreach/recruiters/{queued_ids[0]}", json={"skip": True}).status_code == 200
+    assert client.patch(f"/api/outreach/recruiters/{leased['recruiter_id']}", json={"skip": True}).status_code == 200
+    gone = call(owner, "outreach_confirm_invite_target", invite_id=leased["invite_id"],
+                lease_token=leased["lease_token"], observed_name=leased["expected_name"], asks_for_email=False)
+    assert gone["ok"] is False and gone["code"] == "LEASE_MISMATCH"  # cancelled: its lease is gone
+    nxt = call(owner, "outreach_next_invite", round_id=round_id)
+    assert nxt["recruiter_id"] == queued_ids[1]
+    with session(owner) as db:
+        statuses = {r: s for r, s in db.execute(select(OutreachInvite.recruiter_id, OutreachInvite.status)
+                                                 .where(OutreachInvite.recruiter_id.in_(ids)))}
+    assert statuses[queued_ids[0]] == "cancelled" and statuses[leased["recruiter_id"]] == "cancelled"
+
+
+def test_an_invite_is_rechecked_right_before_the_send():
+    user_id = account()
+    round_id, ids = ready_invites(user_id, 2)
+    nxt = call(user_id, "outreach_next_invite", round_id=round_id)
+    with session(user_id) as db:  # skipped or connected some other way after the lease was taken
+        db.get(OutreachRecruiter, nxt["recruiter_id"]).stage = "skip"
+        db.commit()
+    blocked = call(user_id, "outreach_confirm_invite_target", invite_id=nxt["invite_id"],
+                   lease_token=nxt["lease_token"], observed_name=nxt["expected_name"], asks_for_email=False)
+    assert blocked["decision"] == "skip" and blocked["reason"] == "recruiter_skipped"
+    other = next(i for i in ids if i != nxt["recruiter_id"])
+    with session(user_id) as db:
+        db.get(OutreachRecruiter, other).connection_degree = "1st"
+        db.commit()
+    stop = call(user_id, "outreach_next_invite", round_id=round_id)
+    assert stop["stop"] and stop["reason"] == "QUEUE_EMPTY"
+
+
+def test_uncertain_invites_count_against_the_daily_cap():
+    user_id = account()
+    with session(user_id) as db:
+        config.save(db, {"caps": {"invites_day": 2}})
+    round_id, _ = ready_invites(user_id, 4)
+    for _ in range(2):
+        nxt = call(user_id, "outreach_next_invite", round_id=round_id)
+        with session(user_id) as db:
+            db.get(OutreachInvite, nxt["invite_id"]).lease_expires_at = now() - timedelta(seconds=1)
+            db.commit()
+    stop = call(user_id, "outreach_next_invite", round_id=round_id)
+    assert stop["stop"] and stop["reason"] == "DAILY_CAP"
+
+
+@pytest.mark.parametrize("full,observed", [("Anne-Marie Smith", "Anne-Marie Smith"),
+                                           ("Jean-Luc Martin", "Jean Luc Martin"),
+                                           ("José Álvarez", "jose alvarez")])
+def test_compound_and_accented_first_names_match_the_dialog(full, observed):
+    assert text.contains_first_name(observed, text.first_name(full))
+    assert not text.contains_first_name("Marie Smith", text.first_name("Anne-Marie Smith"))
+    assert not text.contains_first_name("Luc Jean Martin", text.first_name("Jean-Luc Martin"))
+
+
+def test_followups_never_suggest_a_posting_known_to_be_closed():
+    user_id = account()
+    round_id, ids = ready_invites(user_id, 1)
+    send_one(user_id, round_id)
+    with session(user_id) as db:
+        slug = db.get(OutreachRecruiter, ids[0]).linkedin_slug
+    closed = _job(user_id, "Coolblue", "Principal AI Engineer")
+    open_ = _job(user_id, "Coolblue", "Staff Engineer")
+    with session(user_id) as db:
+        job = db.get(Job, closed)
+        job.posting_closed_at, job.fit_score = now(), 99
+        db.get(Job, open_).fit_score = 50
+        db.commit()
+    call(user_id, "outreach_record_acceptances", slugs=[slug])
+    context = call(user_id, "outreach_get_followup_context", recruiter_id=ids[0])
+    assert [j["job_id"] for j in context["jobs"]] == [open_]

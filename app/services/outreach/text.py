@@ -74,5 +74,6 @@ def first_name(full_name: str | None) -> str:
 
 def contains_first_name(observed: str | None, first: str) -> bool:
     """Does the name shown in LinkedIn's dialog contain the expected first name (accents and case ignored)?"""
-    expected = name_key(first)
-    return bool(expected) and expected in name_key(observed).split()
+    expected, words = name_key(first).split(), name_key(observed).split()
+    # "Anne-Marie" is the words ["anne", "marie"]: they must appear together, in order.
+    return bool(expected) and any(words[i:i + len(expected)] == expected for i in range(len(words)))

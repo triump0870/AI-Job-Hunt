@@ -37,7 +37,7 @@ def matching_jobs(db: Session, recruiter: OutreachRecruiter, limit: int = MAX_JO
     first_words = {k.split()[0] for k in keys}
     candidates = db.scalars(select(Job).where(
         or_(*[Job.company.ilike(f"%{word}%") for word in first_words]),
-        Job.state.not_in(CLOSED_STATES)).order_by(Job.fit_score.desc().nullslast(), Job.id.desc()).limit(200)).all()
+        Job.state.not_in(CLOSED_STATES), Job.posting_closed_at.is_(None)).order_by(Job.fit_score.desc().nullslast(), Job.id.desc()).limit(200)).all()
     return [job for job in candidates if company_names.name_key(job.company) in keys][:limit]
 
 
