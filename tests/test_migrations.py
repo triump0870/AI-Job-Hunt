@@ -331,3 +331,35 @@ def test_0053_repairs_either_side_of_the_duplicate_0049_0050(tmp_path, old_pair)
         command.upgrade(alembic_config(connection), "head")
     assert _schema(engine) == expected
     engine.dispose()
+
+
+def test_an_install_that_ran_outreach_as_0071_is_repaired(tmp_path):
+    """Recruiter outreach was first numbered 0071 and became 0072 when main's 0071 (the BEFORE_APPROVAL reason) landed.
+    An install that ran the old 0071 has the outreach tables and stands at '0071' without main's change: upgrading
+    must keep its outreach rows, create nothing twice, and apply the skipped reason check."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'renumbered.db'}")
+    spec = importlib.util.spec_from_file_location("_outreach", MIGRATIONS_DIR / "versions" / "0072_recruiter_outreach.py")
+    outreach = importlib.util.module_from_spec(spec)
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0070")
+        context = MigrationContext.configure(connection)
+        from alembic.operations import Operations
+
+        with Operations.context(context):
+            spec.loader.exec_module(outreach)
+            for table in outreach.TABLES:
+                getattr(outreach, f"_create_{table}")()
+        connection.execute(text("UPDATE alembic_version SET version_num = '0071'"))
+        connection.execute(text("INSERT INTO users (email, password_hash, is_admin, created_at) "
+                                "VALUES ('kept@example.test', '!', 0, '2026-11-30 09:00:00')"))
+        connection.execute(text("INSERT INTO outreach_rounds (user_id, name, countries, role_focus, summary, created_at,"
+                                " updated_at) VALUES (1, 'Kept round', '[]', '', '', '2026-11-30', '2026-11-30')"))
+
+    run_migrations(engine)
+
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head_revision()
+        assert connection.scalar(text("SELECT name FROM outreach_rounds")) == "Kept round"
+        reason = next(c for c in inspect(connection).get_check_constraints("job_insight_tasks")
+                      if c["name"] == "ck_job_insight_tasks_reason")
+        assert "BEFORE_APPROVAL" in reason["sqltext"]

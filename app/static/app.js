@@ -44,7 +44,7 @@ const S = {
   polling: null, busy: {}, forms: {}, apifyImport: false, importPick: new Set(), autoRefreshed: false,
 };
 const D = {};
-const SCREENS = ['overview', 'today', 'discovery', 'tailor', 'approvals', 'tracker', 'orchestration', 'workers', 'monitoring', 'knowledge', 'settings'];
+const SCREENS = ['overview', 'today', 'discovery', 'tailor', 'approvals', 'tracker', 'outreach', 'orchestration', 'workers', 'monitoring', 'knowledge', 'settings'];
 
 /* ───────────── helpers ───────────── */
 async function api(url, { method = 'GET', body, form } = {}) {
@@ -197,7 +197,7 @@ function miniMarkdown(md) {
 
 /* ───────────── routing + loading ───────────── */
 function setHash() {
-  const sub = S.screen === 'discovery' ? '/' + S.discMode : S.screen === 'today' ? '/' + S.todayVariant : S.screen === 'settings' ? '/' + S.settingsSection : S.screen === 'knowledge' ? '/' + S.knowledgeSection : S.screen === 'workers' ? '/' + wkState().tab : S.screen === 'orchestration' && orchState().workspace !== 'pipeline' ? '/' + orchState().workspace : '';
+  const sub = S.screen === 'discovery' ? '/' + S.discMode : S.screen === 'today' ? '/' + S.todayVariant : S.screen === 'settings' ? '/' + S.settingsSection : S.screen === 'knowledge' ? '/' + S.knowledgeSection : S.screen === 'workers' ? '/' + wkState().tab : S.screen === 'outreach' ? '/' + outreachState().tab : S.screen === 'orchestration' && orchState().workspace !== 'pipeline' ? '/' + orchState().workspace : '';
   const next = '#' + S.screen + sub;
   if (location.hash !== next) history.replaceState(null, '', next);
 }
@@ -214,6 +214,7 @@ function readHash() {
   if (screen === 'workers' && WK_TABS.some(([id]) => id === sub)) wkState().tab = sub;
   if (screen === 'settings') S.settingsSection = settingsSection(sub);
   if (screen === 'knowledge') S.knowledgeSection = knowledgeSection(sub);
+  if (screen === 'outreach' && typeof outreachState === 'function') outreachState().tab = outreachTab(sub);
   if (screen === 'discovery' && ['triage', 'table', 'review', 'setup'].includes(sub)) S.discMode = sub;
   if (screen === 'today' && ['focus', 'run'].includes(sub)) S.todayVariant = sub;
 }
@@ -273,6 +274,7 @@ const LOADERS = {
     revealTrackerApp();
   },
   knowledge: loadKnowledge,
+  async outreach() { await loadOutreach(); },
   async monitoring() { await loadMonitoring(); },
   async orchestration() { await loadOrchestration(); },
   async workers() { await loadWorkers(); },
@@ -410,7 +412,7 @@ async function load() {
 }
 
 /* ───────────── shell ───────────── */
-const NAV = [['overview', 'Overview', null], ['today', 'Today', 'today'], ['discovery', 'Discovery', 'discovery'], ['tailor', 'Tailor', 'tailor'], ['approvals', 'Approvals', 'approvals'], ['tracker', 'Tracker', 'tracker']];
+const NAV = [['overview', 'Overview', null], ['today', 'Today', 'today'], ['discovery', 'Discovery', 'discovery'], ['tailor', 'Tailor', 'tailor'], ['approvals', 'Approvals', 'approvals'], ['tracker', 'Tracker', 'tracker'], ['outreach', 'Outreach', null]];
 // How the system runs, separate from the work itself: AI Orchestration (topology and live packets) and Monitoring
 // (detailed telemetry) are two workspaces of their own.
 const NAV_SYSTEM = [['orchestration', 'AI Orchestration', null], ['workers', 'Running workers', null], ['monitoring', 'Monitoring', null]];
@@ -456,6 +458,7 @@ function screenMeta() {
     orchestration: ['AI Orchestration', 'Live system topology, models and packet execution · what is running, where each job is and which model handles it'],
     monitoring: ['Monitoring', 'Every LLM request: tokens, context, latency, cost and failures · recommendations never change anything automatically'],
     knowledge: ['Knowledge bank', 'Answer once, reuse in every ATS form'],
+    outreach: ['Recruiter outreach', 'Claude works LinkedIn; Job Hunt OS keeps the list, the limits and your approvals'],
     settings: ['Settings', 'A workspace that works your way'],
   }[S.screen];
 }
@@ -2514,7 +2517,7 @@ function renderPalette() {
 }
 
 /* ───────────── render ───────────── */
-const RENDER = { overview: renderOverview, today: renderToday, discovery: renderDiscovery, tailor: renderTailor, approvals: renderApprovals, tracker: renderTracker, orchestration: renderOrchestration, workers: renderWorkers, monitoring: renderMonitoring, knowledge: renderKnowledge, settings: renderSettings };
+const RENDER = { overview: renderOverview, today: renderToday, discovery: renderDiscovery, tailor: renderTailor, approvals: renderApprovals, tracker: renderTracker, orchestration: renderOrchestration, workers: renderWorkers, monitoring: renderMonitoring, knowledge: renderKnowledge, settings: renderSettings, outreach: () => renderOutreach() };
 // Re-rendering replaces the markup, so every scrolled box (a modal, a list, a textarea) would snap back to the top
 // on each refresh, and the field being typed in would lose its focus and caret; polls re-render every few seconds.
 // render() keeps them: each scrolled element, and the focused one, is found again by where it sits under its nearest

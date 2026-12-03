@@ -1071,3 +1071,7 @@ def get_model_details(db: Session, model_id: str) -> dict[str, Any]:
             item["openrouter_endpoints"] = model_market.openrouter_endpoints(row.model_id, db.info["user_id"])
         out.append(item)
     return {"ok": True, "count": len(out), "models": out, "sources": found.sources, "note": MARKET_NOTE}
+
+
+# Recruiter outreach (`outreach_*`): its own module, served by the same server under the same account and audit.
+from app.mcp.outreach_tools import *

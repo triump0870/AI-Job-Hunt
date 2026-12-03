@@ -152,6 +152,16 @@ class Settings(BaseSettings):
     apify_auto_fallback: bool = True
     apify_request_timeout_seconds: int = 30
 
+    # Recruiter outreach (app.services.outreach). Claude does every LinkedIn action in the person's own browser; Job
+    # Hunt OS never calls linkedin.com. The Apify people search is a separate opt-in: off unless enabled here AND an
+    # actor is named AND the account turns it on in Settings → Outreach.
+    outreach_enabled: bool = True
+    outreach_apify_search_enabled: bool = False
+    outreach_apify_people_actor: str = ""
+    # How long Claude holds one invite while it opens the profile and sends it; a lease that runs out with no result
+    # turns the invite `uncertain` (the click may have happened) and it is never handed out again.
+    outreach_invite_lease_minutes: int = 15
+
     # Rate-limit backoff (app.services.backoff): after a provider says 429, its calls are held off for a while
     # instead of being retried straight into another rejection. Each account can adjust this in Settings.
     rate_limit_backoff_enabled: bool = True
@@ -204,6 +214,9 @@ class Settings(BaseSettings):
     compensation_interval_minutes: int = 5
     application_interval_minutes: int = 5
     followup_interval_minutes: int = 60
+    # Recruiter outreach's scheduled check (app.services.outreach.weekly): lists acceptance checks due and drafts
+    # follow-ups for the person to approve. It never sends anything. 0 (the default) leaves it to Claude or the person.
+    outreach_weekly_check_interval_minutes: int = 0
     analytics_interval_minutes: int = 60
     cleanup_interval_minutes: int = 15
     # Automatic tailoring's safety net (app.services.auto_tailor): queues qualified jobs the ranking hook missed.

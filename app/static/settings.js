@@ -13,6 +13,8 @@ const SETTINGS_SECTIONS = [
   ['applying', 'Auto submit', 'Submit applications for you, saved ATS logins and routes', '08'],
   // Server-wide (admin): the LangGraph switch and graph modes, the application worker, browser-use and tracing.
   ['automation', 'AI agents & automation', 'LangGraph, the application worker and browser-use', '09'],
+  // Recruiter outreach (outreach.js): LinkedIn limits, the invite note, countries and their visa wording.
+  ['outreach', 'Outreach', 'LinkedIn limits, invite note and target countries', '10'],
 ];
 // AI models moved to AI Orchestration → Models (ai_models.js); its direct-provider form ('ai') is still saved here.
 const SETTINGS_FORMS = ['profile', 'preferences', 'resumes', 'resume-data', 'account', 'keys', 'domain'];
@@ -461,7 +463,7 @@ function renderAutomationSettings() {
     <div class="row gap8">${btn('Discard', 'automation-discard', {}, '', !changes.length)}${btn(label('automation', 'Save changes', 'Saving…'), 'automation-save', {}, 'primary', !changes.length || isBusy('automation'))}</div></footer>` : '';
   return `<div class="am">${summary}${presets}${main}${advanced}${footer}</div>`;
 }
-const SETTINGS_RENDERERS = { automation: renderAutomationSettings, applying: renderApplyingSettings, profile: renderProfileSettings, preferences: renderPreferenceSettings, resumes: renderResumeSettings, 'resume-data': () => renderResumeDataSettings(), account: renderAccountSettings, 'api-keys': renderKeySettings, domain: renderDomainSettings, gmail: () => renderInboxSettings() };
+const SETTINGS_RENDERERS = { automation: renderAutomationSettings, applying: renderApplyingSettings, profile: renderProfileSettings, preferences: renderPreferenceSettings, resumes: renderResumeSettings, 'resume-data': () => renderResumeDataSettings(), account: renderAccountSettings, 'api-keys': renderKeySettings, domain: renderDomainSettings, gmail: () => renderInboxSettings(), outreach: () => typeof renderOutreachSettings === 'function' ? renderOutreachSettings() : loading() };
 function renderSettings() {
   if (D.settingsLoadError) return `<div class="settings-content"><div class="settings-error" role="alert">Settings could not be loaded: ${esc(D.settingsLoadError)}</div>${btn('Try again', 'settings-retry', {}, 'mt16')}</div>`;
   if (!D.profile || !D.settings || !D.prefs) return loading();
