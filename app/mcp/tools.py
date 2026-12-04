@@ -505,16 +505,14 @@ def route(job: Job) -> dict[str, Any]:
     """Which ATS the job's application lives on and who may submit it (`ats_map`, deterministic). Claude may drive a
     form only where Job Hunt OS can complete it (`AtsMatch.auto_submit`); LinkedIn Easy Apply, Indeed Apply and Ashby
     are always the person's."""
-    match = ats_map.for_job(job)
-    if match is None:
-        return {"ats": None, "label": None, "apply_domain": None, "who_applies": "person",
-                "reason": "The job has no application web address"}
-    claude = match.auto_submit
-    reason = (f"{match.label} form on {match.apply_domain}: Claude may fill it and submit it after "
-              "begin_application_submission" if claude
-              else f"{match.note or match.label + ' applications cannot be automated'}: the candidate applies")
-    return {"ats": match.ats, "label": match.label, "apply_domain": match.apply_domain,
-            "who_applies": "claude" if claude else "person", "reason": reason}
+    where = ats_map.application_route(job)
+    note = where.pop("note")
+    if where["ats"] is None:
+        return {**where, "reason": "The job has no application web address"}
+    reason = (f"{where['label']} form on {where['apply_domain']}: Claude may fill it and submit it after "
+              "begin_application_submission" if where["who_applies"] == "claude"
+              else f"{note or where['label'] + ' applications cannot be automated'}: the candidate applies")
+    return {**where, "reason": reason}
 
 
 def list_jobs_for_application(db: Session, reviewer_score_above: float | None = None, company: str | None = None,

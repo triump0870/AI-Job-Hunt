@@ -55,6 +55,7 @@ from app.services import (
     approval,
     approval_review,
     ats_keywords,
+    ats_map,
     domain_match,
     evidence_tags,
     feedback_learning,
@@ -610,9 +611,9 @@ def _outcomes(apps: list[Application], now: datetime, emails: dict[int, set[str]
         else:
             counts["awaiting"] += 1
     answered = sum(1 for a in apps if _answered(a, emails))
-    buckets = [("awaiting", "Awaiting reply", "#c6cad8"), ("no_response", f"No reply after {GHOSTED_DAYS} days", "#9aa1b2"),
-               ("in_process", "Replied", "#a79bf0"), ("interviewing", "Interviewing", "#0f9c86"),
-               ("offer", "Offer", "#0e7a68"), ("rejected", "Rejected", "#c22f4e"), ("closed", "Closed or on hold", "#e0a136")]
+    buckets = [("awaiting", "Awaiting reply", "#d2c9b7"), ("no_response", f"No reply after {GHOSTED_DAYS} days", "#a89f8f"),
+               ("in_process", "Replied", "#8c826f"), ("interviewing", "Interviewing", "#8f8778"),
+               ("offer", "Offer", "#726a5d"), ("rejected", "Rejected", "#70685b"), ("closed", "Closed or on hold", "#b3aa99")]
     return {"total": len(apps), "response_rate": _pct(answered, len(apps)) if apps else "—", "answered": answered,
             "buckets": [{"id": key, "label": label, "n": counts[key], "pct": _pct(counts[key], len(apps)), "color": color}
                         for key, label, color in buckets if counts[key]]}
@@ -648,12 +649,12 @@ def overview(db: Session = Depends(get_user_db)):
     applied = [j for j in jobs if j.application and j.application.applied_at]
     interviewing = [j for j in applied if (j.application.stage or "") in INTERVIEW_STAGES]
     funnel = [
-        ("Discovered", len(jobs), "", "#c6cad8", "discovery"),
-        ("Shortlisted", len(shortlisted), f"{_pct(len(shortlisted), total)} kept", "#a79bf0", "discovery"),
-        ("Tailored", len(tailored), f"{_pct(len(tailored), len(shortlisted))} of shortlist", "#7c69ee", "tailor"),
-        ("Approved", len(approved), f"{_pct(len(approved), len(tailored))} pass review", "#5b4ae8", "approvals"),
-        ("Applied", len(applied), f"{_pct(len(applied), len(approved))} submitted", "#0f9c86", "tracker"),
-        ("Interviewing", len(interviewing), f"{_pct(len(interviewing), len(applied))} of applied", "#0e7a68", "tracker"),
+        ("Discovered", len(jobs), "", "#d2c9b7", "discovery"),
+        ("Shortlisted", len(shortlisted), f"{_pct(len(shortlisted), total)} kept", "#8c826f", "discovery"),
+        ("Tailored", len(tailored), f"{_pct(len(tailored), len(shortlisted))} of shortlist", "#3d372e", "tailor"),
+        ("Approved", len(approved), f"{_pct(len(approved), len(tailored))} pass review", "#17140f", "approvals"),
+        ("Applied", len(applied), f"{_pct(len(applied), len(approved))} submitted", "#8f8778", "tracker"),
+        ("Interviewing", len(interviewing), f"{_pct(len(interviewing), len(applied))} of applied", "#726a5d", "tracker"),
     ]
 
     by_board: dict[str, dict] = defaultdict(lambda: {"found": 0, "applied": 0, "replies": 0})
@@ -1157,21 +1158,46 @@ def listing_check_status(since: datetime, db: Session = Depends(get_user_db)):
     return {**job_removal.manual_progress(db, owner, since), "running": job_removal.manual_running(owner)}
 
 
+def fit_rank(db: Session, job: Job) -> dict[str, int] | None:
+    """Where the job's fit score stands among the account's ranked jobs: #position of `of` (ties share a position),
+    and the share of them it beats. Dismissed jobs are left out, except the job itself."""
+    if job.fit_score is None:
+        return None
+    fits = db.scalars(select(Job.fit_score).where(Job.fit_score.is_not(None), Job.id != job.id,
+                                                  Job.status != "dismissed")).all()
+    score = job.fit_score
+    return {"position": 1 + sum(f > score for f in fits), "of": len(fits) + 1,
+            "better_than_pct": round(100 * sum(f < score for f in fits) / (len(fits) + 1))}
+
+
+def job_facts(job: Job) -> dict[str, Any]:
+    """What a person weighs before spending time on a job, as the posting states it. None means not stated: never
+    an estimate. The route is ats_map's deterministic answer to who submits the application."""
+    location = (job.structured_description or {}).get("location_requirements") or {}
+    visa = location.get("visa_sponsorship")
+    where = ats_map.application_route(job)
+    route = None if where["ats"] is None else {
+        "who_applies": where["who_applies"], "label": where["label"],
+        "reason": (f"Job Hunt OS can fill and submit the {where['label']} form after you approve the packet"
+                   if where["who_applies"] == "claude"
+                   else f"{where['note'] or where['label'] + ' applications cannot be automated'}: you submit it")}
+    return {"work_mode": approval_review.work_mode(job), "salary": approval_review.salary(job),
+            "visa_sponsorship": visa if isinstance(visa, bool) else None, "route": route}
+
+
 @router.get("/api/jobs/{job_id}")
 def job_detail(job_id: int, db: Session = Depends(get_user_db)):
     job = get_job(db, job_id)
     resume = latest_resume(db, job.id)
     app = job.application
-    fits = sorted((j for j in db.scalars(select(Job.fit_score).where(Job.fit_score.is_not(None))).all()), reverse=True)
-    rank = None
-    if job.fit_score is not None and fits:
-        rank = round(100 * (fits.index(job.fit_score) + 1) / len(fits))
     steps = [
         ("Discovered", True, ago(job.discovered_at)),
         ("Ranked", job.fit_score is not None, f"fit {job.fit_score:.0f}" if job.fit_score is not None else "not yet"),
-        ("Tailored", resume is not None, f"v{resume.version} · reviewer {resume.reviewer_score:.0f}" if resume and resume.reviewer_score is not None else "not yet"),
+        ("Tailored", resume is not None, (f"v{resume.version}" + (f" · reviewer {resume.reviewer_score:.0f}"
+                                                                  if resume.reviewer_score is not None else ""))
+         if resume else "not yet"),
         ("Approved", bool(app and app.approved_at), day_label(app.approved_at) if app and app.approved_at else "not yet"),
-        ("Applied", bool(app and app.applied_at), day_label(app.applied_at) if app and app.applied_at else "your action"),
+        ("Applied", bool(app and app.applied_at), day_label(app.applied_at) if app and app.applied_at else "not yet"),
     ]
     evidence = db.scalars(select(Evidence).where(Evidence.verified.is_(True))).all()
     gap_notes = []
@@ -1194,7 +1220,7 @@ def job_detail(job_id: int, db: Session = Depends(get_user_db)):
             "description_state": job_description.description_state(job, parse_status),
             "parse_enabled": get_settings().jd_parse_enabled,
             "description_recovery": jd_recovery.status_of(db, job),
-            "rank_pct": rank, "wizard": [{"label": l, "done": d, "meta": m} for l, d, m in steps],
+            "rank": fit_rank(db, job), "facts": job_facts(job), "wizard": [{"label": l, "done": d, "meta": m} for l, d, m in steps],
             "gap_notes": gap_notes, "notes": app.notes if app else "",
             "resume_id": resume.id if resume else None, "pipeline": ranker.pipeline_status(db, job),
             # Which resume ranking and tailoring read for this job now, and the one its latest packet was made from.
