@@ -82,6 +82,19 @@ describe('the Approvals queue', () => {
     expect(shade(4)).toBe(0);  // no score, no shade
   });
 
+  it('keeps an opened collapsible open when the screen re-renders', () => {
+    const claims = { label: 'Claims backed by evidence', detail: 'reviewer disputes 1 claim', state: 'warn', level: 'blocker', fix: { label: 'Fix in Tailor', screen: 'tailor' } };
+    ui.D.approval = { ...approval(1), checklist: [claims, ...approval(1).checklist] }; ui.render();
+    const open = sel => { const d = view().querySelector(sel); d.open = true; d.dispatchEvent(new window.Event('toggle')); };
+    open('.check-row.bad .check-items');
+    open('.checks-passed');
+    ui.render();
+    expect(view().querySelector('.check-row.bad .check-items').open).toBe(true);
+    expect(view().querySelector('.checks-passed').open).toBe(true);
+    ui.S.approvalJob = 3; ui.D.approval = approval(3); ui.render();  // another job's collapsibles start closed
+    expect(view().querySelector('.checks-passed').open).toBe(false);
+  });
+
   it('picks a range with shift-click', () => {
     const check = id => view().querySelector(`.appr-row[data-id="${id}"] .appr-check`);
     ui.A['approval-check'](check(1), {});

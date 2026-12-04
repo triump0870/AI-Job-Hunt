@@ -1641,6 +1641,10 @@ function approvalNoteSplit(checks, notes) {
 // The verdict, in one line, then only what fails: blockers (fix before sending) red, nudges amber, each with the
 // link that fixes it. Passed checks fold into one quiet line. Nothing here gates Approve: the person may approve
 // whatever the checks say; the header only makes the fix the primary button while a blocker fails.
+// Collapsibles that stay open across re-renders: the screen re-renders on every poll and task refresh, which would
+// otherwise rebuild each <details> closed. A key names one collapsible of one job; the toggle listener keeps the set.
+const KEEP_OPEN = new Set();
+const keepOpen = key => `data-keep="${attr(key)}"${KEEP_OPEN.has(key) ? ' open' : ''}`;
 function renderApprovalChecks(list, job, notes = []) {
   const blockers = list.filter(c => c.state !== 'ok' && c.level === 'blocker');
   const nudges = list.filter(c => c.state !== 'ok' && c.level !== 'blocker');
@@ -1650,7 +1654,7 @@ function renderApprovalChecks(list, job, notes = []) {
   const row = (c, tone) => {
     const items = listed(c);
     return `<div class="check-row ${tone}" data-check="${attr(c.label)}"><div class="grow" style="min-width:0"><span class="small"><b class="lbl">${esc(c.label)}</b> <span class="muted">— ${esc(c.detail)}</span></span>${items.length
-      ? `<details class="check-items"><summary class="xs">Show ${items.length === 1 ? 'it' : `all ${items.length}`}</summary><ul>${items.map(t => `<li class="small pretty">${esc(t)}</li>`).join('')}</ul></details>` : ''}</div>${checkFix(c, job)}</div>`;
+      ? `<details class="check-items" ${keepOpen(`check:${job?.id}:${c.label}`)}><summary class="xs">Show ${items.length === 1 ? 'it' : `all ${items.length}`}</summary><ul>${items.map(t => `<li class="small pretty">${esc(t)}</li>`).join('')}</ul></details>` : ''}</div>${checkFix(c, job)}</div>`;
   };
   const verdict = blockers.length
     ? `<span class="verdict bad"><i class="vdot"></i>Fix ${blockers.length === 1 ? '1 thing' : `${blockers.length} things`} before sending</span>`
@@ -1658,7 +1662,7 @@ function renderApprovalChecks(list, job, notes = []) {
   const note = nudges.length ? `<span class="verdict-note">${nudges.length} to check</span>` : !blockers.length ? `<span class="verdict-note">all ${list.length} checks pass</span>` : '';
   return `<div class="appr-sec appr-verdict" data-verdict="${blockers.length ? 'fix' : 'ready'}"><div class="row wrap gap8" style="align-items:baseline">${verdict}${note}</div>
     ${blockers.length || nudges.length ? `<div class="col gap6 mt8">${blockers.map(c => row(c, 'bad')).join('')}${nudges.map(c => row(c, 'warn')).join('')}</div>` : ''}
-    ${passed.length && (blockers.length || nudges.length) ? `<details class="checks-passed mt8"><summary>${passed.length} check${passed.length === 1 ? '' : 's'} passed</summary><div class="passed-list">${passed.map(c => `<span class="ok-chip" title="${attr(c.detail)}">${esc(c.label)}</span>`).join('')}</div></details>` : ''}</div>`;
+    ${passed.length && (blockers.length || nudges.length) ? `<details class="checks-passed mt8" ${keepOpen(`passed:${job?.id}`)}><summary>${passed.length} check${passed.length === 1 ? '' : 's'} passed</summary><div class="passed-list">${passed.map(c => `<span class="ok-chip" title="${attr(c.detail)}">${esc(c.label)}</span>`).join('')}</div></details>` : ''}</div>`;
 }
 // Sending a packet back: tick what the revision should change (the reviewer's findings) and add your own words.
 // The revision pass is queued at once unless you untick it.
@@ -1713,14 +1717,14 @@ function renderApprovalReview(job, r, minScore, gaps, checks = []) {
       : '<div class="small muted">The reviewer left no notes.</div>';
   return `<div id="approval-review" class="appr-sec">
     <div class="row gap8 mb12"><span class="base b">How the resume fits this job</span></div>
-    ${unreviewed ? '' : renderScoreWhy(D.approval?.score_why)}${renderRoleGaps(gaps, unreviewed ? [] : suggestions)}<div class="mt16">${body}</div></div>`;
+    ${unreviewed ? '' : renderScoreWhy(D.approval?.score_why, job?.id)}${renderRoleGaps(gaps, unreviewed ? [] : suggestions)}<div class="mt16">${body}</div></div>`;
 }
 // What stands behind the reviewer's score, from its own stored review (nothing recomputed).
-function renderScoreWhy(w) {
+function renderScoreWhy(w, jobId) {
   if (!w) return '';
   const facts = [w.recommendation && `recommends ${String(w.recommendation).toLowerCase().replaceAll('_', ' ')}`, w.confidence != null && `${w.confidence}% confident`,
     `${w.disputed} disputed claim${w.disputed === 1 ? '' : 's'}`, `${w.checks_failed} evidence check${w.checks_failed === 1 ? '' : 's'} failed`].filter(Boolean);
-  return `<details class="mb12"><summary class="xs" style="cursor:pointer;color:var(--brand-ink)">Why ${fitTxt(w.score)}? ${w.score >= w.minimum ? `clears your minimum of ${w.minimum}` : `${w.minimum - Math.round(w.score)} below your minimum of ${w.minimum}`}</summary>
+  return `<details class="mb12" ${keepOpen(`why:${jobId}`)}><summary class="xs" style="cursor:pointer;color:var(--brand-ink)">Why ${fitTxt(w.score)}? ${w.score >= w.minimum ? `clears your minimum of ${w.minimum}` : `${w.minimum - Math.round(w.score)} below your minimum of ${w.minimum}`}</summary>
     <div class="box mt8 xs">${w.summary ? `<div class="pretty mb6">${esc(w.summary)}</div>` : ''}<div class="muted">${esc(facts.join(' · '))}</div>${w.decision_reasons.length ? `<ul class="mt6" style="padding-left:16px">${w.decision_reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}</div></details>`;
 }
 // The next job that still needs a decision after `id`, in the order the queue shows it (a collapsed group shows
@@ -2553,7 +2557,7 @@ function domainCheckRow(j) {
   const m = /^AI check(?: \(([^)]*)\))?: ([\s\S]*)$/.exec(j.domain_reason || '');
   if (!m) return '';
   const verdict = m[1] === 'matches' ? 'In your target field' : m[1] ? 'Unclear, kept for ranking' : 'Checked';
-  return `<details class="fit-domain mt12" data-domain-check><summary class="small"><span class="muted">Domain check</span> · <b>${esc(verdict)}</b></summary><div class="xs muted mt4 pretty">${esc(m[2])}</div><div class="xs faint mt4">Separate from the fit score: it decides whether the job is in your field, not how well you fit it.</div></details>`;
+  return `<details class="fit-domain mt12" data-domain-check ${keepOpen(`domain:${j.id}`)}><summary class="small"><span class="muted">Domain check</span> · <b>${esc(verdict)}</b></summary><div class="xs muted mt4 pretty">${esc(m[2])}</div><div class="xs faint mt4">Separate from the fit score: it decides whether the job is in your field, not how well you fit it.</div></details>`;
 }
 const fitStat = (text, n, data) => `<div class="fit-stat" data-fit-stat="${data}"><div class="mono bb">${n}</div><div class="xs muted">${text}</div></div>`;
 // The modal's one primary action. A job held by the workflow (archived by ranking, taken out of it) gets its way back
@@ -4169,6 +4173,8 @@ document.addEventListener('submit', e => {
 document.addEventListener('toggle', e => {
   const id = e.target.dataset?.settingsDetails;
   if (id && e.target.isConnected) { if (e.target.open) SETTING_DETAILS.add(id); else SETTING_DETAILS.delete(id); }
+  const key = e.target.dataset?.keep;
+  if (key && e.target.isConnected) { if (e.target.open) KEEP_OPEN.add(key); else KEEP_OPEN.delete(key); }
 }, true);
 
 /* ───────────── desktop notification: a job was approved ───────────── */
