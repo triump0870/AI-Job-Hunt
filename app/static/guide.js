@@ -9,7 +9,7 @@ const GUIDE = {
   shownXp: 0, timer: null, loading: false, lastFetch: 0, queue: [],
 };
 const GUIDE_POLL_MS = 15000;
-const GUIDE_CONFETTI = ['#5b4ae8', '#a79bf0', '#0f9c86', '#e0a136', '#c22f4e', '#7c69ee'];
+const GUIDE_CONFETTI = ['#17140f', '#8c826f', '#8f8778', '#b3aa99', '#70685b', '#3d372e'];
 const guideReduced = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 const guideRoot = () => document.getElementById('guide-root');
 // Phones show the quest list or one quest's details, not both (the CSS breakpoint is the same).

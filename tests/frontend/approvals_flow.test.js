@@ -72,6 +72,29 @@ describe('the Approvals queue', () => {
     expect(rows()).toEqual([1, 3, 2, 4]);
   });
 
+  it('shades rows grey by reviewer score, darkest for the best score', () => {
+    ui.D.approvals = [row(1, { reviewer_score: 70 }), row(2, { reviewer_score: 90 }), row(3, { reviewer_score: 70 }), row(4, { reviewer_score: null })];
+    ui.render();
+    const shade = id => Number(view().querySelector(`.appr-row[data-id="${id}"]`).dataset.shade || 0);
+    expect(shade(2)).toBeGreaterThan(shade(1));
+    expect(shade(1)).toBe(shade(3));  // equal scores share a shade
+    expect(shade(1)).toBeGreaterThan(0);
+    expect(shade(4)).toBe(0);  // no score, no shade
+  });
+
+  it('keeps an opened collapsible open when the screen re-renders', () => {
+    const claims = { label: 'Claims backed by evidence', detail: 'reviewer disputes 1 claim', state: 'warn', level: 'blocker', fix: { label: 'Fix in Tailor', screen: 'tailor' } };
+    ui.D.approval = { ...approval(1), checklist: [claims, ...approval(1).checklist] }; ui.render();
+    const open = sel => { const d = view().querySelector(sel); d.open = true; d.dispatchEvent(new window.Event('toggle')); };
+    open('.check-row.bad .check-items');
+    open('.checks-passed');
+    ui.render();
+    expect(view().querySelector('.check-row.bad .check-items').open).toBe(true);
+    expect(view().querySelector('.checks-passed').open).toBe(true);
+    ui.S.approvalJob = 3; ui.D.approval = approval(3); ui.render();  // another job's collapsibles start closed
+    expect(view().querySelector('.checks-passed').open).toBe(false);
+  });
+
   it('picks a range with shift-click', () => {
     const check = id => view().querySelector(`.appr-row[data-id="${id}"] .appr-check`);
     ui.A['approval-check'](check(1), {});
@@ -82,11 +105,11 @@ describe('the Approvals queue', () => {
   it('shows the role facts, blockers with their fix, and the label of what approving does', () => {
     const text = view().textContent;
     expect(text).toContain('EUR 110K–135K/yr');
-    expect(view().querySelector('.fact.warn').textContent).toBe('Dublin');
+    expect(view().querySelector('.fact.warn').textContent).toBe('Dublin — not a preferred location');
     expect(view().querySelector('.check-row.bad').textContent).toContain('Fix in Tailor');
-    expect(view().querySelector('.ok-chip').textContent).toContain('Length');
+    expect(view().querySelector('.checks-passed .ok-chip').textContent).toContain('Length');
     expect(view().querySelector('[data-act="approve"]').textContent).toBe('Approve → apply kit');
-    expect(text).toContain('HOW YOU MEET THE REQUIREMENTS · 0 of 1 met');
+    expect(text).toContain('JOB REQUIREMENTS · 0 of 1 met');
   });
 
   it('sends back with the ticked findings and a note, starts the revision and moves to the next job', async () => {

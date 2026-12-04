@@ -159,6 +159,17 @@ def for_job(job: Job) -> AtsMatch | None:
     return detect(apply_url(job))
 
 
+def application_route(job: Job) -> dict[str, Any]:
+    """Which ATS the job's application lives on and who submits it (deterministic). Only an ATS whose form Job Hunt
+    OS can complete (`AtsMatch.auto_submit`) may be submitted by automation; every other one is the person's. The
+    job screen and the MCP tools both read this, so they never disagree."""
+    match = for_job(job)
+    if match is None:
+        return {"ats": None, "label": None, "apply_domain": None, "who_applies": "person", "note": None}
+    return {"ats": match.ats, "label": match.label, "apply_domain": match.apply_domain,
+            "who_applies": "claude" if match.auto_submit else "person", "note": match.note or None}
+
+
 def observe(db: Session, job: Job, **facts: Any) -> AtsRoute | None:
     """Create or update the account's route for this job's ATS tenant with what is known now (`facts`: backend,
     form_fingerprint, last_outcome, needs_login). Flushes in a savepoint; never raises; the caller commits."""

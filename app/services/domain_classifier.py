@@ -239,15 +239,27 @@ def settle(decision: Decision, *, title: str, skills: list[str], rules: Rules, t
     return FORWARD if domain_match.own_title(title, rules) and len(skills) >= 2 else REVIEW_JOB
 
 
+REASON_LIMIT = 300  # Job.domain_reason's width
+
+
+def _fit_reason(head: str, reason: str, tail: str) -> str:
+    """head + reason + tail within REASON_LIMIT. The model's reason is what gets shortened, at a word, with an
+    ellipsis, so the stored text never ends in a cut-off word or loses its evidence."""
+    room = REASON_LIMIT - len(head) - len(tail)
+    if len(reason) > room:
+        reason = (reason[:max(room - 1, 0)].rsplit(" ", 1)[0] or reason[:max(room - 1, 0)]).rstrip(" ,;:.") + "…"
+    return f"{head}{reason}{tail}"[:REASON_LIMIT]
+
+
 def hidden_reason(decision: Decision) -> str:
     quoted = "; ".join(f"“{p}”" for p in decision.evidence[:2])
-    return f"{AI_REASON}: {decision.reason}{f' ({quoted})' if quoted else ''}"[:300]
+    return _fit_reason(f"{AI_REASON}: ", decision.reason, f" ({quoted})" if quoted else "")
 
 
 def kept_reason(decision: Decision) -> str:
     skills = f" Skills: {', '.join(decision.matched_skills[:6])}." if decision.matched_skills else ""
     word = "matches" if decision.classification == MATCH else "unclear, so it goes on"
-    return f"{AI_REASON} ({word}): {decision.reason}{skills}"[:300]
+    return _fit_reason(f"{AI_REASON} ({word}): ", decision.reason, skills)
 
 
 # ───────────── routing a job ─────────────

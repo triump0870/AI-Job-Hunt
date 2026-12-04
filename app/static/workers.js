@@ -135,7 +135,7 @@ document.addEventListener('visibilitychange', () => {
 const wkPill = (text, tone, sym) => `<span class="orch-chip ${tone}"><span aria-hidden="true">${sym}</span> ${esc(text)}</span>`;
 const wkChip = status => wkPill(...(WK_STATUS[status] || [status, 'muted', '•']));
 const wkCount = c => (c?.running || 0) + (c?.queued || 0) + (c?.retrying || 0);
-const WK_COLORS = { running: 'var(--brand)', queued: '#b9bfd3', retrying: 'var(--amber)', done: 'var(--good-btn)', failed: 'var(--bad)' };
+const WK_COLORS = { running: 'var(--brand)', queued: '#c7beac', retrying: 'var(--amber)', done: 'var(--good-btn)', failed: 'var(--bad)' };
 const wkNum = n => (n || 0).toLocaleString();
 const wkDur = s => s == null ? '—' : s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${Math.floor(s / 3600)}h ${Math.round((s % 3600) / 60)}m`;
 const wkPct = r => r == null ? '—' : `${Math.round(r * 1000) / 10}%`;
