@@ -20,20 +20,20 @@ from sqlalchemy.orm import Session
 from app.models import Application, ApplicationEvent
 
 BASE_STAGES = [
-    {"id": "applied", "label": "Applied", "dot": "#5b4ae8"},
-    {"id": "acknowledged", "label": "Acknowledged", "dot": "#a79bf0"},
-    {"id": "screening", "label": "Screening", "dot": "#0f9c86"},
-    {"id": "interviewing", "label": "Interviewing", "dot": "#0e7a68"},
+    {"id": "applied", "label": "Applied", "dot": "#17140f"},
+    {"id": "acknowledged", "label": "Acknowledged", "dot": "#8c826f"},
+    {"id": "screening", "label": "Screening", "dot": "#8f8778"},
+    {"id": "interviewing", "label": "Interviewing", "dot": "#726a5d"},
 ]
 EXTRA_STAGES = [
-    {"id": "takehome", "label": "Take-home", "dot": "#e0a136"},
-    {"id": "offer", "label": "Offer", "dot": "#0f9c86"},
-    {"id": "negotiating", "label": "Negotiating", "dot": "#b26b00"},
-    {"id": "onhold", "label": "On hold", "dot": "#9aa1b2"},
-    {"id": "rejected", "label": "Rejected", "dot": "#c22f4e"},
-    {"id": "referral", "label": "Referral outreach", "dot": "#a79bf0"},
+    {"id": "takehome", "label": "Take-home", "dot": "#b3aa99"},
+    {"id": "offer", "label": "Offer", "dot": "#8f8778"},
+    {"id": "negotiating", "label": "Negotiating", "dot": "#80786a"},
+    {"id": "onhold", "label": "On hold", "dot": "#a89f8f"},
+    {"id": "rejected", "label": "Rejected", "dot": "#70685b"},
+    {"id": "referral", "label": "Referral outreach", "dot": "#8c826f"},
 ]
-CLOSED_STAGE = {"id": "closed", "label": "Closed", "dot": "#c6cad8"}
+CLOSED_STAGE = {"id": "closed", "label": "Closed", "dot": "#d2c9b7"}
 ALL_STAGE_IDS = {s["id"] for s in BASE_STAGES + EXTRA_STAGES} | {"closed"}
 REPLY_STAGES = {"screening", "interviewing", "takehome", "offer", "negotiating"}
 INTERVIEW_STAGES = {"interviewing", "takehome", "offer", "negotiating"}

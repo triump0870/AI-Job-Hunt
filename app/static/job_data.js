@@ -87,10 +87,19 @@ function jdField(path, label, kind, value) {
   const shown = kind === 'list' ? (value || []).join(', ') : value ?? '';
   return `<label class="field" for="${id}"><span>${esc(label)}</span><input class="input" id="${id}" data-jd-path="${path}" ${kind ? `data-jd-kind="${kind}"` : ''} value="${attr(shown)}"></label>`;
 }
-function jdSummary(data) {
+// How a summary row reads: duties as a list to scan, skills as chips, everything else as text.
+const JD_LIST_ROWS = new Set(['Responsibilities', 'Leadership']), JD_CHIP_ROWS = new Set(['Required skills', 'Preferred skills']);
+function jdRowValue(label, value) {
+  if (Array.isArray(value) && value.length && JD_LIST_ROWS.has(label)) return `<ul class="jd-list">${value.map(v => `<li>${esc(String(v))}</li>`).join('')}</ul>`;
+  if (Array.isArray(value) && value.length && JD_CHIP_ROWS.has(label)) return `<div class="row wrap gap6">${value.map(v => pill(String(v), 'plain')).join('')}</div>`;
+  return jdValue(value);
+}
+function jdSummary(data, job = null) {
   const s = data.structured_description || {};
+  // The job's own title is already the modal's heading: Role keeps only what it adds (a different title, seniority).
+  const title = s.job_identity?.title && s.job_identity.title.trim().toLowerCase() === (job?.title || '').trim().toLowerCase() ? null : s.job_identity?.title;
   const rows = [
-    ['Role', [s.job_identity?.title, s.job_identity?.seniority, s.job_identity?.employment_type].filter(Boolean).join(' · ')],
+    ['Role', [title, s.job_identity?.seniority, s.job_identity?.employment_type].filter(Boolean).join(' · ')],
     ['Responsibilities', s.responsibilities], ['Required skills', s.required_skills], ['Preferred skills', s.preferred_skills],
     ['Experience', [s.experience_requirements?.minimum_years != null ? `${s.experience_requirements.minimum_years}+ years` : null,
       s.experience_requirements?.leadership_required ? 'leadership required' : null,
@@ -102,7 +111,7 @@ function jdSummary(data) {
     ['Compensation', s.compensation?.min || s.compensation?.max
       ? `${[s.compensation.min, s.compensation.max].filter(v => v != null).map(v => Number(v).toLocaleString()).join(' – ')} ${esc(s.compensation.currency || '')} ${s.compensation.period ? 'per ' + esc(s.compensation.period) : ''}${s.compensation.source === 'job_board' ? ' (from the job board)' : ''}` : null],
   ];
-  return `<div class="jd-grid">${rows.map(([label, value]) => `<div class="jd-row" data-jd-field="${attr(label)}"><span class="caps-sm">${esc(label)}</span><div class="small">${jdValue(value)}</div></div>`).join('')}</div>`;
+  return `<div class="jd-grid">${rows.map(([label, value]) => `<div class="jd-row${JD_LIST_ROWS.has(label) && Array.isArray(value) && value.length ? ' wide' : ''}" data-jd-field="${attr(label)}"><span class="caps-sm">${esc(label)}</span><div class="small">${jdRowValue(label, value)}</div></div>`).join('')}</div>`;
 }
 function jdDerived(data) {
   const d = data.structured_description?.derived_signals || {};
@@ -128,14 +137,14 @@ function renderJobStructured(job) {
   const editing = !!JD.draft;
   const counts = data.counts || {};
   const requirements = (data.requirements || []).filter(r => !r.derived);
-  const head = `<div class="row between gap10 wrap mb12"><div class="row gap8 wrap">${pill(label, tone)}<span class="xs muted">${counts.REQUIRED || 0} required · ${counts.PREFERRED || 0} preferred${data.parsed_at ? ` · parsed ${esc(new Date(data.parsed_at + 'Z').toLocaleDateString())}` : ''}</span></div>
+  const head = `<div class="row between gap10 wrap mb12"><div class="row gap8 wrap">${pill(label, tone)}<span class="xs muted">${counts.REQUIRED || 0} required · ${counts.PREFERRED || 0} preferred${data.parsed_at ? ` · parsed ${esc(fmtDay(data.parsed_at))}` : ''}</span></div>
     <div class="row gap6 wrap">${editing ? `${btn('Cancel', 'jd-cancel', {}, 'sm')}${btn('Save corrections', 'jd-save', { id: job.id }, 'sm primary', isBusy('jd'))}`
-      : `${btn('Correct values', 'jd-edit', {}, 'sm', !data.structured_description || isBusy('jd'))}${btn('Re-parse', 'jd-reparse', { id: job.id }, 'sm', isBusy('jd'))}${btn(JD.view === 'history' ? 'Back' : 'History', 'jd-history', { id: job.id }, 'sm')}`}</div></div>`;
+      : `${btn('Correct values', 'jd-edit', {}, 'sm ghost', !data.structured_description || isBusy('jd'))}${btn('Re-parse', 'jd-reparse', { id: job.id }, 'sm ghost', isBusy('jd'))}${btn(JD.view === 'history' ? 'Back' : 'History', 'jd-history', { id: job.id }, 'sm ghost')}`}</div></div>`;
   const error = JD.error ? `<div class="settings-error mb12" role="alert">${esc(JD.error)}</div>` : '';
   if (JD.view === 'history') {
     const items = JD.history?.items;
     return `<div style="padding:20px 22px">${head}${error}${items == null ? loading() : items.length
-      ? `<div class="jd-history">${items.map(c => `<div class="jd-history-row" data-jd-change-source="${c.change_source}"><div class="row between gap8"><span class="small b">${esc(c.change_source)}</span><span class="xs muted">${esc(new Date(c.created_at + 'Z').toLocaleString())}</span></div><div class="xs mono ellipsis">${esc(c.field_path)}</div><div class="xs muted">${jdValue(c.old_value)} → ${jdValue(c.new_value)}</div></div>`).join('')}</div>`
+      ? `<div class="jd-history">${items.map(c => `<div class="jd-history-row" data-jd-change-source="${c.change_source}"><div class="row between gap8"><span class="small b">${esc(c.change_source)}</span><span class="xs muted">${esc(fmtDateTime(c.created_at))}</span></div><div class="xs mono ellipsis">${esc(c.field_path)}</div><div class="xs muted">${jdValue(c.old_value)} → ${jdValue(c.new_value)}</div></div>`).join('')}</div>`
       : '<div class="small muted">No changes recorded yet.</div>'}</div>`;
   }
   if (!data.structured_description) {
@@ -148,7 +157,7 @@ function renderJobStructured(job) {
   }
   const unmatched = JD.unmatched.length ? `<div class="box warn small" data-jd-unmatched role="status"><strong>Saved, but not applied to the requirements:</strong> ${JD.unmatched.map(v => esc(v)).join(' · ')}. Each matches no single requirement from the posting (or several), so ranking and tailoring still read the parsed requirements for it.</div>` : '';
   const stale = data.stale ? `<div class="box warn small" data-jd-stale>The posting changed after it was parsed. Ranking and tailoring use the posting as written until it is parsed again.</div>` : '';
-  return `<div style="padding:20px 22px" class="col gap14">${head}${error}${unmatched}${stale}${jdComparison(data)}${jdSummary(data)}
+  return `<div style="padding:20px 22px" class="col gap14">${head}${error}${unmatched}${stale}${jdComparison(data)}${jdSummary(data, job)}
     <div><div class="caps mb8">REQUIREMENTS · IN THE EMPLOYER'S WORDS</div>${requirements.length
       ? `<div class="col gap6">${jdRequirementGroups(requirements).map(jdRequirementItem).join('')}</div>`
       : '<div class="small muted">No requirements were extracted from this posting.</div>'}</div>

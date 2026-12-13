@@ -66,17 +66,21 @@ describe('reviewer notes on Approvals', () => {
     return view().querySelector('#approval-review');
   };
 
-  it('shows the score, leads with what holds up, then packet issues and job gaps', () => {
+  it('leads with what the resume does not show, then other reviewer notes and what holds up', () => {
     const section = show({ reviewer_score: 45, review: [
       { tone: 'good', text: 'Strong Python backend' },
       { tone: 'warn', text: 'No Salesforce experience' },
       { tone: 'bad', text: 'Cites evidence that does not exist' }] });
-    expect(section.textContent).toContain('45 / 100');
-    expect(section.textContent).toContain('FIX BEFORE SENDING · 1');
-    expect(section.textContent).toContain("JOB REQUIREMENTS THE RESUME DOESN'T SHOW · 1");
+    // The score sits in the header ("Resume review 45"), not repeated in the section.
+    expect(section.textContent).not.toContain('/ 100');
+    expect(view().querySelector('.appr-head').textContent).toContain('Resume review 45');
+    expect(section.textContent).toContain('1 not shown in the resume');
+    expect(section.textContent).toContain('No Salesforce experience');
+    // No failing check lists this note, so the review keeps it.
+    expect(section.textContent).toContain('OTHER REVIEWER NOTES · 1');
     expect(section.textContent).toContain('WHAT HOLDS UP · 1');
     expect([...section.querySelectorAll('.pretty')].map(n => n.textContent)).toEqual(
-      ['Strong Python backend', 'Cites evidence that does not exist', 'No Salesforce experience']);
+      ['Cites evidence that does not exist', 'Strong Python backend']);
   });
 
   it('treats a note as text, not markup', () => {
@@ -101,8 +105,10 @@ describe("this job's application questions on Approvals", () => {
   const show = answers => { ui.D.approval = approval({ answers }); ui.render(); return view().textContent; };
 
   it('says the questions are not known yet instead of listing other jobs\' answers', () => {
-    expect(show({ items: [], known: false })).toContain("This job's application questions aren't known yet");
-    expect(show([])).toContain("This job's application questions aren't known yet");
+    // An empty section is one line, not a paragraph.
+    expect(show({ items: [], known: false })).toContain('No application questions known yet');
+    expect(show([])).toContain('No application questions known yet');
+    expect(view().querySelector('[data-answers-empty]').textContent.trim()).toBe('No application questions known yet · paste them in Job insights');
   });
 
   it('flags an answer written for another job and one that needs the person', () => {
