@@ -17,7 +17,7 @@
     </div>
     <nav id="nav">
       <div class="nav-group"><div class="nav-caps">WORKSPACE</div>
-        {% for id, label in [('overview','Overview'),('today','Today'),('discovery','Discovery'),('tailor','Tailor'),('approvals','Approvals'),('tracker','Tracker')] %}
+        {% for id, label in [('overview','Overview'),('today','Today'),('discovery','Discovery'),('tailor','Tailor'),('approvals','Approvals'),('tracker','Tracker'),('outreach','Outreach')] %}
         <a class="nav-btn" href="#{{ id }}"><span>{{ label }}</span></a>
         {% endfor %}
       </div>
@@ -57,6 +57,7 @@
 <script src="/static/inbox.js?v={{ version }}"></script>
 <script src="/static/guide.js?v={{ version }}"></script>
 <script src="/static/job_insights.js?v={{ version }}"></script>
+<script src="/static/outreach.js?v={{ version }}"></script>
 <script src="/static/app.js?v={{ version }}"></script>
 </body>
 </html>

@@ -2931,7 +2931,7 @@ The tools cover jobs **waiting for tailoring**, **waiting for review** and **app
 - **Failed reviews:** `Show me applications rejected during review because of unsupported claims.` (uses `get_bulk_operation_status` decisions and reasons)
 - **Status:** `Show me the status of my latest bulk tailoring operation.`
 
-The built-in MCP prompts **tailor_jobs**, **review_applications** and **apply_to_jobs** (in Claude Desktop's prompt/attachment menu) start each workflow with the rules included.
+The built-in MCP prompts **tailor_jobs**, **review_applications**, **apply_to_jobs** and **outreach_round** (in Claude Desktop's prompt/attachment menu) start each workflow with the rules included.
 
 ### Claude Desktop vs backend mode
 
@@ -3013,6 +3013,57 @@ Rank / Tailor / Review
       ↓
 Configured Model API
 ```
+
+### 10c. Recruiter outreach (LinkedIn, run by Claude)
+
+Recruiter outreach for jobs abroad that come with visa sponsorship. Job Hunt OS plans and remembers; Claude, in your
+own browser, does every LinkedIn step and records the result through the `outreach_*` tools. **Job Hunt OS never logs
+in to, scrapes or sends anything on LinkedIn**, and it stores no LinkedIn password, cookie or session.
+
+| Step | Job Hunt OS | Claude in your browser |
+| --- | --- | --- |
+| Companies | Holds companies, visa-sponsor evidence (always with its source URL) and a local copy of the IND register (NL) | Researches companies with no register entry and saves the evidence |
+| Search | Plans 1–3 LinkedIn people searches with the country's geo filter; counts searches against the month's budget | Runs the search and submits each results page |
+| Selection | Scores recruiters (hard filters + 0–100 score, tunable in Settings → Outreach) and removes duplicates | Confirms borderline picks |
+| Invites | Builds the queue within the caps; drafts notes of 200 characters or fewer; hands out one invite at a time under a lease | Checks the name in the dialog, sends, records the result |
+| Follow-ups | Lists acceptance checks; offers up to 2 matching open jobs from your pipeline; validates and stores drafts | Writes the message, sends it after your approval, records it |
+
+**Nothing is sent without your approval.** Claude shows you a round's queue and calls `outreach_approve_invite_queue`
+only after your yes (or you press **Approve this queue** on the Outreach screen). Follow-up drafts are approved the
+same way. Before every send Claude calls `outreach_confirm_invite_target` with the name the dialog shows; Job Hunt OS
+answers `go` or records the skip itself (wrong name, LinkedIn asks for the recipient's email, already pending).
+If a lease runs out with no result the invite becomes **uncertain** and is never sent again automatically; settle it
+on the Outreach screen after checking LinkedIn's sent invitations.
+
+Default caps (Settings → Outreach; they fit a free account and reset in your time zone, IST by default):
+
+| Budget | Cap | Resets |
+| --- | --- | --- |
+| Connection invites | 30 a day, 90 a week | Midnight / Monday 00:00 |
+| Invites with a note | 3 a month | The 1st |
+| People searches | 60 a month | The 1st |
+| Follow-up messages | 25 a day | Midnight |
+
+Usage is counted from what really happened (sent invites, counted searches, sent messages), so retries never
+double-count. When LinkedIn shows a limit, Claude records `limit_hit` and **every** queue pauses until the next
+weekly reset; resume early from the Outreach screen.
+
+**Start:** set your invite pitch in Settings → Outreach (one-line pitch, roles, where you are based, sign-off; an empty
+field means no note is drafted, nothing is invented). Then import your tracker — Outreach → Import / export, or ask
+Claude `Import ~/Downloads/Recruiter_Outreach_Tracker.xlsx as a dry run` — so everyone already contacted is in the skip
+list. People are matched by LinkedIn slug; rows without a profile link are matched on name + company and flagged as
+needing a link. Visa-evidence text in the sheet has no source URL, so it is kept as a note, not as evidence.
+Re-importing, or importing an export, changes nothing. Then use the **outreach_round** MCP prompt:
+`Run an outreach round for 5 companies in NL`.
+
+Export (Outreach → Download .xlsx, or `outreach_export_tracker`) writes the tracker's own tabs, header style and status
+dropdowns, a tab per round and a Summary of COUNTIF formulas; it never deletes a tab it did not create.
+
+Optional: `OUTREACH_APIFY_SEARCH_ENABLED=true` plus `OUTREACH_APIFY_PEOPLE_ACTOR` lets an account opt in (Settings →
+Outreach) to running the people search through Apify instead of the browser. Off by default.
+`OUTREACH_WEEKLY_CHECK_INTERVAL_MINUTES` (default 0, off) schedules the weekly check, which only drafts.
+Out of scope: any LinkedIn automation by Job Hunt OS itself, LinkedIn Premium, finding or storing recruiters' email
+addresses, and visa or legal advice (the module records evidence only).
 
 ## 11. Resume Data & Verification
 

@@ -21,6 +21,8 @@ cryptography>=42,<51
 tzdata>=2024.1
 mcp>=2.3,<3
 pyyaml>=6.0,<7
+# Recruiter outreach tracker import and export (app.services.outreach.tracker_*).
+openpyxl>=3.1,<4
 # Browser fallback for job-description recovery. The Chromium runtime is a separate step:
 #   python -m playwright install chromium          (local)
 #   python -m playwright install --with-deps chromium   (Debian/Ubuntu servers, installs system libraries)
