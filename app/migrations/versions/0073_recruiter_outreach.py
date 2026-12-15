@@ -5,11 +5,11 @@ recruiters (one row per LinkedIn slug), outreach rounds, connection invites (lea
 messages and replies, counted people searches, limit pauses, and an append-only history of every status change.
 Nothing here is a LinkedIn credential, cookie or session.
 
-Additive: new owned tables only. Downgrade drops them. An install that ran this step while it was numbered 0071 keeps
-its tables (only missing ones are created) and gets main's 0071 reason check re-applied where it was skipped.
+Additive: new owned tables only. Downgrade drops them. An install that ran this step while it was numbered 0071 or 0072
+keeps its tables (only missing ones are created) and gets main's 0071 and 0072 applied where they were skipped.
 
-Revision ID: 0072
-Revises: 0071
+Revision ID: 0073
+Revises: 0072
 Create Date: 2026-12-02 12:00:00
 """
 import importlib.util
@@ -19,8 +19,8 @@ from pathlib import Path
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '0072'
-down_revision: str | None = '0071'
+revision: str = '0073'
+down_revision: str | None = '0072'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -31,23 +31,32 @@ TABLES = ('outreach_companies', 'outreach_countries', 'outreach_events', 'outrea
 def upgrade() -> None:
     inspector = sa.inspect(op.get_bind())
     existing = set(inspector.get_table_names())
-    # An install that ran this migration while it was numbered 0071 (before main's 0071 took that number) already has
-    # these tables and stands at '0071' without main's change: create only what is missing, and repair that change.
+    # An install that ran this migration while it was numbered 0071 or 0072 (before main took those numbers) already has
+    # these tables and is stamped past main's changes: create only what is missing, and apply the changes it skipped.
     for table in TABLES:
         if table not in existing:
             globals()[f"_create_{table}"]()
-    _repair_insight_before_approval(inspector)
+    _repair_insight_before_approval(inspector, existing)
+    _repair_resume_families(inspector, existing)
 
 
-def _repair_insight_before_approval(inspector) -> None:
-    checks = inspector.get_check_constraints('job_insight_tasks') if 'job_insight_tasks' in inspector.get_table_names() \
-        else []
+def _repair_insight_before_approval(inspector, existing: set[str]) -> None:
+    checks = inspector.get_check_constraints('job_insight_tasks') if 'job_insight_tasks' in existing else []
     reason = next((c for c in checks if c.get('name') == 'ck_job_insight_tasks_reason'), None)
     if reason is not None and 'BEFORE_APPROVAL' not in str(reason.get('sqltext', '')):
-        spec = importlib.util.spec_from_file_location("_repair_0071", Path(__file__).parent / "0071_insight_before_approval.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        module.upgrade()
+        _run_skipped('0071_insight_before_approval')
+
+
+def _repair_resume_families(inspector, existing: set[str]) -> None:
+    if 'resumes' in existing and 'family_id' not in {c['name'] for c in inspector.get_columns('resumes')}:
+        _run_skipped('0072_resume_families')
+
+
+def _run_skipped(name: str) -> None:
+    spec = importlib.util.spec_from_file_location(f"_skipped_{name}", Path(__file__).parent / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.upgrade()
 
 
 def _create_outreach_companies() -> None:

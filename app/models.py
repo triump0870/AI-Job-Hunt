@@ -287,6 +287,10 @@ class Resume(Base):
     domain: Mapped[str | None] = mapped_column(String(80), nullable=True)
     roles: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     domains: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    # Versions of one resume (app.services.resume_verification.family_of) share the id of its first version; NULL is
+    # a version that is its own resume. Archiving puts a whole resume away (out of the list and of resume matching).
+    family_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 

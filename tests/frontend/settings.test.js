@@ -8,7 +8,7 @@ const settingsSource = readFileSync('app/static/settings.js', 'utf8');
 const resumeDataSource = readFileSync('app/static/resume_data.js', 'utf8');
 const jobDataSource = readFileSync('app/static/job_data.js', 'utf8');
 const appSource = readFileSync('app/static/app.js', 'utf8').split('/* ───────────── boot ───────────── */')[0];
-const names = ['S', 'D', 'A', 'wkState', 'setF', 'render', 'readHash', 'setHash', 'orchState', 'settingsNavigate', 'settingsChanges', 'settingsPayload', 'settingsDirty', 'settingsCanLeave', 'settingsSave', 'settingsUploadResume', 'profileCompleteness', 'addTags', 'commitTag', 'SETTING_ERRORS', 'SETTINGS_SUCCESS', 'SETTINGS_SECTIONS', 'SETTINGS_ACTIONS', 'RD', 'resumeDataDirty', 'rdReset', 'JD', 'renderJobStructured', 'jobDataInput', 'packetLength'];
+const names = ['S', 'D', 'A', 'wkState', 'setF', 'render', 'readHash', 'setHash', 'orchState', 'settingsNavigate', 'settingsChanges', 'settingsPayload', 'settingsDirty', 'settingsCanLeave', 'settingsSave', 'settingsUploadResume', 'profileCompleteness', 'addTags', 'commitTag', 'SETTING_ERRORS', 'SETTINGS_SUCCESS', 'SETTINGS_SECTIONS', 'SETTINGS_ACTIONS', 'RD', 'resumeDataDirty', 'rdReset', 'JD', 'renderJobStructured', 'jobDataInput', 'packetLength', 'rdRoleLooksPartial'];
 let ui, fetchMock, context;
 function response(data, status = 200) { return { ok: status < 400, status, text: async () => JSON.stringify(data) }; }
 function data() {
@@ -63,7 +63,7 @@ beforeEach(() => {
   context.fetch = fetchMock; context.confirm = confirm;
   ui.S.forms = {}; ui.S.busy = {}; ui.S.screen = 'settings'; ui.S.settingsSection = 'profile';
   Object.keys(ui.SETTING_ERRORS).forEach(k => delete ui.SETTING_ERRORS[k]);
-  ui.rdReset(); ui.RD.viewId = null; ui.RD.tab = 'structured'; ui.RD.changes = null; ui.RD.raw = null; ui.RD.decisions = {}; ui.RD.loading = false;
+  ui.rdReset(); ui.RD.viewId = null; ui.RD.tab = 'structured'; ui.RD.changes = null; ui.RD.raw = null; ui.RD.decisions = {}; ui.RD.loading = false; ui.RD.uploaded = null; ui.RD.page = 'list'; ui.RD.pendingUpload = null; ui.RD.fetchedFor = null; ui.RD.renaming = null;
   Object.assign(ui.D, data(), { settingsLoadError: '', resumeData: undefined }); ui.render();
 });
 
@@ -269,7 +269,7 @@ describe('focused settings UI', () => {
     await ui.settingsUploadResume(new File(['test'], 'test.txt'));
     expect(fetchMock.mock.calls[1][0]).toBe('/api/settings/resume?resume_id=3');
     expect(ui.S.forms.resumes.master_resume).toBe('Unsaved resume');
-    expect(ui.SETTINGS_SUCCESS.resumes).toContain('make it active when you want it used');
+    expect(ui.SETTINGS_SUCCESS.resumes).toContain('Choose above whether to use it now');
     confirm.mockReturnValue(true);
     fetchMock.mockResolvedValueOnce(response({})).mockResolvedValueOnce(response({ active: null, current: null, versions: [], policy: {} })).mockResolvedValueOnce(response({ ...ui.D.profile, master_resume: 'From file' }));
     await ui.A['rd-activate']({ dataset: { id: '2' } });
@@ -357,7 +357,7 @@ describe('focused settings UI', () => {
   it('shows the AI structuring while it runs and how it ended, and queues it from Re-parse with AI', async () => {
     const progress = { blocking: [], sections: [], entries: [], percent: 0, counts: { VERIFIED: 0, EDITED: 0, REJECTED: 0 }, needs_review: 0 };
     const current = { ...resumeCard(), revision: 0, structured: {}, progress, ai_parse: { active: true, status: 'PENDING', note: 'Structuring with AI…', dropped: 0 } };
-    resumesLoaded([resumeCard()]); ui.D.resumeData.current = current; section('resumes');
+    resumesLoaded([resumeCard()]); ui.D.resumeData.current = current; ui.RD.page = 'resume'; section('resumes');
     expect(document.querySelector('[data-rd-ai-parse]').dataset.rdAiParse).toBe('active');
     expect(document.querySelector('[data-act="rd-reparse"][data-ai="1"]').disabled).toBe(true);
     ui.D.resumeData.current = { ...current, ai_parse: { active: false, status: 'COMPLETED', outcome: 'filled', note: 'Filled from the AI parse', dropped: 2 } };
@@ -374,8 +374,13 @@ describe('focused settings UI', () => {
     expect(document.querySelector('[data-rd-ai-parse]').dataset.rdAiParse).toBe('active');
   });
   it('deleting a resume asks once, keeps text drafts, and the active one cannot be deleted', async () => {
-    resumesLoaded([resumeCard(), resumeCard({ id: 2, name: 'older.pdf', version: 2, is_active: false })]); section('resumes');
+    // Versions are deleted on their resume's page; the list deletes nothing.
+    resumesLoaded([resumeCard({ family_id: 1 }), resumeCard({ id: 2, family_id: 1, name: 'older.pdf', version: 2, is_active: false })]); section('resumes');
+    expect(document.querySelector('[data-act="rd-delete-version"]')).toBeNull();
+    ui.D.resumeData.current = { ...resumeCard({ id: 2, family_id: 1, version: 2, is_active: false }), structured: {}, progress: { blocking: [], sections: [], entries: [], percent: 0, counts: {} } };
+    ui.RD.page = 'resume'; ui.render();
     expect([...document.querySelectorAll('[data-act="rd-delete-version"]')].map(b => b.dataset.id)).toEqual(['2']);
+    ui.RD.page = 'list'; ui.render();
     ui.setF('resumes', 'master_resume', 'Draft');
     confirm.mockReturnValueOnce(false);
     await ui.A['rd-delete-version']({ dataset: { id: '2', name: 'older.pdf · v2' } }); expect(fetchMock).not.toHaveBeenCalled();
@@ -400,7 +405,7 @@ describe('focused settings UI', () => {
     const renamed = ui.D.resumeData.versions.find(v => v.id === 2);
     expect(renamed).toMatchObject({ name: 'Leadership CV', is_active: false, roles: ['Lead'], version: 2 });
     expect(ui.RD.renaming).toBeNull();
-    expect(document.querySelector('[data-rd-resume="2"] strong').textContent).toBe('Leadership CV · v2');
+    expect(document.querySelector('[data-rd-resume="2"] strong').textContent).toBe('Leadership CV');
   });
   it('requires saved text for evidence extraction', async () => {
     resumesLoaded(); section('resumes'); ui.setF('resumes', 'master_resume', 'Draft');
@@ -524,6 +529,137 @@ describe('resume data', () => {
     section('resume-data'); await settle();
   }
 
+  // A detail whose only required sections are filled, so nothing looks misread unless a test makes it.
+  function clean(overrides = {}) {
+    const base = detail();
+    return detail({ progress: { ...base.progress, sections: base.progress.sections.map(s => s.section === 'projects' ? { ...s, required: false } : s) }, ...overrides });
+  }
+  it('flags lines that look misread and holds back Verify all in their sections', async () => {
+    await open(clean());
+    expect(document.querySelector('[data-rd-misread-notice]')).toBeNull();
+    expect(document.querySelector('[data-act="rd-verify-section"][data-section="experience"]')).not.toBeNull();
+    const base = clean(), structured = { ...base.structured,
+      skills: [],
+      experience: [{ ...base.structured.experience[0], company: '', achievements: [{ id: 'ach_frag', text: 'resulting in 30% faster retrieval', verification: verification('UNVERIFIED') }, { id: 'ach_ok', text: 'iOS app shipped to 1M users', verification: verification('UNVERIFIED') }] }],
+      projects: [{ id: 'proj_frag', name: 'Chroma.', description: '', achievements: [], verification: verification('UNVERIFIED') }, { id: 'proj_ok', name: 'Knowledge Assistant', description: 'RAG search', achievements: [], verification: verification('UNVERIFIED') }],
+      education: [{ id: 'edu_half', degree: 'Bachelor of Technology', institution: '', university: '', verification: verification('UNVERIFIED') }] };
+    const progress = { ...base.progress, sections: [...base.progress.sections, { section: 'education', label: 'education', state: 'UNVERIFIED', required: true, counts: { UNVERIFIED: 1 } }] };
+    ui.D.resumeData = undefined; await open(clean({ structured, progress }));
+    const notice = document.querySelector('[data-rd-misread-notice]');
+    expect(notice.textContent).toContain('look misread');
+    expect(notice.textContent).toContain('Skills');  // required and empty
+    expect(notice.querySelector('[data-act="rd-reparse"][data-ai="1"]')).not.toBeNull();
+    const flagged = [...document.querySelectorAll('[data-rd-misread]')].map(el => el.closest('[data-rd-item]').dataset.rdItem);
+    expect(flagged).toEqual(expect.arrayContaining(['exp_zendrive_2024', 'ach_frag', 'proj_frag', 'edu_half']));
+    expect(flagged).not.toContain('ach_ok');
+    expect(flagged).not.toContain('proj_ok');
+    expect(document.querySelector('[data-act="rd-verify-section"][data-section="experience"]')).toBeNull();
+    expect(document.querySelector('[data-rd-section="experience"] [data-rd-verify-held]')).not.toBeNull();
+  });
+  it('says a verified resume still has misread lines', async () => {
+    const base = clean();
+    await open(clean({ verification_status: 'VERIFIED', structured: { ...base.structured, projects: [{ id: 'p1', name: 'Assistant', description: 'Details Designed RAG pipelines', achievements: [], verification: verification('VERIFIED') }] } }));
+    expect(document.querySelector('[data-rd-misread-notice]').textContent).toContain('Verified, but 1 line looks misread');
+  });
+  it('warns about an unfinished role tag and roles two resumes both target', async () => {
+    const tagged = clean({ domains: [{ domain: 'Backend', roles: ['Sta', 'Lead Engineer', 'Staff Software Engineer'] }] });
+    route({ 'GET /api/settings/resume': { active: tagged, versions: [tagged, { id: 4, name: 'master.txt', version: 1, is_active: false, verification_status: 'VERIFIED', setups: [], domains: [{ domain: 'Backend', roles: ['Lead Engineer'] }] }], policy: {} } });
+    section('resume-data'); await settle();
+    expect(document.querySelector('[data-rd-page] [data-rd-tag-partial]').textContent).toContain('“Sta”');
+    expect(document.querySelector('[data-rd-page] [data-rd-tag-shared="4"]').textContent).toContain('Lead Engineer');
+    ui.A['rd-back']();  // the list warns on each resume's card too
+    expect(document.querySelector('[data-rd-resume="5"] [data-rd-tag-partial]').textContent).toContain('“Sta”');
+    expect(document.querySelector('[data-rd-resume="4"] [data-rd-tag-shared="5"]').textContent).toContain('Lead Engineer');
+    expect(document.querySelector('[data-rd-resume="4"] [data-rd-tag-partial]')).toBeNull();
+  });
+  it('tells a finished role from an unfinished one', () => {
+    const known = ['Staff Engineer', 'AI Engineering Manager', 'AI Engineer', 'Lead Engineer'];
+    expect(ui.rdRoleLooksPartial('Sta', known)).toBe(true);
+    expect(ui.rdRoleLooksPartial('Lead Eng', known)).toBe(true);
+    expect(ui.rdRoleLooksPartial('AI Engineer', known)).toBe(false);
+    expect(ui.rdRoleLooksPartial('Staff Engineer', known)).toBe(false);
+    expect(ui.rdRoleLooksPartial('Founder', known)).toBe(false);
+  });
+  it('does not save a half-typed role as a tag', async () => {
+    await open(clean({ domains: [{ domain: 'Backend', roles: ['Staff Engineer'] }] }));  // a known role "Sta" starts
+    ui.S.tagEdit = 'version:5'; ui.S.forms.rtag = { groups: [0], domain_0: 'Backend', roles_0: ['Lead Engineer'] }; ui.render();
+    document.getElementById('rtag-roles_0').value = 'Sta';
+    await ui.A['rtag-save']({ dataset: { kind: 'version', id: '5' } });
+    const puts = () => fetchMock.mock.calls.filter(([url, opt]) => url === '/api/resumes/5/tags' && opt?.method === 'PUT');
+    expect(puts().length).toBe(0);
+    expect(document.getElementById('toast').textContent).toContain('looks unfinished');
+    document.getElementById('rtag-roles_0').value = 'Staff Engineer';  // a finished role typed without Enter is kept
+    await ui.A['rtag-save']({ dataset: { kind: 'version', id: '5' } });
+    expect(JSON.parse(puts()[0][1].body).domains[0].roles).toEqual(['Lead Engineer', 'Staff Engineer']);
+  });
+  it('asks once whether an uploaded resume should replace the active one', async () => {
+    const old = clean(), fresh = { ...resumeCard({ id: 9, name: 'new.pdf', version: 3, is_active: false }) };
+    route({ 'POST /api/profile/resume': { resume_id: 9, is_active: false }, 'GET /api/settings/resume': { active: old, current: { ...clean(), id: 9, name: 'new.pdf', is_active: false }, versions: [old, fresh], policy: {} } });
+    section('resume-data'); await settle();
+    await ui.settingsUploadResume(new File(['x'], 'new.pdf'));
+    const prompt = document.querySelector('[data-rd-upload-prompt="9"]');
+    expect(prompt.textContent).toContain('still the one used');
+    expect(prompt.querySelector('[data-act="rd-activate"][data-id="9"]')).not.toBeNull();
+    await ui.A['rd-upload-keep']();
+    expect(document.querySelector('[data-rd-upload-prompt]')).toBeNull();
+  });
+  it('lists one card per resume, its versions on its own page, and links that page', async () => {
+    const newer = detail({ id: 7, family_id: 5, version: 9, is_active: false, name: 'AI resume', created_at: '2026-12-01T10:00:00' });
+    const older = { ...detail({ name: 'AI resume', created_at: '2026-01-01T10:00:00' }), family_id: 5 };
+    const other = { ...resumeCard({ id: 8, name: 'EM resume', version: 3, is_active: false }) };
+    route({ 'GET /api/settings/resume': { active: older, current: older, versions: [newer, other, older], policy: {} } });
+    section('resumes'); await settle();
+    expect([...document.querySelectorAll('[data-rd-family]')].map(c => c.dataset.rdFamily)).toEqual(['5', '8']);  // active first
+    const card = document.querySelector('[data-rd-family="5"]');
+    expect(card.textContent).toContain('AI resume'); expect(card.textContent).toContain('2 versions');
+    expect(document.getElementById('rd-detail')).toBeNull();  // the review is on the resume's page, not the list
+    await ui.A['rd-open']({ dataset: { id: '5' } });
+    expect(location.hash).toBe('#settings/resumes/5');
+    const rows = [...document.querySelectorAll('.rd-version-row')];
+    expect(rows.map(r => r.querySelector('strong').textContent)).toEqual(['Version 2', 'Version 1']);
+    expect(rows[1].getAttribute('aria-current')).toBe('true');
+    expect(document.querySelector('.rd-title').textContent).toBe('Version 1 of 2');
+    ui.A['rd-back']();
+    expect(location.hash).toBe('#settings/resumes');
+    expect(document.querySelector('[data-rd-page]')).toBeNull();
+  });
+  it('archives a resume onto a shelf and restores it', async () => {
+    const em = resumeCard({ id: 8, name: 'EM resume', version: 3, is_active: false });
+    let archivedAt = null;
+    route({ 'POST /api/resumes/8/archive': body => { archivedAt = body.archived ? '2026-12-13T10:00:00' : null; return { family_id: 8, archived: body.archived, versions: [8] }; },
+      'GET /api/settings/resume': () => ({ active: clean(), current: clean(), versions: [clean(), { ...em, archived_at: archivedAt }], policy: {} }) });
+    section('resumes'); await settle();
+    expect(document.querySelector('[data-rd-family="5"] [data-act="rd-archive"]')).toBeNull();  // never the active one
+    await ui.A['rd-archive']({ dataset: { id: '8', archived: '1' } });
+    expect(document.querySelector('.rd-library > .rd-library-list [data-rd-family="8"]')).toBeNull();
+    expect(document.querySelector('[data-settings-details="resume-archived"] [data-rd-family="8"]')).not.toBeNull();
+    await ui.A['rd-archive']({ dataset: { id: '8', archived: '0' } });
+    expect(document.querySelector('.rd-library > .rd-library-list [data-rd-family="8"]')).not.toBeNull();
+  });
+  it('asks whether a picked file is a new resume or a new version, preselecting the resume with its name', async () => {
+    const ai = { ...resumeCard({ id: 5, name: 'AI resume', version: 2 }), file: { id: 1, filename: 'ai.pdf', size: 2048 } };
+    const em = resumeCard({ id: 8, name: 'EM resume', version: 3, is_active: false, file: { id: 2, filename: 'em.pdf', size: 2048 } });
+    let sent = null;
+    route({ 'GET /api/settings/resume': { active: clean(), current: clean(), versions: [ai, em], policy: {} },
+      'POST /api/profile/resume': { resume_id: 11, family_id: 8, is_active: false } });
+    fetchMock.mockImplementationOnce(async () => response({ active: clean(), current: clean(), versions: [ai, em], policy: {} }));
+    section('resumes'); await settle();
+    const realFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation(async (url, opt = {}) => { if (url === '/api/profile/resume') sent = opt.body; return realFetch(url, opt); });
+    context.rdChooseUpload(new File(['x'], 'em.pdf'));
+    const chooser = document.querySelector('[data-rd-upload-chooser]');
+    expect(chooser.querySelector('select').value).toBe('8');
+    expect(chooser.querySelector('input[value="version"]').checked).toBe(true);
+    await ui.A['rd-upload-go']();
+    expect(sent.get('version_of')).toBe('8');
+    expect(ui.SETTING_ERRORS.resumes).toBeUndefined(); expect(ui.RD.page).toBe('resume'); expect(ui.RD.viewId).toBe(11);
+    // A file no resume has opens as a new resume unless the person picks one.
+    ui.RD.page = 'list'; ui.render();
+    context.rdChooseUpload(new File(['x'], 'staff.pdf'));
+    expect(document.querySelector('[data-rd-upload-chooser] input[value="new"]').checked).toBe(true);
+    ui.A['rd-upload-cancel']();
+    expect(document.querySelector('[data-rd-upload-chooser]')).toBeNull();
+  });
   it('shows verification progress, statuses and blocks Verify Resume while items need review', async () => {
     await open();
     const view = document.getElementById('view').innerHTML;
@@ -588,7 +724,9 @@ describe('resume data', () => {
     ui.A['rd-edit']({ dataset: { section: 'summary' } });
     input('rd-summary-text', 'New summary');
     await ui.A['settings-save']({ dataset: { form: 'resume-data' } });
-    expect(ui.SETTING_ERRORS['resume-data']).toContain('were not saved');
+    expect(ui.SETTING_ERRORS['resume-data']).toContain('Your edits are still open');
+    expect(ui.RD.editing).toBe('summary');  // the draft survives the reload
+    expect(ui.resumeDataDirty()).toBe(true);
   });
   it('asks before discarding edits when cancelling, switching tabs or leaving settings', async () => {
     await open();
@@ -637,15 +775,20 @@ describe('resume data', () => {
     const old = detail({ id: 4, name: 'old.pdf', version: 1, is_active: false });
     await open(detail(), { 'GET /api/settings/resume?resume_id=4': { active: detail(), current: old, versions: [detail(), old], policy: {} },
       'POST /api/resumes/4/activate': detail(), 'PUT /api/settings/resume/policy': body => { policy = body; return { allow_unverified_resume_facts: true, ranking_uses_unverified: true }; } });
-    expect(document.getElementById('view').textContent).toContain('used by ML roles');
     expect(document.querySelector('[data-act="rd-default"]')).toBeNull();
+    ui.A['rd-back']();  // the list shows each resume's searches; Open goes back to the resume's page
+    expect(document.getElementById('view').textContent).toContain('used by ML roles');
+    expect(document.querySelector('[data-rd-ai-use]')).not.toBeNull();  // how AI uses resumes: shown, not folded away
+    await ui.A['rd-open']({ dataset: { id: '5' } });
+    expect(document.querySelector('[data-rd-page]')).not.toBeNull();
     // Viewing another version opens it for editing without making it active.
     await ui.A['rd-view']({ dataset: { id: '4' } });
     expect(fetchMock.mock.calls.some(([url]) => url === '/api/settings/resume?resume_id=4')).toBe(true);
     expect(fetchMock.mock.calls.some(([url, opt]) => url.includes('/activate') && opt?.method === 'POST')).toBe(false);
     expect(document.getElementById('view').textContent).toContain('This resume is not active');
     await ui.A['rd-activate']({ dataset: { id: '4' } });
-    expect(ui.RD.viewId).toBeNull();
+    expect(ui.RD.viewId).toBe(4);  // the page stays on the version just made active
+    ui.A['rd-back']();  // the policy is on the list
     await ui.A['rd-policy']({ dataset: { key: 'allow_unverified_resume_facts' }, checked: true });
     expect(policy).toEqual({ allow_unverified_resume_facts: true });
     expect(ui.D.resumeData.policy.allow_unverified_resume_facts).toBe(true);
@@ -803,7 +946,7 @@ describe('resume data', () => {
     ui.A['rd-next']();
     expect(document.activeElement.getAttribute('aria-label')).toBe('Verify');
     expect(document.activeElement.closest('[data-rd-item]').dataset.rdItem).toBe('summary');
-    expect(document.querySelector('label.rd-upload input#resume-file')).toBeTruthy();  // upload from the library header
+    expect(document.querySelector('input#resume-file-version').dataset.versionOf).toBe('5');  // a new version, from its page
   });
   it('handles no resume and load failures', async () => {
     route({ 'GET /api/settings/resume': { active: null, versions: [], policy: {} } });

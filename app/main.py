@@ -14,6 +14,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -53,6 +54,7 @@ from app.models import (
     Evidence,
     Job,
     KnowledgeAnswer,
+    Resume,
     ResumeDocument,
     ResumeVariant,
     SavedSearch,
@@ -967,7 +969,9 @@ def profile_patch(payload: ProfilePatch, db: Session = Depends(get_user_db)):
 
 
 @app.post("/api/profile/resume")
-async def resume_upload(file: UploadFile = File(...), db: Session = Depends(get_user_db)):
+async def resume_upload(file: UploadFile = File(...), version_of: int | None = Form(None),
+                        db: Session = Depends(get_user_db)):
+    """Upload a resume file: a new resume, or (`version_of`, any version's id) a new version of that resume."""
     allowed = {"text/plain", "application/pdf",
                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
     if file.content_type not in allowed:
@@ -1012,12 +1016,21 @@ async def resume_upload(file: UploadFile = File(...), db: Session = Depends(get_
     db.flush()
     # A new resume version (or the existing one for this exact file), parsed and unverified until reviewed. It does
     # not replace the active resume: only the account's first resume becomes active by itself.
+    target = db.get(Resume, version_of) if version_of else None
+    if version_of and target is None:
+        raise HTTPException(404, "Resume not found")
     version = resume_verification.record_version(db, profile, extracted, document=document, source="upload",
                                                  extraction=extraction)
+    if target is not None:
+        try:
+            resume_verification.add_to_family(db, version, target)
+        except resume_verification.UnknownItem as exc:
+            raise HTTPException(404, "Resume not found") from exc
     db.commit()
     db.refresh(document)
     return {"id": document.id, "filename": document.original_filename, "size": document.size,
-            "resume_id": version.id, "resume_version": version.version, "is_active": version.is_active}
+            "resume_id": version.id, "resume_version": version.version, "is_active": version.is_active,
+            "family_id": resume_verification.family_of(version)}
 
 
 @app.get("/api/profile/resume")

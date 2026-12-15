@@ -197,7 +197,7 @@ function miniMarkdown(md) {
 
 /* ───────────── routing + loading ───────────── */
 function setHash() {
-  const sub = S.screen === 'discovery' ? '/' + S.discMode : S.screen === 'today' ? '/' + S.todayVariant : S.screen === 'settings' ? '/' + S.settingsSection : S.screen === 'knowledge' ? '/' + S.knowledgeSection : S.screen === 'workers' ? '/' + wkState().tab : S.screen === 'outreach' ? '/' + outreachState().tab : S.screen === 'orchestration' && orchState().workspace !== 'pipeline' ? '/' + orchState().workspace : '';
+  const sub = S.screen === 'discovery' ? '/' + S.discMode : S.screen === 'today' ? '/' + S.todayVariant : S.screen === 'settings' ? '/' + S.settingsSection + (S.settingsSection === 'resumes' && RD.page === 'resume' && RD.viewId ? '/' + RD.viewId : '') : S.screen === 'knowledge' ? '/' + S.knowledgeSection : S.screen === 'workers' ? '/' + wkState().tab : S.screen === 'outreach' ? '/' + outreachState().tab : S.screen === 'orchestration' && orchState().workspace !== 'pipeline' ? '/' + orchState().workspace : '';
   // The open job rides along as ?job=<id>, so a reload or a shared link opens it again.
   const job = S.jobOpen || S.jobFromHash;
   const next = '#' + S.screen + sub + (job ? '?job=' + job : '');
@@ -208,7 +208,7 @@ function readHash() {
   const { path, params } = hashParts();
   const job = Number(params.get('job')) || null;
   S.jobFromHash = job && job !== S.jobOpen ? job : null;
-  const [screen, sub] = path.split('/');
+  const [screen, sub, third] = path.split('/');
   // The ranking tracker moved from Discovery to Running workers; old links still land on it.
   if (screen === 'discovery' && sub === 'ranking') { S.screen = 'workers'; wkState().tab = 'ranking'; return; }
   // AI models moved from Settings to AI Orchestration → Models.
@@ -219,6 +219,8 @@ function readHash() {
   if (SCREENS.includes(screen)) S.screen = screen;
   if (screen === 'workers' && WK_TABS.some(([id]) => id === sub)) wkState().tab = sub;
   if (screen === 'settings') S.settingsSection = settingsSection(sub);
+  // Settings → Resumes: the list, or one resume's page (#settings/resumes/<version id>).
+  if (screen === 'settings' && sub === 'resumes') { const id = Number(third) || null; RD.page = id ? 'resume' : 'list'; RD.viewId = id; }
   if (screen === 'knowledge') S.knowledgeSection = knowledgeSection(sub);
   if (screen === 'outreach' && typeof outreachState === 'function') outreachState().tab = outreachTab(sub);
   if (screen === 'discovery' && ['triage', 'table', 'review', 'setup'].includes(sub)) S.discMode = sub;
@@ -3160,8 +3162,15 @@ const A = {
   'rtag-add-group': () => { const groups = S.forms.rtag?.groups || [0]; setF('rtag', 'groups', [...groups, Math.max(-1, ...groups) + 1]); render(); },
   'rtag-remove-group': el => { const i = Number(el.dataset.index); setF('rtag', 'groups', (S.forms.rtag?.groups || []).filter(g => g !== i)); render(); },
   'rtag-cancel': () => { S.tagEdit = null; delete S.forms.rtag; render(); },
-  'rtag-save': el => busy('rtagSave', async () => {
-    document.querySelectorAll('input[data-tag][data-form="rtag"]').forEach(input => { if (input.value.trim()) commitTag(input, false); });
+  'rtag-save': el => {
+    // Text still typed in a role box is added as a role (read before the busy render redraws the boxes), unless it is
+    // the unfinished start of a known role ("Sta"): that would be saved as a tag nobody meant, so it is finished or
+    // cleared first.
+    const typed = [...document.querySelectorAll('input[data-tag][data-form="rtag"]')].filter(input => input.value.trim());
+    const partial = typed.find(input => input.dataset.tag.startsWith('roles_') && rdRoleLooksPartial(input.value));
+    if (partial) { partial.focus(); return toast(`“${partial.value.trim()}” looks unfinished: finish the role or clear it, then save`, true); }
+    typed.forEach(input => commitTag(input, false));
+    return busy('rtagSave', async () => {
     const body = resumeTagBody();
     const url = el.dataset.kind === 'file' ? `/api/profile/resumes/${el.dataset.id}/tags` : `/api/resumes/${el.dataset.id}/tags`;
     const out = await api(url, { method: 'PUT', body });
@@ -3169,7 +3178,8 @@ const A = {
     D.resumeData = await api(rdResumeUrl()).catch(() => D.resumeData);  // the resume being reviewed stays open
     const plan = await api('/api/jobs/resume/rematch?dry_run=true', { method: 'POST' }).catch(() => null);
     return { ...out, changing: plan?.changing || 0 };
-  }, out => out.changing ? `Tags saved — ${out.changing} existing job${out.changing === 1 ? '' : 's'} would now use another resume: use Re-match jobs to resume tags` : 'Tags saved — new jobs are matched with them'),
+  }, out => out.changing ? `Tags saved — ${out.changing} existing job${out.changing === 1 ? '' : 's'} would now use another resume: use Re-match jobs to resume tags` : 'Tags saved — new jobs are matched with them');
+  },
   'job-rematch': el => busy('rematch' + el.dataset.id, async () => {
     const ranked = D.jobModal?.id === Number(el.dataset.id) && D.jobModal.fit != null;
     const why = [el.dataset.pinned ? 'This replaces the resume you or its search chose with the one its tags match.' : '',
@@ -4069,7 +4079,8 @@ document.addEventListener('change', e => {
   if (el.dataset.filter && el.dataset.filter !== 'q') { S.filters[el.dataset.filter] = el.type === 'checkbox' ? el.checked : ['per_page', 'min_fit', 'max_fit'].includes(el.dataset.filter) ? Number(el.value) : el.value; S.filters.page = 1; load(); }
   if (el.dataset.triage && el.dataset.triage !== 'min_fit') { S.triage[el.dataset.triage] = el.type === 'checkbox' ? el.checked : el.value; load(); }
   if (el.dataset.actChange) A[el.dataset.actChange](el, e);
-  if (el.id === 'resume-file' && el.files[0]) { settingsUploadResume(el.files[0]); el.value = ''; }
+  if (el.id === 'resume-file' && el.files[0]) { rdChooseUpload(el.files[0]); el.value = ''; }
+  if (el.id === 'resume-file-version' && el.files[0]) { settingsUploadResume(el.files[0], Number(el.dataset.versionOf)); el.value = ''; }
 });
 document.addEventListener('focusout', e => {
   const el = e.target;

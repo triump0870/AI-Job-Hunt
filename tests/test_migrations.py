@@ -333,27 +333,27 @@ def test_0053_repairs_either_side_of_the_duplicate_0049_0050(tmp_path, old_pair)
     engine.dispose()
 
 
-def test_an_install_that_ran_outreach_as_0071_is_repaired(tmp_path):
-    """Recruiter outreach was first numbered 0071 and became 0072 when main's 0071 (the BEFORE_APPROVAL reason) landed.
-    An install that ran the old 0071 has the outreach tables and stands at '0071' without main's change: upgrading
-    must keep its outreach rows, create nothing twice, and apply the skipped reason check."""
-    engine = create_engine(f"sqlite:///{tmp_path / 'renumbered.db'}")
-    spec = importlib.util.spec_from_file_location("_outreach", MIGRATIONS_DIR / "versions" / "0072_recruiter_outreach.py")
-    outreach = importlib.util.module_from_spec(spec)
-    with engine.begin() as connection:
-        command.upgrade(alembic_config(connection), "0070")
-        context = MigrationContext.configure(connection)
-        from alembic.operations import Operations
+@pytest.mark.parametrize(("before", "ran_as"), [("0070", "0071"), ("0071", "0072")])
+def test_an_install_that_ran_outreach_under_an_earlier_number_is_repaired(tmp_path, before, ran_as):
+    """Recruiter outreach was numbered 0071, then 0072, and became 0073 as main took those numbers (the BEFORE_APPROVAL
+    reason, resume families). An install that ran it earlier has the outreach tables and is stamped past main's change:
+    upgrading must keep its outreach rows, create nothing twice, and apply what it skipped."""
+    from alembic.operations import Operations
 
-        with Operations.context(context):
-            spec.loader.exec_module(outreach)
+    engine = create_engine(f"sqlite:///{tmp_path / 'renumbered.db'}")
+    outreach = _migration_module("0073_recruiter_outreach")
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), before)
+        with Operations.context(MigrationContext.configure(connection)):
             for table in outreach.TABLES:
                 getattr(outreach, f"_create_{table}")()
-        connection.execute(text("UPDATE alembic_version SET version_num = '0071'"))
-        connection.execute(text("INSERT INTO users (email, password_hash, is_admin, created_at) "
-                                "VALUES ('kept@example.test', '!', 0, '2026-11-30 09:00:00')"))
-        connection.execute(text("INSERT INTO outreach_rounds (user_id, name, countries, role_focus, summary, created_at,"
-                                " updated_at) VALUES (1, 'Kept round', '[]', '', '', '2026-11-30', '2026-11-30')"))
+        connection.execute(text("UPDATE alembic_version SET version_num = :ran_as"), {"ran_as": ran_as})
+        user = _insert(connection, "users", email="kept@example.test", password_hash="!")
+        _insert(connection, "outreach_rounds", user_id=user, name="Kept round")
+        profile = _insert(connection, "candidate_profiles", user_id=user)
+        first, second = (_insert(connection, "resumes", user_id=user, candidate_profile_id=profile, version=version,
+                                 name=f"v{version}", source="upload", source_filename="cv.pdf", raw_text_hash=str(version) * 64,
+                                 verification_status="UNVERIFIED") for version in (1, 2))
 
     run_migrations(engine)
 
@@ -363,3 +363,7 @@ def test_an_install_that_ran_outreach_as_0071_is_repaired(tmp_path):
         reason = next(c for c in inspect(connection).get_check_constraints("job_insight_tasks")
                       if c["name"] == "ck_job_insight_tasks_reason")
         assert "BEFORE_APPROVAL" in reason["sqltext"]
+        assert "archived_at" in {c["name"] for c in inspect(connection).get_columns("resumes")}
+        families = dict(connection.execute(text("SELECT id, family_id FROM resumes")).all())
+    assert families == {first: None, second: first}
+    engine.dispose()
