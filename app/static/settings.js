@@ -171,6 +171,7 @@ function settingsCanLeave(nextScreen, nextSection) {
 function settingsNavigate(section) {
   const next = settingsSection(section);
   if (!settingsCanLeave('settings', next)) { render(); return; }
+  if (next === 'resumes' && !rdGoTo('list')) { render(); return; }  // the section's own link opens its list
   S.settingsSection = next;
   history.pushState(null, '', `#settings/${next}`);
   render(); document.getElementById('settings-heading')?.focus();
@@ -545,18 +546,23 @@ async function saveWorkflowSettings(form = 'workers') {
 function settingsResumeGuard() {
   return !settingsDirty('resumes') || confirm('This action replaces your unsaved resume text. Continue?');
 }
-async function settingsUploadResume(file) {
+// `versionOf`: any version's id, to add the file as a new version of that resume; none, for a new resume.
+async function settingsUploadResume(file, versionOf = null) {
   if (!rdLeaveDraft()) return;  // the uploaded resume is shown next: never with another one's open draft
   let active = false;
   await settingsRun('resumes', async () => {
     const form = new FormData(); form.append('file', file);
+    if (versionOf) form.append('version_of', String(versionOf));
     const out = await api('/api/profile/resume', { method: 'POST', form });
     // An upload never changes the active resume (only your first one becomes active), so unsaved text stays.
-    active = !!out.is_active; RD.viewId = out.resume_id ?? null;
+    active = !!out.is_active; RD.pendingUpload = null;
+    RD.page = 'resume'; RD.viewId = out.resume_id ?? null; RD.tab = 'structured';  // its page, to review it
+    if (typeof setHash === 'function') setHash();
+    RD.uploaded = active ? null : { id: out.resume_id };  // asks once whether to use it instead (rdUploadPrompt)
     if (active) D.profile = await api('/api/profile');
     D.resumeData = await api(rdResumeUrl()); D.resumeChoices = null; RD.changes = null; RD.raw = null;
   }, () => active ? 'Resume uploaded and set as active. Review its data below'
-    : 'Resume uploaded. Review its data below, and make it active when you want it used');
+    : 'Uploaded. Choose above whether to use it now, then review its data below');
 }
 const SETTINGS_ACTIONS = {
   'automation-preset': el => {

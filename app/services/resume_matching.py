@@ -150,7 +150,15 @@ def pick(resumes: list[Resume], job: Any) -> Match | None:
 
 
 def tagged_resumes(db: Session, user_id: int) -> list[Resume]:
-    return list(db.scalars(select(Resume).where(Resume.user_id == user_id)).all())
+    """The resumes a job can be matched to: one version per resume (its active one, else its newest), so a resume's
+    older versions never tie with it, and no archived resume."""
+    current: dict[int, Resume] = {}
+    for resume in db.scalars(select(Resume).where(Resume.user_id == user_id, Resume.archived_at.is_(None))).all():
+        key = resume.family_id or resume.id
+        if key not in current or (bool(resume.is_active), resume.version) > (bool(current[key].is_active),
+                                                                             current[key].version):
+            current[key] = resume
+    return list(current.values())
 
 
 def auto_assign(db: Session, job: Job, resumes: list[Resume] | None = None) -> Match | None:

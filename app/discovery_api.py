@@ -365,13 +365,15 @@ def resume_choices(db: Session = Depends(get_user_db)):
 
 @router.put("/api/resumes/{resume_id}")
 def rename_resume(resume_id: int, payload: RenameIn, db: Session = Depends(get_user_db)):
-    """Rename a resume version. Only its label changes: its file, data, tags, verification and which resume is
-    active stay as they are, and no job is re-matched or re-ranked."""
+    """Rename a resume: every version of it carries the name. Only the label changes: files, data, tags, verification
+    and which resume is active stay as they are, and no job is re-matched or re-ranked."""
+    from app.services import resume_verification as rv
+
     name = payload.name.strip()
     if not name:
         raise HTTPException(422, "A resume needs a name")
     resume = _resume(db, resume_id)
-    resume.name = name
+    rv.rename_family(db, resume, name)
     db.commit()
     return {"id": resume.id, "name": resume.name}
 
@@ -384,10 +386,14 @@ def _groups(payload: TagsIn) -> list[dict]:
 
 @router.put("/api/resumes/{resume_id}/tags")
 def tag_resume(resume_id: int, payload: TagsIn, db: Session = Depends(get_user_db)):
-    """Tag a resume version with its domains, each with its target roles. New jobs are matched to the best-tagged resume;
-    existing jobs change only when re-matched (POST /api/jobs/resume/rematch)."""
+    """Tag a resume with its domains, each with its target roles: the tags are the resume's, so every version of it gets
+    them. New jobs are matched to the best-tagged resume; existing jobs change only when re-matched
+    (POST /api/jobs/resume/rematch)."""
+    from app.services import resume_verification as rv
+
     resume = _resume(db, resume_id)
-    resume_matching.set_tags(resume, _groups(payload))
+    for version in rv.family_versions(db, resume):
+        resume_matching.set_tags(version, _groups(payload))
     db.commit()
     return _choice(resume)
 

@@ -87,7 +87,9 @@ def summary(resume: Resume) -> dict:
             "created_at": _iso(resume.created_at), "updated_at": _iso(resume.updated_at),
             "has_pending_reparse": bool(resume.pending_reparse),
             # What it is for (app.services.resume_matching): new jobs are matched to the best-tagged resume.
-            "domain": resume.domain, "roles": resume.roles or [], "domains": resume_matching.groups(resume)}
+            "domain": resume.domain, "roles": resume.roles or [], "domains": resume_matching.groups(resume),
+            # Which resume this version belongs to (versions of one resume share it), and whether it is put away.
+            "family_id": rv.family_of(resume), "archived_at": _iso(resume.archived_at)}
 
 
 def detail(resume: Resume) -> dict:
@@ -182,7 +184,8 @@ def structured_get(resume_id: int, db: Session = Depends(get_user_db)):
 def structured_put(resume_id: int, payload: StructuredPutIn, db: Session = Depends(get_user_db)):
     resume = _resume(db, resume_id)
     try:
-        rv.apply_edit(db, resume, payload.data, payload.revision)
+        # What the person types in the editor is theirs: what they change or add counts as confirmed by them.
+        rv.apply_edit(db, resume, payload.data, payload.revision, person_confirms=True)
     except rv.ResumeConflict as exc:
         db.rollback()
         raise HTTPException(409, str(exc)) from exc
@@ -351,8 +354,28 @@ def reparse_resolve(resume_id: int, payload: ResolveIn, db: Session = Depends(ge
 @router.post("/api/resumes/{resume_id}/activate")
 def activate(resume_id: int, db: Session = Depends(get_user_db)):
     resume = _resume(db, resume_id)
+    if resume.archived_at is not None:
+        rv.set_archived(db, resume, False)  # the resume in use is never one put away
     rv.set_active(db, resume)
     return _commit(db, resume)
+
+
+class ArchiveIn(BaseModel):
+    archived: bool
+
+
+@router.post("/api/resumes/{resume_id}/archive")
+def archive(resume_id: int, payload: ArchiveIn, db: Session = Depends(get_user_db)):
+    """Archive (or restore) a resume, with all its versions. Archived resumes leave the library list and are never
+    matched to new jobs; their data, files and the jobs that already use them stay as they are. The active resume
+    cannot be archived."""
+    resume = _resume(db, resume_id)
+    try:
+        rows = rv.set_archived(db, resume, payload.archived)
+    except rv.ActiveResumeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    db.commit()
+    return {"family_id": rv.family_of(resume), "archived": payload.archived, "versions": [r.id for r in rows]}
 
 
 @router.delete("/api/resumes/{resume_id}")

@@ -2237,3 +2237,15 @@ body.appr-theme .appr-detail [data-answers-empty] .small{font-size:14px}
 body.appr-theme .appr-head-row2{flex-direction:column;align-items:stretch;gap:14px;margin-top:10px}
 body.appr-theme .appr-head-row2 .facts{flex:1 1 auto}
 body.appr-theme .appr-head-row2 .appr-actions{justify-content:flex-end}
+/* Settings → Resumes: lines that look misread, and resume tags to fix */
+.rd-misread{margin-left:4px;padding:1px 6px;border-radius:99px;font-size:10.5px}
+.rd-misread-list{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:4px}
+.rd-misread-list li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;align-items:baseline;overflow-wrap:anywhere}
+.rd-tag-warn{margin-top:6px;line-height:1.45}
+[data-rd-tag-partial]{color:var(--warn-deep)}
+/* Settings → Resumes: one page per resume, with its versions */
+.rd-page-title{margin:0;font-size:18px}
+.rd-versions{display:grid;gap:6px}
+.rd-version-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--line);border-radius:10px}
+.rd-version-row.is-viewing{border-color:var(--brand-line, var(--line));background:var(--brand-soft, transparent)}
+.rd-version-row .grow{min-width:0}
