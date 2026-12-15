@@ -10,8 +10,9 @@ Rules this module enforces:
   text and the library's active file are mirrors of it that set_active keeps in step.
 * Every workflow resolves its resume through selected / for_job: the job's own resume, else the active one, in
   the form the candidate policy's resume source names (structured data, or the raw text as written).
-* Only the user verifies. Every unit starts UNVERIFIED; editing a VERIFIED or REJECTED unit makes it EDITED and
-  a VERIFIED resume NEEDS_REVIEW until it is verified again.
+* Only the user verifies. Every unit starts UNVERIFIED. What the person changes or adds in the editor is theirs and
+  counts as VERIFIED by them; any other change to a VERIFIED or REJECTED unit (an AI-proposed value they asked to
+  add) makes it EDITED and a VERIFIED resume NEEDS_REVIEW until it is verified again.
 * A parser never overwrites data a person reviewed or edited: re-parsing produces a comparison that the user
   resolves value by value. The AI structuring of a new upload (app.services.resume_parsing) fills the data only while
   nobody has reviewed or edited it.
@@ -87,6 +88,67 @@ def _touch(resume: Resume, data: dict[str, Any]) -> None:
 def versions(db: Session, profile: CandidateProfile) -> list[Resume]:
     return list(db.scalars(select(Resume).where(Resume.candidate_profile_id == profile.id)
                            .order_by(desc(Resume.version))).all())
+
+
+# ───────────── resumes and their versions ─────────────
+# A resume ("AI Engineer resume") is one or more versions. Versions of one resume share family_id, the id of its first
+# version; a version whose family_id is NULL is its own resume. The family's current version is its active one, else
+# its newest: that is the one the library shows and resume matching reads.
+
+def family_of(resume: Resume) -> int:
+    return resume.family_id or resume.id
+
+
+def family_versions(db: Session, resume: Resume) -> list[Resume]:
+    """Every version of this version's resume, newest first."""
+    key = family_of(resume)
+    return list(db.scalars(select(Resume).where(Resume.candidate_profile_id == resume.candidate_profile_id,
+                                                (Resume.family_id == key) | (Resume.id == key))
+                           .order_by(desc(Resume.version))).all())
+
+
+def current_version(rows: list[Resume]) -> Resume | None:
+    """The version that stands for its resume: the active one, else the newest."""
+    return max(rows, key=lambda r: (bool(r.is_active), r.version), default=None)
+
+
+def add_to_family(db: Session, resume: Resume, target: Resume) -> Resume:
+    """Make a newly uploaded version a version of `target`'s resume: same name, and (when it has none of its own) the
+    target resume's tags, so jobs keep matching it. Nothing else changes: it is not made active."""
+    from app.services import resume_matching
+
+    if resume.id == target.id or family_of(resume) == family_of(target):
+        return resume
+    if resume.candidate_profile_id != target.candidate_profile_id:
+        raise UnknownItem("That resume is not yours")
+    current = current_version(family_versions(db, target)) or target
+    resume.family_id, resume.name = family_of(target), current.name
+    resume.archived_at = None
+    if not resume_matching.tagged(resume) and resume_matching.tagged(current):
+        resume_matching.set_tags(resume, resume_matching.groups(current))
+    db.flush()
+    return resume
+
+
+def set_archived(db: Session, resume: Resume, archived: bool) -> list[Resume]:
+    """Archive (or restore) this version's whole resume. A resume holding the active version cannot be archived."""
+    rows = family_versions(db, resume)
+    if archived and any(r.is_active for r in rows):
+        raise ActiveResumeError("This resume is the active one. Make another resume active before archiving it.")
+    stamp = utcnow() if archived else None
+    for row in rows:
+        row.archived_at = stamp
+    db.flush()
+    return rows
+
+
+def rename_family(db: Session, resume: Resume, name: str) -> list[Resume]:
+    """A resume's name is every version's label: renaming changes it on all of them, and nothing else."""
+    rows = family_versions(db, resume)
+    for row in rows:
+        row.name = name
+    db.flush()
+    return rows
 
 
 def parse_text(db: Session, resume: Resume) -> str:
@@ -646,8 +708,13 @@ def _changed(old: dict[str, Any], new: dict[str, Any]) -> list[str]:
 
 
 def apply_edit(db: Session, resume: Resume, payload: StructuredResumeIn, expected_revision: int,
-               source: str = "USER") -> dict[str, Any]:
-    """Save edited structured data. Changed VERIFIED/REJECTED units become EDITED; new units start UNVERIFIED."""
+               source: str = "USER", person_confirms: bool = False) -> dict[str, Any]:
+    """Save edited structured data.
+
+    `person_confirms`: the person typed this edit in the editor, so every unit they changed or added is theirs and is
+    VERIFIED (recorded as their VERIFY); units they did not touch keep their status. Otherwise (a value the AI parse
+    proposed, added on the person's request) changed VERIFIED/REJECTED units become EDITED and new units start
+    UNVERIFIED, waiting for the person's review."""
     if expected_revision != (resume.revision or 0):
         raise ResumeConflict("This resume changed since you opened it. Reload to see the latest version.")
     before = ensure_structured(db, resume)
@@ -659,13 +726,17 @@ def apply_edit(db: Session, resume: Resume, payload: StructuredResumeIn, expecte
         previous = old_units.get(item_id)
         if previous is None:
             record(db, resume, unit.path, "ADD", source, item_id=item_id, new=unit.content())
+            if person_confirms:
+                _confirm(db, resume, unit, source)
             continue
         old_content, new_content = _flat(previous.content()), _flat(unit.content())
         diff = _changed(old_content, new_content)
         for key in diff:
             record(db, resume, f"{unit.path}.{key}", "UPDATE", source, item_id=item_id, old=old_content.get(key),
                    new=new_content.get(key))
-        if diff and previous.status in ("VERIFIED", "REJECTED", "EDITED"):
+        if diff and person_confirms:
+            _confirm(db, resume, unit, source, old=previous.status)
+        elif diff and previous.status in ("VERIFIED", "REJECTED", "EDITED"):
             invalidated = invalidated or previous.status in REVIEWED
             _set_status(unit, "EDITED")
         if previous.path != unit.path and not diff:
@@ -673,7 +744,8 @@ def apply_edit(db: Session, resume: Resume, payload: StructuredResumeIn, expecte
     for item_id, unit in old_units.items():
         if item_id not in new_units:
             record(db, resume, unit.path, "REMOVE", source, item_id=item_id, old=unit.content())
-            invalidated = invalidated or unit.status in REVIEWED
+            # A fact the person removes themself leaves nothing unreviewed behind.
+            invalidated = invalidated or (unit.status in REVIEWED and not person_confirms)
     for section in sr.LIST_SECTIONS:
         old_order = [i["id"] for i in before.get(section) or [] if i["id"] in new_units]
         new_order = [i["id"] for i in after.get(section) or [] if i["id"] in old_units]
@@ -688,6 +760,13 @@ def apply_edit(db: Session, resume: Resume, payload: StructuredResumeIn, expecte
     refresh_status(resume, invalidated=invalidated)
     sync_evidence(db, resume)
     return after
+
+
+def _confirm(db: Session, resume: Resume, unit: Unit, source: str, old: str = "UNVERIFIED") -> None:
+    """A unit the person wrote themself: VERIFIED, with its VERIFY in the history like any review of theirs."""
+    if unit.status != "VERIFIED" or old != "VERIFIED":
+        record(db, resume, unit.path, "VERIFY", source, item_id=unit.item_id, old=old, new="VERIFIED")
+    _set_status(unit, "VERIFIED")
 
 
 # ───────────── Evidence Bank ─────────────
