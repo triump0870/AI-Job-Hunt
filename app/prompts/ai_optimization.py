@@ -18,7 +18,8 @@ from app.prompts.contracts import (
 # v2 adds third-party API telemetry (app.services.external_monitoring) alongside the LLM aggregates.
 # v3 adds model-routing aggregates (worker → model, auto-router tiers, escalation, fallback, inference share).
 # v4: job description parsing and recovery are their own stages (JD_PARSER, JD_RECOVERY) instead of OTHER.
-AI_OPTIMIZATION_PROMPT_VERSION = "v4"
+# v5: the auto router is gone; its tiers are past requests only and must not be recommended.
+AI_OPTIMIZATION_PROMPT_VERSION = "v5"
 AI_OPTIMIZATION_MARKER = "AI_OPTIMIZATION"
 __all__ = ["ADVISOR_STAGES", "AI_OPTIMIZATION_PROMPT_VERSION", "RECOMMENDATION_CATEGORIES",
            "RECOMMENDATION_PRIORITIES", "build_ai_optimization_prompt"]
@@ -49,12 +50,13 @@ zero or free.""",
     """USAGE AGGREGATES.routing covers requests made through the LiteLLM gateway: per worker (Ranker, Reviewer,
 Inbox, …) the models it was configured with and the models that actually answered, its escalation rate (a second,
 stronger model was asked because the first answer was low-confidence, ambiguous or failed its schema), its
-fallback rate (LiteLLM answered from the fallback model after a timeout, rate limit or outage), its share of total
-inference time, and how often the auto router chose each tier. Recommend, for example, assigning a stronger tier
+fallback rate (LiteLLM answered from the fallback model after a timeout, rate limit or outage) and its share of total
+inference time. auto_router_tiers describes past requests only: that router no longer exists, so never recommend it.
+Recommend, for example, assigning a stronger tier
 directly when most requests escalate anyway, keeping a configuration that succeeds without escalation, or a cheaper
 first pass with escalation for a worker that dominates inference time. Name tiers and workers exactly as they
 appear in the data. These are recommendations for a person to apply in Settings → AI Models; never claim to have
-changed a worker's model, a tier or the auto router.""",
+changed a worker's model or a tier.""",
     JSON_ONLY_RULE,
     f"""Fields:
   summary (string: three to five sentences),

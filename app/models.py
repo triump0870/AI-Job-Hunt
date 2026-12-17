@@ -2484,7 +2484,10 @@ class WorkerModelConfig(Base):
 
 
 class AIRoutingConfig(Base):
-    """The account's LiteLLM auto router: the classifier LiteLLM runs and the model behind each complexity tier."""
+    """Whether an account's requests carry Job Hunt OS metadata (`send_metadata`).
+
+    The other columns described a LiteLLM auto router Job Hunt OS no longer deploys. Nothing reads them; they are
+    dropped in a later release, so this one can be rolled back."""
 
     __tablename__ = "ai_routing_configs"
     __table_args__ = (

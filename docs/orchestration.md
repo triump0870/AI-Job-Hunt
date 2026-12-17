@@ -20,7 +20,7 @@ yet, and how to add a stage. The rules a change has to keep are in AGENTS.md ("A
 | `llm_request_logs` | Per-call stage, worker, configured / requested / actual model, model group, router tier and cause, fallback, escalation, schema result, latency, tokens, cost, trace id, job/application | AI node metrics, routing tab, recent activity, actual model on packets and steps, trace LLM events, model history per period |
 | `external_api_request_logs` | Per-call provider, operation, status, latency, retries, job/application, trace id | External node health (Apify, job boards, WEB `jd_recovery_*`, Gmail), trace external events |
 | `system_logs` | Failures, scheduler runs, milestones, by trace id and entity | Trace log events |
-| `ai_config_versions` + `model_resolution.active_snapshot` / `resolve` | The applied configuration per account and its history | Current assignment (FIXED / TIER / AUTO_ROUTER, fallback, escalation, router tiers), model history periods and changes |
+| `ai_config_versions` + `model_resolution.active_snapshot` / `resolve` | The applied configuration per account and its history | Current assignment (FIXED / TIER, fallback, escalation), model history periods and changes |
 | `ai_config.resolve` + `user_settings.ai_overrides` | Direct-provider mode and its stage models (Models & routing) | Assignment in direct mode (`DIRECT`) |
 | `ai_models.health_status` | The last health check of each model | DEGRADED when a worker's model failed its check |
 | `ai_optimization_reports.recommendations[].affected_stage` | Advisor recommendations | Recommendation badges and the drawer list (advice only) |
@@ -77,8 +77,8 @@ work joins the topology the same way as any other stage: its node, its edges, an
 
 AI Orchestration has two workspaces: **Pipeline** (the graph above) and **Models & routing** (`#orchestration/models`,
 `app/static/ai_models.js`), which moved here from Settings. It shows the route (LiteLLM gateway or direct provider), how
-a request finds its model (worker → fixed model, tier or auto router → model → fallback), each worker's assignment as a
-card, the model catalog, tiers and the auto router, the LiteLLM connection and the version history and audit trail.
+a request finds its model (worker → fixed model or tier → model → fallback), each worker's assignment as a
+card, the model catalog, tiers, the LiteLLM connection and the version history and audit trail.
 Every edit goes to the draft; **Preview → Apply** makes it a new version. A node's **Change model** button opens its
 worker's editor there. Old `#settings/ai` links redirect.
 

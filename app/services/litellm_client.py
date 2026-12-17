@@ -10,10 +10,8 @@ Only endpoints that exist in LiteLLM 1.102 (checked against its OpenAPI schema) 
     GET  /health/latest              results of LiteLLM's own background health checks, when it runs them
     POST /v1/chat/completions        inference, and the small model test
     POST /v1/embeddings              embeddings (app.services.embeddings), and the embedding model test
-    POST /model/new                  create a deployment        ─┐ these three require STORE_MODEL_IN_DB=True
-    PATCH /model/{id}/update         change a deployment         │ on the proxy; LiteLLM answers otherwise with
-    POST /model/delete               remove a deployment        ─┘ an error naming that setting
-    POST /auto_router/validate_complexity_router_config   validate an auto router config without saving it
+
+Job Hunt OS only reads from LiteLLM and sends it requests: it never changes LiteLLM's configuration.
 
 Nothing here decides anything: callers get typed errors (unreachable, unauthorised, rejected, unsupported) and
 decide what they mean. The API key is sent as a bearer token and is never logged; the instrumentation layer
@@ -43,7 +41,7 @@ CREDENTIAL_PARAMS = frozenset({"api_key", "aws_secret_access_key", "aws_access_k
 
 
 class LiteLLMError(RuntimeError):
-    """A LiteLLM management call failed."""
+    """A LiteLLM call failed."""
 
     status: str = "UNAVAILABLE"
 
@@ -62,7 +60,7 @@ class LiteLLMAuthError(LiteLLMError):
 
 
 class LiteLLMRejected(LiteLLMError):
-    """LiteLLM understood the request and refused it (validation, STORE_MODEL_IN_DB off, unknown model…)."""
+    """LiteLLM understood the request and refused it (validation, unknown model…)."""
 
     status = "REJECTED"
 
@@ -195,7 +193,7 @@ class LiteLLMAPI:
                                    http_status=response.status_code)
         if response.status_code == 404:
             raise LiteLLMUnsupported(f"{method} {path} is not available on this LiteLLM", http_status=404)
-        if response.status_code >= 500 and "STORE_MODEL_IN_DB" not in response.text:
+        if response.status_code >= 500:
             raise LiteLLMUnavailable(f"LiteLLM failed ({response.status_code}): {_error_message(response)}",
                                      http_status=response.status_code)
         if response.status_code == 429:
@@ -242,13 +240,6 @@ class LiteLLMAPI:
             return self._json("GET", "/health/latest", "health_latest")
         except (LiteLLMUnsupported, LiteLLMRejected):
             return None
-
-    def spend_log(self, call_id: str) -> dict[str, Any] | None:
-        """LiteLLM's own log row for one request (its x-litellm-call-id), or None when it has none (spend logs
-        off, not flushed yet, or pruned)."""
-        body = self._json("GET", "/spend/logs", "spend_log", params={"request_id": call_id})
-        rows = body if isinstance(body, list) else (body.get("data") if isinstance(body, dict) else None) or []
-        return next((r for r in rows if isinstance(r, dict)), None)
 
     # ───────────── inference ─────────────
 
@@ -306,36 +297,6 @@ class LiteLLMAPI:
                                input_tokens=usage.get("prompt_tokens") if isinstance(usage.get("prompt_tokens"), int)
                                else None, latency_ms=latency, request_id=response.extensions.get("jobhunt_request_id"),
                                litellm=litellm_headers(response.headers))
-
-    # ───────────── writes (STORE_MODEL_IN_DB) ─────────────
-
-    def new_model(self, model_name: str, litellm_params: dict[str, Any], model_info: dict[str, Any]) -> str | None:
-        body = self._json("POST", "/model/new", "model_new", json={
-            "model_name": model_name, "litellm_params": litellm_params, "model_info": model_info},
-            metadata={"model_name": model_name})
-        info = body.get("model_info") if isinstance(body, dict) else None
-        return (info or {}).get("id") or (body.get("model_id") if isinstance(body, dict) else None)
-
-    def update_model(self, model_id: str, model_name: str, litellm_params: dict[str, Any],
-                     model_info: dict[str, Any]) -> None:
-        self._json("PATCH", f"/model/{model_id}/update", "model_update", json={
-            "model_name": model_name, "litellm_params": litellm_params, "model_info": model_info},
-            metadata={"model_name": model_name})
-
-    def delete_model(self, model_id: str) -> None:
-        self._json("POST", "/model/delete", "model_delete", json={"id": model_id}, metadata={"model_id": model_id})
-
-    def validate_complexity_router(self, config: dict[str, Any]) -> str | None:
-        """None when LiteLLM accepts the auto router config, else its reason. Raises LiteLLMUnsupported on
-        versions without the validation route, so the caller can say the check was not possible."""
-        try:
-            body = self._json("POST", "/auto_router/validate_complexity_router_config", "validate_auto_router",
-                              json={"complexity_router_config": config})
-        except LiteLLMRejected as exc:
-            return str(exc)
-        if isinstance(body, dict) and body.get("valid") is False:
-            return str(body.get("error") or body.get("errors") or "LiteLLM rejected the auto router config")[:500]
-        return None
 
 
 def ollama_tags(api_base: str, *, user_id: int | None = None) -> dict[str, dict[str, Any]]:

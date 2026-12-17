@@ -25,129 +25,61 @@ from tests.litellm_fake import MASTER_KEY, Account, deployment, embedding_deploy
 
 def snapshot(**workers):
     return {"models": {"fast": {"enabled": True}, "mid": {"enabled": True}, "deep": {"enabled": True},
-                       "off": {"enabled": False}, "auto": {"enabled": True}},
+                       "off": {"enabled": False}},
             "tiers": {"FAST": {"model": "fast", "enabled": True}, "PRIMARY_REASONING": {"model": "mid", "enabled": True},
                       "DEEP_REVIEW": {"model": "deep", "enabled": True}, "EMPTY": {"model": None, "enabled": True}},
-            "routing": {"auto_router_enabled": True, "auto_router_model_name": "auto", "classifier": "HEURISTIC",
-                        "tier_models": {"SIMPLE": "fast"}},
-            "workers": workers}
+            "schema": 2, "routing": {"send_metadata": True}, "workers": workers}
 
 
 # ───────────── hosting: the Local / Cloud tag ─────────────
-@pytest.mark.parametrize(("name", "provider", "underlying", "params", "expected"), [
-    ("ollama_chat/qwen2.5:14b", "ollama_chat", "qwen2.5:14b", None, "LOCAL"),
-    ("phi4:latest", "ollama", "phi4:latest", None, "LOCAL"),
-    ("beam:cloud", "ollama", "beam:cloud", None, "CLOUD"),  # Ollama's provider, but it runs on Ollama's servers
-    ("nemotron-3-nano:30b-cloud-Ro", "ollama", "nemotron-3-nano:30b-cloud", None, "CLOUD"),  # an alias of a hosted model
-    ("gpt-oss:20b-cloud", None, "gpt-oss:20b-cloud", None, "CLOUD"),
-    ("groq/openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b", None, "CLOUD"),
-    ("poolside/laguna-s-2.1:free", "poolside", "laguna-s-2.1:free", None, "CLOUD"),
-    ("cloudy-local", "ollama", "cloudy:7b", None, "LOCAL"),  # "cloud" in a name is not the hosted-model suffix
-    ("Groq", "litellm", "complexity_router", None, None),  # a router's tiers can mix both
-    ("gpt-oss:20b", None, "gpt-oss:20b", None, None),  # nobody reported a provider: unknown, not guessed
-    ("vllm-box", "hosted_vllm", "m", None, None),  # could be anywhere
-    ("managed-here", "ollama_chat", "m", {"api_base": "http://localhost:11434"}, "LOCAL"),
-    ("managed-lan", "ollama_chat", "m", {"api_base": "http://192.168.1.20:11434"}, "LOCAL"),
-    ("managed-away", "ollama_chat", "m", {"api_base": "https://ollama.example.com"}, "CLOUD"),
-    ("managed-relay", "ollama_chat", "m:cloud", {"api_base": "http://localhost:11434"}, "CLOUD"),  # local daemon relays it
-    ("local-cloud", "ollama_chat", "qwen2.5:14b", {"api_base": "http://localhost:11434"}, "LOCAL"),  # only the alias says cloud
-    ("my-cloud", "ollama", "qwen2.5:14b", None, "LOCAL"),
-    ("studio", "lm_studio", "m-cloud", None, "LOCAL"),  # Ollama's naming says nothing about another engine
-    ("broken", "ollama_chat", "m", {"api_base": "http://[::1"}, None),  # unreadable: unknown, and it must not raise
-    ("hostless", "ollama_chat", "m", {"api_base": "http://"}, None),
+@pytest.mark.parametrize(("name", "provider", "underlying", "expected"), [
+    ("ollama_chat/qwen2.5:14b", "ollama_chat", "qwen2.5:14b", "LOCAL"),
+    ("phi4:latest", "ollama", "phi4:latest", "LOCAL"),
+    ("beam:cloud", "ollama", "beam:cloud", "CLOUD"),  # Ollama's provider, but it runs on Ollama's servers
+    ("nemotron-3-nano:30b-cloud-Ro", "ollama", "nemotron-3-nano:30b-cloud", "CLOUD"),  # an alias of a hosted model
+    ("gpt-oss:20b-cloud", None, "gpt-oss:20b-cloud", "CLOUD"),
+    ("groq/openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b", "CLOUD"),
+    ("poolside/laguna-s-2.1:free", "poolside", "laguna-s-2.1:free", "CLOUD"),
+    ("cloudy-local", "ollama", "cloudy:7b", "LOCAL"),  # "cloud" in a name is not the hosted-model suffix
+    ("Groq", "litellm", "complexity_router", None),  # a router's tiers can mix both
+    ("gpt-oss:20b", None, "gpt-oss:20b", None),  # nobody reported a provider: unknown, not guessed
+    ("vllm-box", "hosted_vllm", "m", None),  # could be anywhere
+    ("local-cloud", "ollama_chat", "qwen2.5:14b", "LOCAL"),  # only the alias says cloud
+    ("my-cloud", "ollama", "qwen2.5:14b", "LOCAL"),
+    ("studio", "lm_studio", "m-cloud", "LOCAL"),  # Ollama's naming says nothing about another engine
 ])
-def test_model_hosting_says_where_a_model_runs(name, provider, underlying, params, expected):
-    row = AIModel(litellm_model_name=name, provider=provider, underlying_model=underlying, model_type="CUSTOM",
-                  managed=params is not None, deployment_params=params)
+def test_model_hosting_says_where_a_model_runs(name, provider, underlying, expected):
+    row = AIModel(litellm_model_name=name, provider=provider, underlying_model=underlying, model_type="CUSTOM")
     assert config.model_hosting(row) == expected
 
 
-def test_a_router_type_has_no_hosting_whatever_its_provider():
-    assert config.model_hosting(AIModel(litellm_model_name="r", provider="groq", model_type="AUTO_ROUTER")) is None
-
-
 def test_hosting_is_shown_but_is_not_part_of_the_versioned_snapshot():
-    row = AIModel(litellm_model_name="m", provider="ollama", underlying_model="m", model_type="CUSTOM", managed=False)
+    row = AIModel(litellm_model_name="m", provider="ollama", underlying_model="m", model_type="CUSTOM")
     assert "hosting" not in config.model_snapshot(row)  # a derived label must never read as a pending config change
 
 
-def _hosted(name, provider, **fields):
-    return AIModel(litellm_model_name=name, provider=provider, underlying_model=name, model_type="CUSTOM", managed=False,
-                   **fields)
+# ───────────── resolution: FIXED, TIER ─────────────
 
-
-@pytest.mark.parametrize(("members", "expected"), [
-    (["local-a", "local-b"], "LOCAL"),
-    (["cloud-a", "groq/b"], "CLOUD"),
-    (["local-a", "cloud-a"], "MIXED"),
-    (["local-a", "cloud-a", "unknown"], "MIXED"),  # both kinds are known to be in there, whatever the other one is
-    (["cloud-a", "unknown"], None),  # could still turn out mixed: not called all-cloud
-    (["cloud-a", "not-in-the-catalog"], None),
-    (["cloud-a", "groq/not-listed"], "CLOUD"),  # no catalog row, but the name states its provider
-    (["local-a", "groq/not-listed"], "MIXED"),
-    (["local-a", "ollama_chat/not-listed"], "LOCAL"),
-    (None, None),  # not synced since the column arrived
-])
-def test_a_router_is_judged_by_the_models_it_routes_to(members, expected):
-    rows = [_hosted("local-a", "ollama"), _hosted("local-b", "ollama_chat"), _hosted("cloud-a:cloud", "ollama"),
-            _hosted("groq/b", "groq"), _hosted("unknown", None),
-            AIModel(litellm_model_name="R", provider="litellm", model_type="AUTO_ROUTER", managed=False,
-                    router_models=[{"cloud-a": "cloud-a:cloud"}.get(m, m) for m in members] if members else None)]
-    assert config.catalog_hosting(rows)["R"] == expected
-
-
-def test_a_removed_model_still_counts_for_the_router_that_routes_to_it():
-    rows = [_hosted("gone", "groq", removed_at=config.utcnow()),
-            AIModel(litellm_model_name="R", provider="litellm", model_type="AUTO_ROUTER", router_models=["gone"])]
-    assert config.catalog_hosting(rows)["R"] == "CLOUD"
-
-
-def test_a_cloud_classifier_makes_a_router_of_local_models_mixed(account, litellm):
-    litellm.deployments += [
-        deployment("Classified", "auto_router/complexity_router", complexity_router_config={
-            "tiers": {"SIMPLE": ["plain:20b"]}, "classifier_llm_config": {"model": "groq/judge"}}),
-        deployment("plain:20b", "plain:20b", custom_llm_provider="ollama_chat"),
-        deployment("groq/judge", "groq/judge")]
-    account.call("POST", "/models/sync")
-    assert {m["name"]: m for m in account.get("/models")["models"]}["Classified"]["hosting"] == "MIXED"
-
-
-def test_an_unreadable_api_base_does_not_break_the_configuration_page(account):
-    account.call("POST", "/models/sync")
-    with SessionLocal() as db:
-        db.add(AIModel(user_id=account.user_id, litellm_model_name="broken", display_name="broken", managed=True,
-                       provider="ollama_chat", underlying_model="m", model_type="CUSTOM", source="USER",
-                       deployment_params={"model": "ollama_chat/m", "api_base": "http://[::1"}))
-        db.commit()
-    assert {m["name"]: m for m in account.get("/models")["models"]}["broken"]["hosting"] is None
-
-
-def test_sync_records_router_members_and_the_provider_a_deployment_states(account, litellm):
-    litellm.deployments += [
-        deployment("Mixed", "auto_router/complexity_router", complexity_router_default_model="plain:20b",
-                   complexity_router_config={"tiers": {"SIMPLE": ["plain:20b"], "COMPLEX": "hosted:cloud"}}),
-        deployment("plain:20b", "plain:20b", custom_llm_provider="ollama_chat"),
-        deployment("hosted:cloud", "hosted:cloud", custom_llm_provider="ollama_chat")]
-    account.call("POST", "/models/sync")
-    models = {m["name"]: m for m in account.get("/models")["models"]}
-    assert models["plain:20b"]["provider"] == "ollama_chat" and models["plain:20b"]["hosting"] == "LOCAL"
-    assert models["hosted:cloud"]["hosting"] == "CLOUD"
-    assert models["Mixed"]["hosting"] == "MIXED"
-    assert "router_models" not in models["Mixed"]  # read for the tag, not part of the versioned snapshot
-
-
-# ───────────── resolution: FIXED, TIER, AUTO_ROUTER ─────────────
-
-def test_fixed_tier_and_auto_router_modes_resolve_to_litellm_model_names():
-    snap = snapshot(RANKER={"mode": "FIXED", "primary_model": "deep"}, TAILOR={"mode": "TIER", "tier": "FAST"},
-                    INBOX_CLASSIFIER={"mode": "AUTO_ROUTER", "tier": "FAST"})
+def test_fixed_and_tier_modes_resolve_to_litellm_model_names():
+    snap = snapshot(RANKER={"mode": "FIXED", "primary_model": "deep"}, TAILOR={"mode": "TIER", "tier": "FAST"})
     assert resolve_model(snap, "RANKER") == ("deep", "deep", None)
     assert resolve_model(snap, "TAILOR") == ("fast", "FAST", None)
-    assert resolve_model(snap, "INBOX_CLASSIFIER") == ("auto", "AUTO_ROUTER", None)
-    snap["routing"]["auto_router_enabled"] = False  # the router off: the worker's tier answers instead
-    model, configured, note = resolve_model(snap, "INBOX_CLASSIFIER")
-    assert (model, configured) == ("fast", "AUTO_ROUTER→FAST") and "auto router is off" in note
 
+
+def test_a_router_set_up_in_litellm_is_one_more_model(account, litellm):
+    litellm.deployments.append(deployment("My router", "auto_router/complexity_router", complexity_router_config={
+        "tiers": {"SIMPLE": ["tier-1-fast"]}}))
+    account.call("POST", "/models/sync")
+    model = {m["name"]: m for m in account.get("/models")["models"]}["My router"]
+    assert model["hosting"] is None and model["model_type"] == "CUSTOM"
+    account.worker("RANKER", model_mode="FIXED", primary_model="My router")
+    assert account.apply()["status"] == "APPLIED"
+    assert model_resolution.get(account.user_id, "RANKER").model == "My router"
+
+
+def test_the_auto_router_can_no_longer_be_chosen(account):
+    account.call("PUT", "/workers/RANKER", expect=422, json={"model_mode": "AUTO_ROUTER"})
+    account.call("PUT", "/routing", expect=404, json={"auto_router_enabled": True})
 
 def test_unusable_assignments_resolve_to_nothing_with_a_reason(monkeypatch):
     snap = snapshot(RANKER={"mode": "FIXED", "primary_model": "off"}, TAILOR={"mode": "TIER", "tier": "EMPTY"},
@@ -232,7 +164,7 @@ def test_seeding_imports_existing_stage_models_in_gateway_mode(anonymous, litell
     assert workers["RANKER"]["mode"] == "FIXED" and workers["RANKER"]["primary_model"] == "legacy-rank"
     assert workers["REVIEWER"]["primary_model"] == "legacy-review"
     assert workers["TAILOR"]["mode"] == "TIER" and workers["TAILOR"]["tier"] == "PRIMARY_REASONING"
-    assert workers["INBOX_CLASSIFIER"]["mode"] == "AUTO_ROUTER" and workers["INBOX_CLASSIFIER"]["tier"] == "FAST"
+    assert workers["INBOX_CLASSIFIER"]["mode"] == "TIER" and workers["INBOX_CLASSIFIER"]["tier"] == "FAST"
     assert data["tiers"]["FAST"]["model"] == "tier-1-fast"
     with SessionLocal() as db:
         version = db.scalar(select(AIConfigVersion).where(AIConfigVersion.user_id == user["id"]))
@@ -279,7 +211,7 @@ def test_edits_change_the_draft_but_not_the_active_configuration(account):
     assert resolve_model(data["active"], "REVIEWER")[0] == "tier-3-review"  # workers still use the active one
 
 
-def test_preview_lists_changes_validation_and_the_sync_plan(account):
+def test_preview_lists_changes_and_validation(account):
     account.call("POST", "/models/sync")
     account.apply()
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
@@ -289,16 +221,18 @@ def test_preview_lists_changes_validation_and_the_sync_plan(account):
     assert labels["Reviewer · effective model"]["before"] == "tier-3-review"
     assert labels["Reviewer · effective model"]["after"] == "tier-2-reasoning"
     assert labels["Ranker · context window"]["after"] == 16384
-    assert preview["can_apply"] and preview["sync_plan"]["needs_sync"] is False
+    assert preview["can_apply"]
     assert any("Reviewer and Tailor use the same model" in w["message"] for w in preview["validation"]["warnings"])
 
 
-def test_apply_creates_a_version_audit_entry_and_takes_effect(account):
+def test_apply_creates_a_version_audit_entry_and_takes_effect(account, litellm):
     account.call("POST", "/models/sync")
     account.apply()
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
+    litellm.calls.clear()
     out = account.apply()
-    assert out["status"] == "SYNCED" and out["version"] == 3
+    assert {method for method, _path, _body in litellm.calls} == {"GET"}  # applying never writes to LiteLLM
+    assert out["status"] == "APPLIED" and out["version"] == 3
     versions = account.get("/versions")["versions"]
     assert [v["version"] for v in versions][:2] == [3, 2]
     assert versions[0]["changed_by"] == account.email and versions[0]["source"] == "USER"
@@ -344,7 +278,7 @@ def test_a_prompt_token_budget_is_versioned_and_resolved(account):
     assert labels["Ranker · prompt token budget"]["after"] == 7000
     assert any("Reviewer does not trim its prompt" in w["message"] for w in preview["validation"]["warnings"])
     assert model_resolution.get(account.user_id, "RANKER").prompt_token_budget is None  # the draft is not live
-    assert account.apply()["status"] == "SYNCED"
+    assert account.apply()["status"] == "APPLIED"
     assert model_resolution.get(account.user_id, "RANKER").prompt_token_budget == 7000
     workers = {w["worker_type"]: w for w in account.get("")["workers"]}
     assert workers["RANKER"]["trims_prompt"] and not workers["REVIEWER"]["trims_prompt"]
@@ -382,22 +316,18 @@ def test_a_litellm_model_name_with_spaces_can_be_assigned_to_every_worker(accoun
     assert resolved.fallback_model == changes.get("fallback_model")
 
 
-def test_tiers_model_fallbacks_and_the_auto_router_accept_model_names_with_spaces(account, litellm):
+def test_tiers_and_model_fallbacks_accept_model_names_with_spaces(account, litellm):
     chat = {"max_input_tokens": 128000, "supports_response_schema": True}
-    litellm.deployments += [deployment("Groq B4", "groq/b4", info=chat), deployment("Groq B5", "groq/b5", info=chat),
-                            deployment("Auto Router", "auto_router/auto_router", info=chat)]
+    litellm.deployments += [deployment("Groq B4", "groq/b4", info=chat), deployment("Groq B5", "groq/b5", info=chat)]
     account.call("POST", "/models/sync")
     account.apply()
     account.call("PUT", "/tiers/FAST", json={"revision": account.revision(), "litellm_model_name": "Groq B4"})
     account.call("PUT", "/models/Groq B4", json={"revision": account.revision(), "fallback_models": ["Groq B5"]})
-    account.call("PUT", "/routing", json={"revision": account.revision(), "auto_router_model_name": "Auto Router",
-                                          "tier_models": {"SIMPLE": "Groq B4"}})
     errors = account.call("POST", "/preview")["validation"]["errors"]
     assert not [e for e in errors if "valid" in e["message"] and "name" in e["message"]], errors
     active = account.get("")["draft"]
     assert active["tiers"]["FAST"]["model"] == "Groq B4"
     assert active["models"]["Groq B4"]["fallback_models"] == ["Groq B5"]
-    assert active["routing"]["auto_router_model_name"] == "Auto Router"
 
 
 def test_a_model_name_with_other_characters_is_still_refused(account):
@@ -452,16 +382,6 @@ def test_apply_refuses_a_draft_edited_after_its_preview(account):
     response = account.client.post("/api/settings/ai/apply", json={"revision": preview["draft_revision"],
                                                                    "base_version": preview["base_version"]})
     assert response.status_code == 409
-
-
-def test_a_second_apply_waits_while_one_is_running(account):
-    account.call("POST", "/models/sync")
-    with SessionLocal() as db:
-        row = db.scalar(select(LiteLLMConnection).where(LiteLLMConnection.user_id == account.user_id))
-        row.sync_status, row.applying_since = "APPLYING", config.utcnow()
-        db.commit()
-    response = account.client.post("/api/settings/ai/apply", json={})
-    assert response.status_code == 409 and "being applied" in response.json()["detail"]["message"]
 
 
 # ───────────── versions and rollback ─────────────
@@ -547,20 +467,6 @@ def test_saving_the_direct_provider_form_never_turns_the_gateway_off(account, mo
     assert off["gateway_enabled"] is False and off["direct_provider"] == "openai"
 
 
-def test_runtime_view_distinguishes_desired_active_and_served(account, litellm):
-    account.call("POST", "/models/sync")
-    account.apply()
-    account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
-    rows = {r["worker_type"]: r for r in account.get("/runtime")["workers"]}
-    assert rows["REVIEWER"]["state"] == "PENDING" and rows["REVIEWER"]["desired"] == "tier-2-reasoning"
-    assert rows["REVIEWER"]["active"] == "tier-3-review" and rows["RANKER"]["state"] == "SYNCED"
-    litellm.deployments = [d for d in litellm.deployments if d["model_name"] != "tier-2-reasoning"]
-    rows = {r["worker_type"]: r for r in account.get("/runtime")["workers"]}
-    assert rows["RANKER"]["state"] == "OUT_OF_SYNC" and rows["RANKER"]["served_by_litellm"] is False
-    assert account.call("POST", "/verify")["status"] == "OUT_OF_SYNC"
-    assert account.get("")["connection"]["sync_status"] == "OUT_OF_SYNC"
-
-
 def test_other_accounts_use_their_own_config_and_keys(account, litellm):
     other = TestClient(app)
     other.post("/api/auth/signup", json={"email": f"x-{uuid.uuid4().hex}@example.com",
@@ -578,7 +484,7 @@ def test_prompts_stay_in_app_prompts():
 
     assert prompts.PROMPT_VERSIONS["model_health"] == prompts.PROMPT_VERSIONS["worker_test"] == "v1"
     root = Path(__file__).resolve().parents[1] / "app" / "services"
-    for name in ("ai_model_config.py", "model_resolution.py", "ai_registry.py", "litellm_config_manager.py"):
+    for name in ("ai_model_config.py", "model_resolution.py", "ai_registry.py"):
         assert "You are" not in (root / name).read_text()
     assert Account  # the fixture helper is importable
 
@@ -717,40 +623,10 @@ def test_a_main_or_tier_model_is_never_dropped_and_still_blocks_removal(account,
     assert "tier FAST" in tier["detail"]["references"]
 
 
-def test_removing_a_managed_model_deletes_its_deployment_and_a_rollback_brings_it_back(account, litellm):
-    account.call("POST", "/models/sync")
-    account.call("POST", "/models", expect=201, json={"revision": account.revision(), "litellm_model_name": "local-small",
-                                          "ollama_model": "llama3.2:3b", "num_ctx": 4096, "model_type": "CUSTOM"})
-    added = account.apply()
-    assert any(d["model_name"] == "local-small" for d in litellm.managed())
-    account.call("POST", "/models/local-small/remove", json={"revision": account.revision()})
-    account.apply()
-    assert not any(d["model_name"] == "local-small" for d in litellm.managed())  # ours: removed from LiteLLM too
-    account.call("POST", "/models/local-small/restore", json={"revision": account.revision()})
-    account.apply()  # still ours: restoring redeploys it
-    assert any(d["model_name"] == "local-small" for d in litellm.managed())
-    account.call("POST", "/models/local-small/remove", json={"revision": account.revision()})
-    account.apply()
-    versions = account.get("/versions")["versions"]
-    with_model = next(v for v in versions if v["version"] == added["version"])
-    account.call("POST", f"/versions/{with_model['id']}/restore", json={"base_version": account.get("")["active_version"]})
-    assert "local-small" in [m["name"] for m in account.get("")["models"]]
-
-
-def test_verification_counts_a_primary_models_own_fallbacks():
-    from app.services.ai_model_config import _referenced
-
-    snap = snapshot(RANKER={"mode": "FIXED", "primary_model": "mid"})
-    snap["models"]["mid"]["fallback_models"] = ["deep"]
-    snap["models"]["fast"]["fallback_models"] = ["never-used"]  # not a primary: its fallbacks join no chain
-    assert "deep" in _referenced(snap) and "never-used" not in _referenced(snap)
-
-
 def test_validation_issues_name_what_they_are_about():
     from app.services.ai_model_config import _issue, issue_text
     assert _issue("workers.RANKER.fallback_model", "x")["subject"] == "Ranker"
     assert _issue("tiers.FAST.model", "x")["subject"] == "Tier FAST"
-    assert _issue("routing.tier_models.SIMPLE", "x")["subject"] == "Auto Router"
     assert _issue("models.gpt-4.1.fallback_models.0", "x")["subject"] == "Model gpt-4.1"
     assert "subject" not in _issue("somewhere", "x")
     assert issue_text(_issue("workers.RANKER.fallback_model", "The fallback model cannot be the primary model")) == \
