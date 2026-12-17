@@ -51,8 +51,8 @@ def _routers(snapshot: dict[str, Any]) -> tuple[set[str], str | None]:
 
 
 def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[str, Any], routers: set[str],
-                    stand_in: str | None) -> None:
-    """One worker, no longer on the router. Backups and an escalation that would now repeat its model are dropped:
+                    rerouted: set[str], stand_in: str | None) -> None:
+    """One worker, no longer on the router (`rerouted`: the tiers that named it). Backups and an escalation that would now repeat its model are dropped:
     they were valid behind the router and would be refused beside the model itself."""
     backups = [m for m in (config.get("fallback_model"), *(config.get("secondary_models") or [])) if m]
     policy = config.get("escalation") or {}
@@ -62,9 +62,10 @@ def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[
         model = tier.get("model") if tier.get("enabled", True) else None
         return model if model and (models.get(model) or {}).get("enabled", True) else None
 
+    lost_tier = not policy.get("model") and policy.get("tier") in rerouted
     touched = (config.get("mode") == ROUTER or config.get("primary_model") in routers
-               or bool(routers & {*backups, policy.get("model")})
-               or (stand_in is not None and tier_model(config.get("tier")) == stand_in))
+               or bool(routers & {*backups, policy.get("model")}) or lost_tier
+               or (config.get("mode") != "FIXED" and config.get("tier") in rerouted))
     if not touched:
         return
     if config.get("primary_model") in routers:
@@ -79,7 +80,9 @@ def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[
     if policy.get("model") in routers:
         policy = {**policy, "model": stand_in} if stand_in else {}
     target = policy.get("model") or tier_model(policy.get("tier"))
-    config["escalation"] = policy if policy and (target is None or target != model) else None
+    # Escalating to its own model, or through a tier the router left empty, would be refused at the next save.
+    nowhere = target == model if target else lost_tier
+    config["escalation"] = policy if policy and not nowhere else None
 
 
 def upgrade_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -96,12 +99,12 @@ def upgrade_snapshot(snapshot: dict[str, Any] | None) -> dict[str, Any]:
         entry.pop("deployment_params", None)
         entry["fallback_models"] = [m for m in entry.get("fallback_models") or [] if m not in routers]
     tiers = out.get("tiers") or {}
-    for tier in tiers.values():
-        if tier.get("model") in routers:
-            tier["model"] = stand_in
+    rerouted = {name for name, tier in tiers.items() if tier.get("model") in routers}
+    for name in rerouted:
+        tiers[name]["model"] = stand_in
     workers = out.get("workers") or {}
     for config in workers.values():
-        _without_router(config, tiers, models, routers, stand_in)
+        _without_router(config, tiers, models, routers, rerouted, stand_in)
     # The AUTO tier only ever named the router: with nothing in it and nobody on it, it goes too.
     used = {w.get("tier") for w in workers.values()} | {(w.get("escalation") or {}).get("tier")
                                                         for w in workers.values()}
@@ -176,6 +179,23 @@ def _draft(bind: Any, user_id: int) -> None:
         bind.execute(sa.update(ROUTING).where(ROUTING.c.id == routing.id).values(auto_router_enabled=False))
 
 
+# Everything the upgrade can change that decides where a request goes. A model's type and `managed` do not.
+RECORDED = (("workers", "mode"), ("workers", "primary_model"), ("workers", "fallback_model"),
+            ("workers", "secondary_models"), ("workers", "escalation"), ("tiers", "model"),
+            ("models", "fallback_models"))
+
+
+def changes_between(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
+    changes = []
+    for part, field in RECORDED:
+        for name in sorted(before.get(part) or {}):
+            was, now = before[part][name].get(field), ((after.get(part) or {}).get(name) or {}).get(field)
+            if (was or None) != (now or None):
+                changes.append({"path": f"{part}.{name}.{field}", "label": f"{name} · {field.replace('_', ' ')}",
+                                "before": was, "after": now, "kind": "changed"})
+    return changes
+
+
 def upgrade_rows(bind: Any) -> None:
     moment = datetime.now(UTC).replace(tzinfo=None)
     latest = sa.select(VERSIONS.c.user_id, sa.func.max(VERSIONS.c.version_number).label("number")).group_by(
@@ -188,20 +208,13 @@ def upgrade_rows(bind: Any) -> None:
     for row in active:
         before = row.configuration_snapshot or {}
         after = upgrade_snapshot(before)
-        changes = []
-        for part, field in (("workers", "mode"), ("workers", "primary_model"), ("workers", "fallback_model"),
-                            ("tiers", "model")):
-            for name in sorted(before.get(part) or {}):
-                was, now = before[part][name].get(field), ((after.get(part) or {}).get(name) or {}).get(field)
-                if was != now:
-                    changes.append({"path": f"{part}.{name}.{field}", "label": f"{name} · {field.replace('_', ' ')}",
-                                    "before": was, "after": now, "kind": "changed"})
+        changes = changes_between(before, after)
         if not changes:
             continue
         bind.execute(sa.insert(VERSIONS).values(
             user_id=row.user_id, version_number=row.version_number + 1, configuration_snapshot=after,
             changed_by="system", source="MIGRATION", changes=changes, created_at=moment,
-            change_summary="The LiteLLM auto router was removed: its workers now use their tier's model"))
+            change_summary="The LiteLLM auto router was removed from workers, tiers and backups"))
 
 
 def upgrade() -> None:

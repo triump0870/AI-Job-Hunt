@@ -343,8 +343,24 @@ def test_0053_repairs_either_side_of_the_duplicate_0049_0050(tmp_path, old_pair)
 def test_the_migration_and_the_app_read_old_snapshots_the_same_way():
     migration = _migration_module("0073_remove_litellm_administration")
     for snapshot in (old({"W": worker(mode="AUTO_ROUTER")}), old({"W": worker(tier="AUTO")}, fast=None),
-                     old({"W": worker(mode="AUTO_ROUTER", fallback_model="auto")}, on=False)):
+                     old({"W": worker(mode="AUTO_ROUTER", fallback_model="auto")}, on=False),
+                     old({"W": worker(mode="FIXED", primary_model="mid", escalation={"tier": "AUTO"})}),
+                     old({"W": worker(escalation={"tier": "AUTO"})}, tier_models={})):
         assert migration.upgrade_snapshot(copy.deepcopy(snapshot)) == ai_snapshot.upgrade(snapshot)
+
+
+@pytest.mark.parametrize(("config", "model_fallbacks", "path"), [
+    ({"fallback_model": "big", "secondary_models": ["auto"]}, [], "workers.W.secondary_models"),
+    ({"escalation": {"model": "auto"}}, [], "workers.W.escalation"),
+    ({}, ["auto"], "models.fast.fallback_models"),
+    ({}, [], None)])  # nothing a request would notice: no version
+def test_0073_records_every_change_a_request_would_notice(config, model_fallbacks, path):
+    migration = _migration_module("0073_remove_litellm_administration")
+    snapshot = old({"W": worker(**config)})
+    snapshot["tiers"]["AUTO"]["model"] = None
+    snapshot["models"]["fast"]["fallback_models"] = model_fallbacks
+    changes = migration.changes_between(snapshot, migration.upgrade_snapshot(snapshot))
+    assert [c["path"] for c in changes] == ([path] if path else [])
 
 
 def _seed_0073(connection, email, *, on):

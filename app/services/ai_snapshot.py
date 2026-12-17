@@ -33,8 +33,8 @@ def _routers(snapshot: dict[str, Any]) -> tuple[set[str], str | None]:
 
 
 def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[str, Any], routers: set[str],
-                    stand_in: str | None) -> None:
-    """One worker, no longer on the router. Backups and an escalation that would now repeat its model are dropped:
+                    rerouted: set[str], stand_in: str | None) -> None:
+    """One worker, no longer on the router (`rerouted`: the tiers that named it). Backups and an escalation that would now repeat its model are dropped:
     they were valid behind the router and would be refused beside the model itself."""
     backups = [m for m in (config.get("fallback_model"), *(config.get("secondary_models") or [])) if m]
     policy = config.get("escalation") or {}
@@ -44,9 +44,10 @@ def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[
         model = tier.get("model") if tier.get("enabled", True) else None
         return model if model and (models.get(model) or {}).get("enabled", True) else None
 
+    lost_tier = not policy.get("model") and policy.get("tier") in rerouted
     touched = (config.get("mode") == ROUTER or config.get("primary_model") in routers
-               or bool(routers & {*backups, policy.get("model")})
-               or (stand_in is not None and tier_model(config.get("tier")) == stand_in))
+               or bool(routers & {*backups, policy.get("model")}) or lost_tier
+               or (config.get("mode") != "FIXED" and config.get("tier") in rerouted))
     if not touched:
         return
     if config.get("primary_model") in routers:
@@ -61,7 +62,9 @@ def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[
     if policy.get("model") in routers:
         policy = {**policy, "model": stand_in} if stand_in else {}
     target = policy.get("model") or tier_model(policy.get("tier"))
-    config["escalation"] = policy if policy and (target is None or target != model) else None
+    # Escalating to its own model, or through a tier the router left empty, would be refused at the next save.
+    nowhere = target == model if target else lost_tier
+    config["escalation"] = policy if policy and not nowhere else None
 
 
 def upgrade(snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -78,12 +81,12 @@ def upgrade(snapshot: dict[str, Any] | None) -> dict[str, Any]:
         entry.pop("deployment_params", None)
         entry["fallback_models"] = [m for m in entry.get("fallback_models") or [] if m not in routers]
     tiers = out.get("tiers") or {}
-    for tier in tiers.values():
-        if tier.get("model") in routers:
-            tier["model"] = stand_in
+    rerouted = {name for name, tier in tiers.items() if tier.get("model") in routers}
+    for name in rerouted:
+        tiers[name]["model"] = stand_in
     workers = out.get("workers") or {}
     for config in workers.values():
-        _without_router(config, tiers, models, routers, stand_in)
+        _without_router(config, tiers, models, routers, rerouted, stand_in)
     # The AUTO tier only ever named the router: with nothing in it and nobody on it, it goes too.
     used = {w.get("tier") for w in workers.values()} | {(w.get("escalation") or {}).get("tier")
                                                         for w in workers.values()}
