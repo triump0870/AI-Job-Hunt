@@ -14,7 +14,8 @@ from sqlalchemy import select
 
 from app.models import Evidence, Job, Resume
 from app.services import evidence_tags, resume_verification
-from app.services.embeddings import EmbeddingModel, Embeddings, EmbeddingService, hashed_vector
+from app.services.embeddings import EmbeddingModel, Embeddings, EmbeddingService
+from app.services.llm.providers.mock import hashed_vector
 from app.services.rag_eval import Case
 from app.services.user_settings import profile_for
 

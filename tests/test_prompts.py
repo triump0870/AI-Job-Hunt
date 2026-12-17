@@ -47,7 +47,7 @@ from app.prompts.contracts import (
 )
 from app.prompts.tailoring import TailorPromptError
 from app.services.ai_workers import WORKERS
-from app.services.llm import _task_from_prompt
+from app.services.llm.client import _task_from_prompt
 from app.settings import get_settings
 from tests.resume_support import use_resume_text
 

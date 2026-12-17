@@ -94,13 +94,13 @@ def test_pdf_export_renders_headings_and_roles_cleanly():
 
 
 def test_tailoring_keeps_structure_and_revert_restores_master_bullet(monkeypatch):
-    from app.services.llm import LLMClient
+    from app.services.llm.providers import mock
 
     # The Tailor answers with a patch: one Flow AI bullet rewritten. The renderer keeps every other role and header.
     rewrite = "Built production AI agents for Flow AI, adopted by 100+ brands"
-    monkeypatch.setattr(LLMClient, "_mock_tailoring", staticmethod(lambda user: {
+    monkeypatch.setattr(mock, "tailoring", lambda user: {
         "summary": None, "skills_order": [], "highlights": [], "selected_evidence_ids": [],
-        "role_updates": [{"role_index": 0, "bullets": [{"text": rewrite, "evidence_ids": []}]}]}))
+        "role_updates": [{"role_index": 0, "bullets": [{"text": rewrite, "evidence_ids": []}]}]})
     use_resume_text(client, MASTER, name="Rohan Roy", headline="AI Engineering Leader")
     tag = uuid.uuid4().hex[:8]
     job = client.post("/api/jobs/from-url", json={"url": f"https://example.com/format/{tag}", "title": "AI Lead",

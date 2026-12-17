@@ -12,7 +12,7 @@ from app.prompts import build_tailoring_prompt
 from app.services import context_builder as cb
 from app.services import resume_length as rl
 from app.services import tailor_tasks
-from app.services.llm import LLMClient
+from app.services.llm.providers import mock
 from app.services.resume_format import parse_resume
 from app.services.workflow import build_resume_markdown, tailor_job
 from tests.test_context_builder import add_job, build, session, verify
@@ -95,8 +95,8 @@ def test_the_context_offers_candidates_per_budget_and_heading_only_roles(user):
 # ───────────── enforcement and rendering ─────────────
 
 def _tailor(user, monkeypatch, role_updates, pages=None):
-    monkeypatch.setattr(LLMClient, "_mock_tailoring", staticmethod(lambda _user: {
-        "summary": None, "skills_order": [], "highlights": [], "selected_evidence_ids": [], "role_updates": role_updates}))
+    monkeypatch.setattr(mock, "tailoring", lambda _user: {
+        "summary": None, "skills_order": [], "highlights": [], "selected_evidence_ids": [], "role_updates": role_updates})
     job_id = ready_job(user)
     with session(user) as db:
         variant = tailor_job(db, db.get(Job, job_id), pages=pages)

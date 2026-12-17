@@ -1,7 +1,7 @@
 """A LangChain-compatible chat model that is only a door into the existing LLM gateway.
 
     graph node → GatewayChatModel(user_id, prompt, call).invoke(prompt_messages(prompt))
-               → LLMClient.for_user(...).generate_prompt(prompt, call)      ← app/services/llm.py, unchanged
+               → LLMClient.for_user(...).generate_prompt(prompt, call)      ← app/services/llm/, unchanged
                → worker resolution, active AIConfigVersion, failover, escalation, LiteLLM fallbacks,
                  contract validation and correction retry, LLMRequestLog + ExternalAPIRequestLog
 

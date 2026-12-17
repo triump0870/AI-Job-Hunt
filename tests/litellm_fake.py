@@ -130,7 +130,7 @@ class FakeLiteLLM:
         return handler(body)
 
     def _embed(self, body: dict[str, Any]) -> httpx.Response:
-        from app.services.embeddings import hashed_vector
+        from app.services.llm.providers.mock import hashed_vector
 
         self.embed_bodies.append(body)
         name = body["model"]

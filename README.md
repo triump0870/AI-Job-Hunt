@@ -501,7 +501,7 @@ Every model call follows one path, and no model output reaches the database dire
 Structured data (verified resume, Evidence Bank, parsed job, completed FitAnalysis)
 → context builder      app/services/context_builder.py   task-specific, policy-filtered, validated
 → prompt               app/prompts/                       versioned, one responsibility, typed contract
-→ LLM gateway          app/services/llm.py → LiteLLM      JSON Schema where the model supports it
+→ LLM gateway          app/services/llm/ → LiteLLM        JSON Schema where the model supports it
 → structured output    app/prompts/contracts.py           unknown fields rejected, cross-worker output diagnosed
 → validation           evidence per claim, CandidatePolicy, deterministic checks
 → persistence          with prompt version, provider, model, config version
@@ -574,7 +574,7 @@ each AI worker uses, and a [LiteLLM proxy](https://docs.litellm.ai/) is the one 
 
 ```
 Job Hunt OS worker (Ranker, Tailor, Reviewer, …)
-  → LLM layer (app/services/llm.py) — resolves the worker's model from AI Orchestration → Models
+  → LLM layer (app/services/llm/) — resolves the worker's model from AI Orchestration → Models
   → LiteLLM proxy (/v1/chat/completions)
   → Ollama (local) / OpenRouter / OpenAI / Anthropic / any provider LiteLLM supports
 ```
@@ -1452,7 +1452,7 @@ request is for.
 
 ```text
 Business service (ranker, tailor, reviewer, follow-up, evidence parsing, advisor)
-  → LLMClient.generate_prompt(prompt, LLMCall)          app/services/llm.py
+  → LLMClient.generate_prompt(prompt, LLMCall)          app/services/llm/
   → start telemetry → model request (OpenRouter / OpenAI / Anthropic / Gemini / mock)
   → capture provider usage + latency → validate structured output
   → persist LLMRequestLog (own session, best effort)    app/services/llm_telemetry.py
