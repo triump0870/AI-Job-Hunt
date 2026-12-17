@@ -13,7 +13,6 @@ from app.db import SessionLocal
 from app.main import app
 from app.models import LLMRequestLog
 from app.services import model_performance as mp
-from app.services.llm import LLMCall
 from tests.conftest import make_user
 from tests.litellm_fake import account, litellm  # noqa: F401  fixtures
 from tests.test_litellm_gateway import gateway, logs, ranking_prompt, run  # noqa: F401  fixtures and helpers
@@ -174,10 +173,7 @@ def test_orchestration_node_shows_model_health_and_detail(user_id, signed_in):
 def test_telemetry_failure_in_the_new_fields_never_breaks_the_worker(gateway, litellm):  # noqa: F811
     result = run(gateway, ranking_prompt())  # sanity: a normal call works
     assert result.data
-    from app.services import llm
-    from app.services.llm_telemetry import Attempt
+    from app.services.llm.providers.litellm import timings
 
-    attempt = Attempt(provider="litellm", requested_model="m", user_id=None, call=LLMCall(), prompt_name=None,
-                      prompt_version=None, system="", user="")
-    llm._gateway_timings(attempt, {"overhead_duration_ms": "not a number", "response_duration_ms": object()})
-    assert attempt.generation_ms is None  # garbage headers are ignored, not raised
+    assert timings({"overhead_duration_ms": "not a number", "response_duration_ms": object()}) == (None, None)
+    assert timings({"overhead_duration_ms": 12.0, "response_duration_ms": object()}) == (12, None)  # garbage headers are ignored, not raised

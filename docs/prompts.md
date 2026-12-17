@@ -16,7 +16,7 @@ context builder → prompt builder → LLM gateway → output contract → evide
 | Shared rules and section helpers | `app/prompts/common.py` |
 | Data selection | `app/services/context_builder.py` (candidate facts), `app/services/job_context.py` (the posting) |
 | Worker registry and model requirements | `app/services/ai_workers.py` |
-| Contract enforcement, correction retry, telemetry | `app/services/llm.py`, `app/services/llm_telemetry.py` |
+| Contract enforcement, correction retry, telemetry | `app/services/llm/`, `app/services/llm_telemetry.py` |
 | Evidence checks for generated resumes | `app/services/tailoring_results.py` |
 | Golden fixtures | `tests/fixtures/prompt_golden/<worker>.json`, loaded by `tests/golden.py` |
 

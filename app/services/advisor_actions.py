@@ -75,7 +75,7 @@ STAGE_OWNERS = {
 }
 TOPICS = (
     ("reuse", re.compile(r"cach|reuse|dedup|duplicate|repeat|re-?invocation", re.IGNORECASE),
-     ["app/services/llm.py (LLMClient.generate_prompt, the only generation path)", "app/services/ai_workers.py"],
+     ["app/services/llm/ (LLMClient.generate_prompt, the only generation path)", "app/services/ai_workers.py"],
      [("Key any reuse on the exact inputs (entity, stage, prompt version and an input hash); a changed resume, "
        "job description or prompt version must miss."), "Worker writes after a model call stay lease-guarded."],
      ["a repeated call with identical inputs is served without a model call",

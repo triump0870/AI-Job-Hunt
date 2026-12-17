@@ -76,7 +76,7 @@ def test_only_the_instrumentation_layer_is_approved():
         assert (ROOT / relative).exists(), f"{relative} is allowlisted but does not exist"
 
 
-@pytest.mark.parametrize("module", ["app/services/sources.py", "app/services/llm.py", "app/workspace.py"])
+@pytest.mark.parametrize("module", ["app/services/sources.py", "app/services/llm/client.py", "app/workspace.py"])
 def test_every_migrated_integration_goes_through_the_layer(module):
     """The integrations that existed before this layer did now use it."""
     source = (ROOT / module).read_text()

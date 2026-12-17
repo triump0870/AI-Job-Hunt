@@ -169,11 +169,11 @@ def _reveal_step(observation: dict[str, Any], match: Any) -> Any:
     from app.prompts import build_browser_navigation_prompt
     from app.prompts.contracts import BrowserActionProposal
     from app.services import application_backends, browser_actions
-    from app.services.llm import LLMClient
+    from app.services.llm.providers import mock
 
     prompt = build_browser_navigation_prompt(job={}, fields=[], files=[], elements=observation.get("elements") or [],
                                              page_text=observation.get("text") or "", history=[], step=1, max_steps=4)
-    proposal = BrowserActionProposal.model_validate(LLMClient._mock_browser_navigation(prompt.user))
+    proposal = BrowserActionProposal.model_validate(mock.browser_navigation(prompt.user))
     empty = ats_forms.ApplicationForm(adapter=generic.NAME, host="", fields=[],
                                       submit=ats_forms.SubmitControl(present=False))
     step = browser_actions.check(proposal, observation, empty, {}, {},

@@ -6,7 +6,9 @@ from types import SimpleNamespace
 import pytest
 
 from app.services.ai_config import resolve as resolve_ai_config
-from app.services.llm import LLMClient, LLMError, _is_free_openrouter_model, _task_from_prompt
+from app.services.llm import LLMClient, LLMError
+from app.services.llm.client import _task_from_prompt
+from app.services.llm.providers.presets import is_free_openrouter_model
 
 
 def _settings(**overrides):
@@ -34,10 +36,10 @@ def test_task_detection_and_free_model_detection():
     assert _task_from_prompt("TAILOR_RESUME\n...") == "tailor"
     assert _task_from_prompt("REVIEW_RESUME\n...") == "review"
     assert _task_from_prompt("FOLLOW_UP\n...") == "followup"
-    assert _is_free_openrouter_model("openrouter/free")
-    assert _is_free_openrouter_model("vendor/model:free")
-    assert _is_free_openrouter_model("vendor/model:free:online")
-    assert not _is_free_openrouter_model("vendor/paid-model")
+    assert is_free_openrouter_model("openrouter/free")
+    assert is_free_openrouter_model("vendor/model:free")
+    assert is_free_openrouter_model("vendor/model:free:online")
+    assert not is_free_openrouter_model("vendor/paid-model")
 
 
 def test_openrouter_stage_model_and_fallbacks(monkeypatch):

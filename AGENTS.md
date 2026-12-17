@@ -17,7 +17,7 @@ This file gives coding agents and human contributors the repository-wide rules f
 | --- | --- |
 | Third-party HTTP and SDK instrumentation | `app/services/external_api.py` |
 | Secret redaction | `app/services/redaction.py` |
-| LLM gateway and routing | `app/services/llm.py`, `model_resolution.py`, `ai_model_config.py` |
+| LLM gateway and routing | `app/services/llm/` (providers only in `llm/providers/`, see `docs/architecture/llm-providers.md`), `model_resolution.py`, `ai_model_config.py` |
 | Registered workers and prompts | `app/services/ai_workers.py`, `app/prompts/` |
 | Job admission and relevance | `app/services/discovery.py`, `domain_match.py`, `ranker.py` |
 | Job description recovery | `app/services/jd_recovery.py`, `jd_quality.py` |

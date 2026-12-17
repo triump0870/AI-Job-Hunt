@@ -1015,19 +1015,19 @@ def test_requirements_without_the_template_fields_break_the_contract():
 
 
 def test_a_skill_shaped_answer_is_corrected_once_and_then_parses(user, monkeypatch):
-    from app.services.llm import LLMClient
+    from app.services.llm.providers import mock
 
     job_id = add_job(user)
     answers = []
-    real = LLMClient._mock
+    real = mock.answer
 
-    def mock(self, task, user_text):
+    def answer(task, user_text):
         if "PARSE_JOB_DESCRIPTION" in user_text.split("\n", 1)[0]:
             answers.append(user_text)
             if len(answers) == 1:
                 return SKILL_SHAPED
-        return real(self, task, user_text)
-    monkeypatch.setattr(LLMClient, "_mock", mock)
+        return real(task, user_text)
+    monkeypatch.setattr(mock, "answer", answer)
     parse(user, job_id)
     assert len(answers) == 2 and "SCHEMA CORRECTION" in answers[1]
     assert "normalized_value" in answers[1].split("SCHEMA CORRECTION", 1)[1], "it says what was missing"

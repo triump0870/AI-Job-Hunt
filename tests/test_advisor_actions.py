@@ -157,7 +157,7 @@ def test_the_coding_prompt_carries_the_finding_owners_and_invariants_but_nothing
     prompt = aa.coding_prompt(r, report, {"stage": "RANKER", "requests": 1490, "failure_rate": 0.5})
     assert prompt.startswith("# Task: Deduplicate repeated calls")
     assert "AGENTS.md" in prompt and "313 extra calls" in prompt and "app/services/ranker.py" in prompt
-    assert "app/services/llm.py" in prompt and "input hash" in prompt
+    assert "app/services/llm/" in prompt and "input hash" in prompt
     assert "LLMClient.generate_prompt" in prompt and "1,490 requests" in prompt
     assert "frontend tests only if the frontend changed" in " ".join(prompt.split())
 

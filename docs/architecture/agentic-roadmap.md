@@ -37,7 +37,7 @@ The main branch already includes these capabilities, according to repository cod
 | Tailoring/review | app/services/workflow.py, centralized prompts and output validation | **Reuse** and wrap with bounded revision graph |
 | Company research | app/services/job_insights/, InsightObservation and tasks | **Reuse** sourced observations and deterministic compensation |
 | Email/tracker | Existing read-only Gmail Application Inbox and tracker stage policy | **Reuse**; not an email-sending agent |
-| LLM gateway | app/services/llm.py, model_resolution, ai_workers, AIConfigVersion, LiteLLM | **Retain** as one authorized model route |
+| LLM gateway | app/services/llm/, model_resolution, ai_workers, AIConfigVersion, LiteLLM | **Retain** as one authorized model route |
 | Telemetry | LLMRequestLog, ExternalAPIRequestLog, system logs | **Extend/correlate** rather than duplicate |
 | Orchestration UI | app/services/orchestration.py and orchestration_topology.py | **Retain** read-only graph projection, distinguish planned and implemented nodes |
 | Application submission | Approved Apply Kit, existing Claude Desktop/MCP submission-assistance workflow (`app/services/apply_queue.py`, `app/mcp/tools.py`), and manual outcome recording | **Reuse** its readiness, duplicate, blocker, locking and recording safeguards; autonomous browser/API submission is **not yet implemented** |
