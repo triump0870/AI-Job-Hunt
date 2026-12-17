@@ -66,6 +66,26 @@ def test_the_upgrade_drops_the_router_everywhere_and_keeps_the_rest():
     assert after["schema"] == 2 and ai_snapshot.upgrade(after) is after and ai_snapshot.upgrade(None) == {}
 
 
+LOW = {"model": None, "tier": "AUTO", "conditions": ["SCHEMA_INVALID"]}
+
+
+@pytest.mark.parametrize(("config", "routing", "expected"), [
+    ({"mode": "FIXED", "primary_model": "mid"}, {}, None),  # AUTO is now its own model: no second opinion there
+    ({"tier": "PRIMARY_REASONING"}, {}, None),  # the same through a tier
+    ({"mode": "FIXED", "primary_model": "big"}, {}, LOW),  # AUTO names another model: still worth asking
+    ({"mode": "FIXED", "primary_model": "big"}, {"tier_models": {}}, None),  # AUTO names nothing: nowhere to go
+])
+def test_an_escalation_through_a_tier_that_named_the_router(config, routing, expected):
+    after = ai_snapshot.upgrade(old({"W": worker(**config, escalation=LOW)}, **routing))
+    assert after["workers"]["W"]["escalation"] == expected
+
+
+def test_a_worker_the_router_never_touched_is_left_exactly_as_it_was():
+    # Its tier happens to name the router's stand-in, but not because of the router.
+    config = worker(tier="PRIMARY_REASONING", fallback_model="big", escalation={"model": "big", "tier": None})
+    assert ai_snapshot.upgrade(old({"W": config}))["workers"]["W"] == config
+
+
 def test_an_empty_auto_tier_goes_and_one_in_use_stays():
     assert "AUTO" not in ai_snapshot.upgrade(old({"W": worker()}, on=False))["tiers"]
     assert "AUTO" in ai_snapshot.upgrade(old({"W": worker(tier="AUTO")}, on=False))["tiers"]
