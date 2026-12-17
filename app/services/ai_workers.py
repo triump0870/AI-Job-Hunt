@@ -10,15 +10,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 FAST, PRIMARY_REASONING, DEEP_REVIEW = "FAST", "PRIMARY_REASONING", "DEEP_REVIEW"
-AUTO = "AUTO"  # the tier that names the LiteLLM auto router, for workers that want to point at it by tier
 
 # Default logical tiers. The models behind them are configuration: blank until mapped (or seeded from
-# LITELLM_TIER_FAST / _PRIMARY / _DEEP / LITELLM_AUTO_ROUTER_MODEL).
+# LITELLM_TIER_FAST / _PRIMARY / _DEEP).
 DEFAULT_TIERS = (
     (FAST, "Small, quick model for high-volume classification and extraction", "litellm_tier_fast"),
     (PRIMARY_REASONING, "The main reasoning model for parsing, ranking and tailoring", "litellm_tier_primary"),
     (DEEP_REVIEW, "A larger (ideally different-family) model for independent review", "litellm_tier_deep"),
-    (AUTO, "The LiteLLM auto router", "litellm_auto_router_model"),
 )
 
 
@@ -31,8 +29,8 @@ class Worker:
     structured_output_required: bool
     # Smallest context a model should give this worker (tokens). A smaller known window is a warning.
     min_context_tokens: int
-    default_mode: str  # FIXED | TIER | AUTO_ROUTER
-    default_tier: str  # the tier used in TIER mode, and by AUTO_ROUTER workers while the auto router is off
+    default_mode: str  # FIXED | TIER
+    default_tier: str  # the tier used in TIER mode
     legacy_stage: str | None = None  # the pre-existing stage model (Settings / RANK_MODEL …) this worker inherits
     description: str = ""
     # CHAT workers send prompts through LLMClient; EMBEDDING workers turn text into vectors (app.services.embeddings)
@@ -71,8 +69,8 @@ WORKERS: dict[str, Worker] = {w.worker_type: w for w in (
     # The Application Inbox (app.services.application_inbox): extracts what a matched recruiting email says, and
     # helps decide which application an email belongs to when deterministic matching is unsure. Never moves a job.
     Worker("INBOX_CLASSIFIER", "Inbox Classifier", ("inbox", "application_inbox", "application_email_match"), True,
-           4096, "AUTO_ROUTER", FAST, description="Classifies recruiter and application email"),
-    Worker("FOLLOWUP", "Follow-Up", ("followup",), False, 4096, "AUTO_ROUTER", FAST, "followup",
+           4096, "TIER", FAST, description="Classifies recruiter and application email"),
+    Worker("FOLLOWUP", "Follow-Up", ("followup",), False, 4096, "TIER", FAST, "followup",
            description="Drafts follow-up messages"),
     # Job Insights (app.services.job_insights): synthesis and classification over research already fetched, so a
     # balanced model is enough; neither worker browses, and neither ever produces a salary.
@@ -84,7 +82,7 @@ WORKERS: dict[str, Worker] = {w.worker_type: w for w in (
                                           "verified evidence (labelled as generated)"),
     Worker("AI_OPTIMIZATION", "AI Optimization", ("ai_optimization",), True, 16384, "TIER", DEEP_REVIEW,
            description="The AI Optimization Advisor's analysis (advice only)"),
-    Worker("JOB_NORMALIZATION", "Job Normalization", (), True, 4096, "AUTO_ROUTER", FAST,
+    Worker("JOB_NORMALIZATION", "Job Normalization", (), True, 4096, "TIER", FAST,
            description="Normalises scraped job fields"),
     Worker("EVIDENCE_EXTRACTION", "Evidence Extraction", ("evidence_extraction",), True, 8192, "TIER",
            PRIMARY_REASONING, "tailor", description="Extracts verifiable claims from the master resume"),
@@ -110,7 +108,6 @@ MONITORING_STAGE = {"RESUME_PARSER": "RESUME_PARSER", "EVIDENCE_EXTRACTION": "RE
 
 # Quality-escalation conditions a worker policy may use (app.services.model_resolution.escalation_reason).
 ESCALATION_CONDITIONS = ("LOW_CONFIDENCE", "SCHEMA_FAILURE", "AMBIGUOUS", "FATAL_REQUIREMENT_UNCERTAIN", "MANUAL")
-AUTO_ROUTER_TIERS = ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")
 
 
 def worker_for_prompt(prompt_name: str | None) -> str | None:

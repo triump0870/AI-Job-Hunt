@@ -69,7 +69,7 @@ def _key(algorithm: str, user_id: int, worker_type: str, model: str, position: i
 
 def order(worker: ResolvedWorker, user_id: int, cfg: dict[str, Any], tokens_needed: int | None = None) -> list[str]:
     chain = [worker.model, *worker.chain()]
-    # Rate limited: the model's own, its provider's, or (for the app's auto router) every tier model's rest.
+    # Rate limited: the model's own rest, or its provider's.
     capped = {m for m in chain if limited(worker, user_id, m)}
     healthy = [m for m in chain if m not in capped and not model_health.resting(user_id, m, worker.worker_type)
                and not _waiting(user_id, m, tokens_needed)]
@@ -83,14 +83,8 @@ def order(worker: ResolvedWorker, user_id: int, cfg: dict[str, Any], tokens_need
 
 
 def limited(worker: ResolvedWorker, user_id: int | None, model: str | None) -> datetime | None:
-    """Until when this model is rate limited for the worker, else None. The app's own auto router counts as limited
-    while every model it routes to is (it can only send to one of them)."""
-    until = model_health.limited_until(user_id, model, worker.worker_type)
-    if until is None and model and model == worker.router_model and worker.router_tiers:
-        tiers = [model_health.limited_until(user_id, m, worker.worker_type) for m in set(worker.router_tiers.values())]
-        if tiers and all(tiers):
-            until = min(tiers)  # type: ignore[type-var]
-    return until
+    """Until when this model is rate limited for the worker, else None."""
+    return model_health.limited_until(user_id, model, worker.worker_type)
 
 
 def held_seconds(worker: ResolvedWorker, user_id: int | None) -> int | None:

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The production scripts, in page order, without app.js's automatic network boot.
 const appSource = readFileSync('app/static/app.js', 'utf8').split('/* ───────────── boot ───────────── */')[0];
-const names = ['S', 'D', 'A', 'AIM', 'render', 'setF', 'orchState', 'readHash', 'renderAIModels', 'aimWorkerPayload', 'aimRoutingPayload', 'renderMonRouting'];
+const names = ['S', 'D', 'A', 'AIM', 'render', 'setF', 'orchState', 'readHash', 'renderAIModels', 'aimWorkerPayload', 'renderMonRouting'];
 let ui, context, fetchMock, routes;
 const response = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
 
@@ -15,14 +15,13 @@ function overview() {
   return {
     gateway_enabled: true, llm_provider: 'litellm', active_version: 4,
     gateway: { gateway_enabled: true, direct_provider: 'openrouter', direct_label: 'OpenRouter', direct_model: 'openrouter/free', direct_ready: true, litellm_ready: true, litellm_base_url: 'http://localhost:4000' },
-    connection: { base_url: 'http://localhost:4000', base_url_saved: 'http://localhost:4000', base_url_env: null, api_key_configured: true, api_key_hint: '…3456', sync_mode: 'admin_api', sync_modes: ['disabled', 'admin_api'], status: 'CONNECTED', litellm_version: '1.102.1', last_successful_sync_at: '2026-09-25T10:00:00', sync_status: 'SYNCED', draft_revision: 7, secret_storage: true },
+    connection: { base_url: 'http://localhost:4000', base_url_saved: 'http://localhost:4000', base_url_env: null, api_key_configured: true, api_key_hint: '…3456', status: 'CONNECTED', litellm_version: '1.102.1', last_successful_sync_at: '2026-09-25T10:00:00', draft_revision: 7, secret_storage: true },
     draft: { workers: {} }, active: { workers: {} },
     pending_changes: [{ path: 'effective.REVIEWER', label: 'Reviewer · effective model', before: 'local-reasoning', after: 'local-deep', kind: 'effective' }],
-    workers: [worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING' }, 'local-reasoning'), worker('REVIEWER', 'Reviewer', { mode: 'FIXED', primary_model: 'local-deep' }, 'local-deep', { min_context_tokens: 16384 }), worker('INBOX_CLASSIFIER', 'Inbox Classifier', { mode: 'AUTO_ROUTER', tier: 'FAST' }, 'jobhunt-auto')],
+    workers: [worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING' }, 'local-reasoning'), worker('REVIEWER', 'Reviewer', { mode: 'FIXED', primary_model: 'local-deep' }, 'local-deep', { min_context_tokens: 16384 }), worker('INBOX_CLASSIFIER', 'Inbox Classifier', { tier: 'FAST' }, 'local-fast')],
     models: [model('local-fast', { context_window: 4096, supports_reasoning: false }), model('local-reasoning', { supports_reasoning: true, used_by: ['RANKER'] }), model('local-deep', { supports_reasoning: false }), model('mystery', { provider: null, supports_structured_output: null, context_window: null, max_context_window: null })],
     tiers: { FAST: { model: 'local-fast', enabled: true, description: 'quick' }, PRIMARY_REASONING: { model: 'local-reasoning', enabled: true, description: '' }, DEEP_REVIEW: { model: 'local-deep', enabled: true, description: '' } },
-    routing: { auto_router_enabled: true, auto_router_model_name: 'jobhunt-auto', manage_auto_router: true, classifier: 'HEURISTIC', classifier_model: null, classifier_plugin: null, tier_models: { SIMPLE: 'local-fast', MEDIUM: 'local-reasoning', COMPLEX: 'local-reasoning', REASONING: 'local-deep' }, default_model: null, send_metadata: true },
-    options: { model_types: ['FAST', 'CUSTOM', 'AUTO_ROUTER'], routing_tiers: ['SIMPLE', 'MEDIUM', 'COMPLEX', 'REASONING'] },
+    options: { model_types: ['FAST', 'CUSTOM'] },
   };
 }
 const flush = () => new Promise(r => setTimeout(r, 0));
@@ -54,7 +53,7 @@ beforeEach(() => {
   }
   context.fetch = fetchMock; context.confirm = confirm;
   ui.S.forms = {}; ui.S.busy = {};
-  Object.assign(ui.AIM, { tab: 'overview', data: undefined, loading: false, error: '', drawer: null, preview: null, runtime: null, versions: null, audit: null, tests: {}, ollama: null, adding: false, more: {}, refs: {}, fbEdit: null, failed: null });
+  Object.assign(ui.AIM, { tab: 'overview', data: undefined, loading: false, error: '', drawer: null, preview: null, versions: null, audit: null, tests: {}, more: {}, refs: {}, fbEdit: null, failed: null });
   Object.assign(ui.D, { profile: { name: 'A', search_preferences: {} }, prefs: {}, settings: { ai: { saved: { stage_models: {} }, env: { llm_provider: 'openrouter', models: {}, stage_models: {} }, effective: {} }, configured: {}, keys: {} }, summary: { model: 'local-reasoning', application_mode: 'manual_approval', counts: {} } });
 });
 
@@ -111,7 +110,7 @@ describe('AI Orchestration → Models & routing', () => {
     routes['GET /api/settings/ai/versions'] = () => ({ versions });
     routes['GET /api/settings/ai/audit'] = () => ({ entries: [] });
     await open('settings'); await flush(); await flush();
-    expect([...document.querySelectorAll('#view .aim-conn-fact small')].map(x => x.textContent)).toEqual(['Connection', 'Version', 'Configuration', 'Last applied']);
+    expect([...document.querySelectorAll('#view .aim-conn-fact small')].map(x => x.textContent)).toEqual(['Connection', 'Version', 'Models last synced']);
     expect(document.querySelector('#view .aim-conn-status').textContent).toContain('1.102.1');
     expect(document.querySelectorAll('#view ol.aim-hist li')).toHaveLength(6);
     expect(document.querySelector('#view ol.aim-hist li.on').textContent).toContain('Active');
@@ -131,7 +130,7 @@ describe('AI Orchestration → Models & routing', () => {
     const ranker = document.querySelector('select[data-worker="RANKER"]');
     expect(ranker.value).toBe('tier:PRIMARY_REASONING');
     expect(document.querySelector('select[data-worker="REVIEWER"]').value).toBe('model:local-deep');
-    expect(document.querySelector('select[data-worker="INBOX_CLASSIFIER"]').value).toBe('auto');
+    expect(document.querySelector('select[data-worker="INBOX_CLASSIFIER"]').value).toBe('tier:FAST');
     expect([...ranker.closest('tr').querySelectorAll('.aim-chain li')].map(li => li.textContent)).toEqual(['1local-fast', '2local-deep']);
     expect(ranker.closest('tr').querySelector('.aim-health').textContent).toBe('Healthy');
     expect(ranker.closest('tr').querySelector('.aim-wk-mono').textContent).toBe('RA');
@@ -165,7 +164,7 @@ describe('AI Orchestration → Models & routing', () => {
   });
   it('saves a worker and applies it straight away', async () => {
     routes['PUT /api/settings/ai/workers/RANKER'] = () => ({ worker: {}, draft_revision: 8 });
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
     ui.A['aim-worker']({ dataset: { worker: 'RANKER' } });
     ui.setF('aiw', 'temperature', '0.2'); ui.setF('aiw', 'context_window', '16384');
@@ -184,7 +183,7 @@ describe('AI Orchestration → Models & routing', () => {
       worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING', prompt_token_budget: 6000 }, 'local-reasoning', { trims_prompt: true }),
       ...overview().workers.slice(1)] });
     routes['PUT /api/settings/ai/workers/RANKER'] = () => ({ worker: {}, draft_revision: 8 });
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
     ui.A['aim-worker']({ dataset: { worker: 'REVIEWER' } });
     expect(document.getElementById('aiw-prompt_token_budget')).toBeNull();
@@ -203,7 +202,7 @@ describe('AI Orchestration → Models & routing', () => {
       models: [...overview().models, model('nomic-embed-text', { model_type: 'EMBEDDING', embedding_dimensions: 768 }),
         model('qwen3-embedding:0.6b', { model_type: 'EMBEDDING', embedding_dimensions: 1024 })] });
     routes['PUT /api/settings/ai/workers/EMBEDDER'] = () => ({ worker: {}, draft_revision: 8 });
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
     ui.A['aim-worker']({ dataset: { worker: 'EMBEDDER' } });
     const options = [...document.querySelectorAll('#aiw-target option')].map(o => o.textContent);
@@ -222,21 +221,21 @@ describe('AI Orchestration → Models & routing', () => {
     routes['PUT /api/settings/ai/workers/REVIEWER'] = () => ({});
     routes['PUT /api/settings/ai/workers/RANKER'] = () => ({});
     routes['PUT /api/settings/ai/workers/INBOX_CLASSIFIER'] = () => ({});
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'PENDING', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
     await ui.A['aim-worker-target']({ dataset: { worker: 'REVIEWER' }, value: 'tier:DEEP_REVIEW' });
     expect(body('PUT', '/api/settings/ai/workers/REVIEWER')).toEqual({ revision: 7, model_mode: 'TIER', tier_name: 'DEEP_REVIEW', primary_model: 'local-deep' });
-    expect(document.getElementById('toast').textContent).toContain('restart LiteLLM');
+    expect(document.getElementById('toast').textContent).toContain('v5');
     await ui.A['aim-worker-target']({ dataset: { worker: 'RANKER' }, value: 'model:local-fast' });
     expect(body('PUT', '/api/settings/ai/workers/RANKER')).toEqual({ revision: 7, model_mode: 'FIXED', primary_model: 'local-fast', tier_name: 'PRIMARY_REASONING' });
-    await ui.A['aim-worker-target']({ dataset: { worker: 'INBOX_CLASSIFIER' }, value: 'auto' });
-    expect(body('PUT', '/api/settings/ai/workers/INBOX_CLASSIFIER')).toMatchObject({ model_mode: 'AUTO_ROUTER', tier_name: 'FAST' });
+    await ui.A['aim-worker-target']({ dataset: { worker: 'INBOX_CLASSIFIER' }, value: 'tier:DEEP_REVIEW' });
+    expect(body('PUT', '/api/settings/ai/workers/INBOX_CLASSIFIER')).toMatchObject({ model_mode: 'TIER', tier_name: 'DEEP_REVIEW' });
   });
 
   it('sets a model for a worker added after the account was configured (no config row yet)', async () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), workers: [...overview().workers, { worker_type: 'BROWSER_NAVIGATOR', label: 'Browser Navigator', description: 'Next step', structured_output_required: true, min_context_tokens: 16384, has_prompt: true, config: null, resolved: { model: null, assignment: null, note: 'nothing assigned' } }] });
     routes['PUT /api/settings/ai/workers/BROWSER_NAVIGATOR'] = () => ({});
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'PENDING', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
     expect(text()).toContain('Browser Navigator');
     await ui.A['aim-worker-target']({ dataset: { worker: 'BROWSER_NAVIGATOR' }, value: 'model:local-reasoning' });
@@ -266,12 +265,12 @@ describe('AI Orchestration → Models & routing', () => {
   it('links each refused-save problem to where it is fixed, and names every worker a repeated warning is about', async () => {
     const issue = (path, subject, message) => ({ path, subject, message });
     routes['POST /api/settings/ai/apply'] = () => [{ detail: { message: 'invalid', validation: {
-      errors: [issue('workers.RANKER.fallback_model', 'Ranker', 'The fallback model cannot be the primary model'), issue('workers.REVIEWER.escalation', 'Reviewer', 'Escalation model local-fast is disabled'), issue('models.local-deep.fallback_models.0', 'Model local-deep', 'Fallback model mystery is disabled'), issue('routing.tier_models.SIMPLE', 'Auto Router', 'Map the SIMPLE routing tier to a model'), issue('somewhere', undefined, 'Odd')],
+      errors: [issue('workers.RANKER.fallback_model', 'Ranker', 'The fallback model cannot be the primary model'), issue('workers.REVIEWER.escalation', 'Reviewer', 'Escalation model local-fast is disabled'), issue('models.local-deep.fallback_models.0', 'Model local-deep', 'Fallback model mystery is disabled'), issue('somewhere', undefined, 'Odd')],
       warnings: [issue('workers.RANKER.primary_model', 'Ranker', 'unknown JSON'), issue('workers.REVIEWER.primary_model', 'Reviewer', 'unknown JSON')] } } }, 422];
     await open('workers');
     await ui.A['aim-apply']();
     const view = document.getElementById('view');
-    expect(view.querySelectorAll('.aim-failed [data-act="aim-fix"]').length).toBe(6);  // 4 errors with a place, 2 workers
+    expect(view.querySelectorAll('.aim-failed [data-act="aim-fix"]').length).toBe(5);  // 3 errors with a place, 2 workers
     expect(text()).toContain('unknown JSON — Ranker, Reviewer');
     const fix = path => view.querySelector(`[data-act="aim-fix"][data-path="${path}"]`);
     ui.A['aim-fix'](fix('workers.RANKER.fallback_model'));
@@ -281,8 +280,6 @@ describe('AI Orchestration → Models & routing', () => {
     ui.A['aim-fix'](fix('models.local-deep.fallback_models.0'));
     expect(ui.AIM.tab).toBe('models'); expect(ui.AIM.drawer).toBeNull(); expect(ui.AIM.fbEdit).toBe('local-deep');
     expect(document.activeElement.dataset.model).toBe('local-deep');
-    ui.A['aim-fix'](fix('routing.tier_models.SIMPLE'));
-    expect(document.activeElement.id).toBe('aim-route-tier_SIMPLE');
     expect(view.querySelector('[data-act="aim-fix"][data-path="somewhere"]')).toBeNull();
   });
   it('shows requests too big for their model with the fixes that fit, and applies the one a person picks', async () => {
@@ -371,7 +368,7 @@ describe('AI Orchestration → Models & routing', () => {
   });
 
   it('applies a waiting draft from the strip, or undoes it', async () => {
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     routes['POST /api/settings/ai/discard'] = () => ({ status: 'DISCARDED' });
     await open();
     expect(document.querySelector('[data-act="aim-apply"]')).not.toBeNull();
@@ -408,12 +405,6 @@ describe('AI Orchestration → Models & routing', () => {
     expect(tag('beam:cloud').textContent).toBe('Cloud'); expect(tag('beam:cloud').classList.contains('cloud')).toBe(true);
     expect(tag('Groq')).toBeNull();
   });
-  it('tags a router with both kinds behind it as Local + Cloud', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('Ollama Ro', { provider: 'litellm', hosting: 'MIXED' })] });
-    await open('models');
-    const tag = document.querySelector('.aim-mcard[data-model="Ollama Ro"] .aim-host');
-    expect(tag.textContent).toBe('Local + Cloud'); expect(tag.classList.contains('mixed')).toBe(true);
-  });
   it('shows each model as a card: monogram, health, stats and the first workers that use it', async () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-reasoning', { health_status: 'HEALTHY', health_latency_ms: 90, used_by: ['RANKER', 'REVIEWER', 'INBOX_CLASSIFIER', 'TAILOR'] }), model('ollama_chat/qwen2.5', { enabled: false })] });
     await open('models');
@@ -435,7 +426,7 @@ describe('AI Orchestration → Models & routing', () => {
   it('sets a model’s own fallbacks and rest time on its card, applied at once', async () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-reasoning', { fallback_models: ['local-fast'], rest_seconds: 900, health_latency_ms: 147510 }), model('local-fast', { health_latency_ms: 840 }), model('local-deep')] });
     routes['PUT /api/settings/ai/models/local-reasoning'] = () => ({});
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('models');
     const [card, fast] = document.querySelectorAll('.aim-mcard');
     expect(card.querySelector('.aim-mcard-fb .aim-chain').textContent).toBe('1local-fast');
@@ -460,27 +451,27 @@ describe('AI Orchestration → Models & routing', () => {
   });
 
   it('deletes a model after asking, lists where it is still used, and restores a removed one', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast', { managed: true }), model('whisper')],
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast'), model('whisper')],
       removed_models: [{ name: 'old-model', removed_at: '2026-10-10T11:00:00' }] });
     routes['POST /api/settings/ai/models/local-fast/remove'] = () => [{ detail: { message: 'local-fast is still used by: tier FAST', references: ['tier FAST', 'Ranker (backup 1)'] } }, 409];
     routes['POST /api/settings/ai/models/whisper/remove'] = () => ({ removed: 'whisper', dropped: ['Tailor (backup 1)'] });
     routes['POST /api/settings/ai/models/old-model/restore'] = () => ({ restored: 'old-model' });
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('models');
     expect(document.querySelector('details[data-settings-details="aim-removed"] summary').textContent).toContain('Removed models (1)');
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
     expect(document.querySelector('[data-act="aim-model-remove"][data-name="local-fast"]').textContent).toBe('Delete model');
-    await ui.A['aim-model-remove']({ dataset: { name: 'local-fast', managed: '1' } });
-    expect(confirm.mock.calls.at(-1)[0]).toContain('Its deployment is also removed from LiteLLM');
+    await ui.A['aim-model-remove']({ dataset: { name: 'local-fast' } });
+    expect(confirm.mock.calls.at(-1)[0]).toContain('It stays in LiteLLM');
     expect(call('POST', '/api/settings/ai/apply')).toHaveLength(0);  // refused: nothing applied
     const card = [...document.querySelectorAll('.aim-mcard')].find(c => c.textContent.includes('local-fast'));
     expect(card.querySelector('[role="alert"]').textContent).toContain('Still used by: tier FAST, Ranker (backup 1)');
-    await ui.A['aim-model-remove']({ dataset: { name: 'whisper', managed: '' } });
+    await ui.A['aim-model-remove']({ dataset: { name: 'whisper' } });
     expect(confirm.mock.calls.at(-1)[0]).toContain('It stays in LiteLLM');
     expect(body('POST', '/api/settings/ai/models/whisper/remove')).toEqual({ revision: 7 });
     expect(document.getElementById('toast').textContent).toBe('whisper deleted · no longer a backup for Tailor · v5');
     confirm.mockReturnValueOnce(false);
-    ui.A['aim-model-remove']({ dataset: { name: 'whisper', managed: '' } });
+    ui.A['aim-model-remove']({ dataset: { name: 'whisper' } });
     expect(call('POST', '/api/settings/ai/models/whisper/remove')).toHaveLength(1);  // cancelled: not sent again
     await ui.A['aim-model-restore']({ dataset: { name: 'old-model' } });
     expect(document.getElementById('toast').textContent).toBe('old-model restored · v5');
@@ -573,7 +564,7 @@ describe('AI Orchestration → Models & routing', () => {
 
   it('switches a worker’s model and backups in one tap, as one save', async () => {
     routes['PUT /api/settings/ai/workers/RANKER'] = () => ({ draft_revision: 8 });
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await withInsights();
     await ui.A['aim-insight-toggle']({ dataset: { worker: 'RANKER' } });
     await ui.A['aim-insight-apply']({ dataset: { worker: 'RANKER', kind: 'best', index: '0' } });
@@ -687,29 +678,6 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.querySelector('[data-model="mystery"] .aim-mcard-err b').textContent).toBe('hover for details');
   });
 
-  it('adds a local Ollama model from the server Ollama list', async () => {
-    routes['GET /api/settings/ai/ollama'] = () => ({ api_base: 'http://localhost:11434', reachable: true, models: [{ name: 'llama3.2:3b', context_length: 131072 }] });
-    routes['POST /api/settings/ai/models'] = () => ({ model: {} });
-    await open('models');
-    await ui.A['aim-add-toggle'](); await flush();
-    expect(document.getElementById('aim-add-ollama_model').textContent).toContain('128K ctx');
-    ui.setF('aim-add', 'litellm_model_name', 'local-small'); ui.setF('aim-add', 'ollama_model', 'llama3.2:3b'); ui.setF('aim-add', 'num_ctx', '4096');
-    await ui.A['aim-add']();
-    expect(body('POST', '/api/settings/ai/models')).toMatchObject({ revision: 7, litellm_model_name: 'local-small', ollama_model: 'llama3.2:3b', num_ctx: 4096 });
-  });
-
-  it('turns the auto router off and on through its classifier', async () => {
-    await open('models');
-    expect(document.querySelector('details[data-settings-details="aim-router"] summary').textContent).toContain('Auto router · Heuristic');
-    expect(document.getElementById('aim-route-tier_SIMPLE').value).toBe('local-fast');
-    ui.setF('aim-route', 'classifier', 'DISABLED'); ui.render();
-    expect(document.getElementById('aim-route-tier_SIMPLE')).toBeNull();
-    expect(ui.aimRoutingPayload()).toEqual({ revision: 7, auto_router_enabled: false });
-    ui.setF('aim-route', 'classifier', 'LLM'); ui.setF('aim-route', 'tier_REASONING', 'local-reasoning'); ui.render();
-    expect(document.getElementById('aim-route-classifier_model')).not.toBeNull();
-    expect(ui.aimRoutingPayload()).toMatchObject({ auto_router_enabled: true, classifier: 'LLM', tier_models: { SIMPLE: 'local-fast', REASONING: 'local-reasoning' } });
-  });
-
   it('never shows the saved key and sends a key only when one was typed', async () => {
     routes['PUT /api/settings/ai/connection'] = () => ({});
     routes['POST /api/settings/ai/test-connection'] = () => ({ reachable: true, authenticated: false, discovery: false, models: 0, latency_ms: 12, status: 'AUTH_FAILED', label: 'Authentication failed', error: 'LiteLLM refused the API key' });
@@ -757,10 +725,7 @@ describe('Monitoring → model routing', () => {
 
 describe('Settings → AI Models actions', () => {
   const ok = () => ({});
-  it('switches tabs, follows old tab names and checks what workers run', async () => {
-    routes['GET /api/settings/ai/runtime'] = () => ({ live_error: null, workers: [
-      { label: 'Ranker', desired: 'a', active: 'a', state: 'SYNCED' }, { label: 'Reviewer', desired: 'b', active: 'c', state: 'PENDING' },
-      { label: 'Tailor', desired: 'd', active: 'd', state: 'OUT_OF_SYNC' }] });
+  it('switches tabs, and follows old tab names', async () => {
     await open();
     expect([...document.querySelectorAll('#view .aim-ws-nav button b')].map(b => b.textContent)).toEqual(['Workers', 'Models', 'Reliability', 'Settings']);
     ui.A['aim-tab']({ dataset: { tab: 'models' } }); expect(ui.AIM.tab).toBe('models');
@@ -768,17 +733,15 @@ describe('Settings → AI Models actions', () => {
       ui.A['aim-tab']({ dataset: { tab: old } });
       expect(document.querySelector('#view .aim-ws-nav [aria-selected="true"]').textContent).toContain(now);
     }
-    await ui.A['aim-runtime']();
-    expect(text()).toContain('Synced ✓'); expect(text()).toContain('Out of sync'); expect(text()).toContain('LiteLLM was read just now');
     routes['GET /api/settings/ai'] = () => ({ ...overview(), gateway_enabled: false, llm_provider: 'openrouter', pending_changes: [], connection: { ...overview().connection, status: 'UNKNOWN', base_url: null } });
     await open();
     expect(text()).toContain('Direct · OpenRouter'); expect(text()).not.toContain('Not tested');  // no LiteLLM status on the direct route
   });
-  it('opens the drawer from a row, shows the auto router state and closes it', async () => {
+  it('opens the drawer from a row, shows a worker on a tier and closes it', async () => {
     await open();
     ui.A['aim-worker']({ dataset: { worker: 'INBOX_CLASSIFIER' } });
     expect(ui.AIM.tab).toBe('workers');
-    expect(text()).toContain('requests go to jobhunt-auto');
+    expect(text()).toContain('Inbox Classifier');
     ui.setF('aiw', 'context_window', '999999'); ui.setF('aiw', 'target', 'model:local-reasoning'); ui.setF('aiw', 'backup_0', 'local-reasoning'); ui.render();
     expect(text()).toContain('A backup cannot be the model itself'); expect(text()).toContain('exceeds the 24K');
     ui.A['aim-drawer-close']();
@@ -801,18 +764,17 @@ describe('Settings → AI Models actions', () => {
     expect(text()).toContain('✗ model local-reasoning · schema ✗');
   });
 
-  it('changes models: enable, type, stop managing, sync — each applied at once', async () => {
+  it('changes models: enable, type, sync — each applied at once', async () => {
     routes['PUT /api/settings/ai/models/local-fast'] = ok;
-    routes['DELETE /api/settings/ai/models/local-fast'] = ok;
     routes['POST /api/settings/ai/models/sync'] = () => ({ models: 5, added: ['new-one'] });
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'SYNCED', version: 5 });
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast', { managed: true, present_in_litellm: false, health_status: 'HEALTHY', health_latency_ms: 90 }), model('bad', { enabled: false, health_status: 'UNHEALTHY' })] });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast', { present_in_litellm: false, health_status: 'HEALTHY', health_latency_ms: 90 }), model('bad', { enabled: false, health_status: 'UNHEALTHY' })] });
     await open('models');
-    expect(text()).toContain('Managed'); expect(text()).toContain('Not in LiteLLM'); expect(text()).toContain('Healthy'); expect(text()).toContain('Unhealthy');
+    expect(text()).toContain('Not in LiteLLM'); expect(text()).toContain('Healthy'); expect(text()).toContain('Unhealthy');
     expect(document.querySelector('[data-act-change="aim-model-type"]')).toBeNull();  // type and management sit behind ⋯
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
     expect(document.querySelector('[data-act-change="aim-model-type"]').dataset.name).toBe('local-fast');
-    expect(text()).toContain('Stop managing');
+    expect(text()).toContain('Delete model');
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
     expect(document.querySelector('[data-act-change="aim-model-type"]')).toBeNull();
     await ui.A['aim-model-toggle']({ dataset: { name: 'local-fast', on: '' } });
@@ -824,13 +786,9 @@ describe('Settings → AI Models actions', () => {
     routes['PUT /api/settings/ai/models/local-fast'] = ok;
     await ui.A['aim-model-type']({ dataset: { name: 'local-fast' }, value: 'FAST' });
     expect(body('PUT', '/api/settings/ai/models/local-fast')).toEqual({ revision: 7, model_type: 'FAST' });
-    await ui.A['aim-model-unmanage']({ dataset: { name: 'local-fast' } });
-    expect(call('DELETE', '/api/settings/ai/models/local-fast?revision=7').length).toBe(1);
-    confirm.mockReturnValueOnce(false);
-    ui.A['aim-model-unmanage']({ dataset: { name: 'local-fast' } });
     await ui.A['aim-sync']();
     expect(document.getElementById('toast').textContent).toBe('5 models discovered, 1 new · v5');
-    expect(call('POST', '/api/settings/ai/apply').length).toBe(5);
+    expect(call('POST', '/api/settings/ai/apply').length).toBe(4);
     routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [] });
     await open('models');
     expect(text()).toContain('No models yet');
@@ -885,21 +843,9 @@ describe('Settings → AI Models actions', () => {
     // On the LiteLLM route a model LiteLLM does not serve still says so.
     expect(document.querySelector('#view [data-model="openrouter/vendor/cheap:free"]').textContent).toContain('Not in LiteLLM');
   });
-  it('adds a model even when Ollama is unreachable, and requires a name', async () => {
-    routes['GET /api/settings/ai/ollama'] = () => [{ detail: 'down' }, 500];
-    await open('models');
-    await ui.A['aim-add-toggle'](); await flush();
-    expect(text()).toContain('did not answer'); expect(document.getElementById('aim-add-ollama_model').tagName).toBe('INPUT');
-    ui.A['aim-add']();
-    expect(document.getElementById('toast').textContent).toContain('Give the model');
-    await ui.A['aim-add-toggle']();
-    expect(ui.AIM.adding).toBe(false);
-  });
-
-  it('edits tiers and saves routing', async () => {
+  it('edits tiers', async () => {
     routes['PUT /api/settings/ai/tiers/FAST'] = ok;
     routes['PUT /api/settings/ai/tiers/CHEAP'] = ok;
-    routes['PUT /api/settings/ai/routing'] = ok;
     await open('models');
     await ui.A['aim-tier-model']({ dataset: { tier: 'FAST' }, value: 'local-reasoning' });
     expect(body('PUT', '/api/settings/ai/tiers/FAST')).toEqual({ revision: 7, litellm_model_name: 'local-reasoning' });
@@ -910,37 +856,28 @@ describe('Settings → AI Models actions', () => {
     ui.setF('aim-tier', 'new', 'cheap');
     await ui.A['aim-tier-add']();
     expect(body('PUT', '/api/settings/ai/tiers/CHEAP')).toEqual({ revision: 7, enabled: true });
-    ui.setF('aim-route', 'classifier', 'CUSTOM'); ui.setF('aim-route', 'classifier_plugin', 'jobhunt_classifier.router');
-    ui.setF('aim-route', 'manage_auto_router', false); ui.setF('aim-route', 'default_model', ''); ui.render();
-    expect(text()).toContain('integrations/litellm/jobhunt_classifier.py');
-    await ui.A['aim-route-save']();
-    expect(body('PUT', '/api/settings/ai/routing')).toEqual({ revision: 7, auto_router_enabled: true, classifier: 'CUSTOM', classifier_plugin: 'jobhunt_classifier.router', manage_auto_router: false, default_model: null });
-    expect(ui.S.forms['aim-route']).toBeUndefined();
   });
 
-  it('saves a key, removes it, verifies sync and explains file mode', async () => {
+  it('saves a key, removes it and shows where the connection stands', async () => {
     routes['PUT /api/settings/ai/connection'] = ok;
-    routes['POST /api/settings/ai/verify'] = () => ({ status: 'OUT_OF_SYNC', differences: ['missing local-small'], missing_models: ['tier-x'] });
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), connection: { ...overview().connection, secret_storage: false, base_url_saved: '', base_url_env: 'http://env:4000', managed_config_path: '/srv/jobhunt_models.yaml', restart_command_configured: false, last_error: 'old error', status: 'AUTH_FAILED', sync_status: 'PENDING', last_sync_at: '2026-09-25T10:00:00', last_sync_error: 'restart needed' } });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), connection: { ...overview().connection, secret_storage: false, base_url_saved: '', base_url_env: 'http://env:4000', last_error: 'old error', status: 'AUTH_FAILED' } });
     await open('settings');
     expect(text()).toContain('Key storage is unavailable'); expect(text()).toContain('Using the server default http://env:4000');
-    expect(text()).toContain('/srv/jobhunt_models.yaml'); expect(text()).toContain('restart LiteLLM after saving'); expect(text()).toContain('old error');
-    ui.setF('aim-conn', 'api_key', 'sk-new-key-1234'); ui.setF('aim-conn', 'sync_mode', 'disabled');
+    expect(text()).toContain('Models last synced'); expect(text()).toContain('old error');
+    ui.setF('aim-conn', 'api_key', 'sk-new-key-1234');
     await ui.A['aim-conn-save']();
-    expect(body('PUT', '/api/settings/ai/connection')).toEqual({ api_key: 'sk-new-key-1234', sync_mode: 'disabled' });
+    expect(body('PUT', '/api/settings/ai/connection')).toEqual({ api_key: 'sk-new-key-1234' });
     expect(ui.S.forms['aim-conn']).toBeUndefined();
     await ui.A['aim-conn-key-remove']();
     expect(body('PUT', '/api/settings/ai/connection')).toEqual({ api_key: '' });
-    await ui.A['aim-verify']();
-    expect(text()).toContain('OUT_OF_SYNC — missing local-small — not served: tier-x');
   });
 
-  it('says when a save needs a LiteLLM restart or changed nothing', async () => {
+  it('says which version a save made, or that nothing changed', async () => {
     routes['PUT /api/settings/ai/tiers/FAST'] = () => ({});
-    routes['POST /api/settings/ai/apply'] = () => ({ status: 'PENDING', version: 5 });
+    routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('models');
     await ui.A['aim-tier-model']({ dataset: { tier: 'FAST' }, value: 'local-deep' });
-    expect(document.getElementById('toast').textContent).toBe('Tier FAST saved · v5 — restart LiteLLM to load it');
+    expect(document.getElementById('toast').textContent).toBe('Tier FAST saved · v5');
     routes['POST /api/settings/ai/apply'] = () => ({ status: 'UNCHANGED', version: 4 });
     await ui.A['aim-tier-model']({ dataset: { tier: 'FAST' }, value: 'local-fast' });
     expect(document.getElementById('toast').textContent).toBe('Tier FAST saved · nothing changed');

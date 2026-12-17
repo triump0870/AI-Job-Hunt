@@ -2,8 +2,8 @@
 
 It implements only the LiteLLM 1.102 routes Job Hunt OS uses, with the same shapes the real proxy returns
 (checked against a running 1.102.1 proxy): /health/readiness/details, /v1/models, /model/info, /router/settings,
-/health/latest, /v1/chat/completions with x-litellm-* headers, /v1/embeddings, /model/new|delete|{id}/update (refused unless
-STORE_MODEL_IN_DB), /auto_router/validate_complexity_router_config and /spend/logs.
+/health/latest, /v1/chat/completions with x-litellm-* headers and /v1/embeddings. Anything else
+(a write to LiteLLM's configuration, say) is a 404, as the app must never need it.
 """
 from __future__ import annotations
 
@@ -68,10 +68,6 @@ class FakeLiteLLM:
                        "gpt-oss:20b": (131072, ["completion", "tools", "thinking"]),
                        "qwen2.5:32b": (32768, ["completion", "tools"])}
         self.router_settings: dict[str, Any] = {"routing_strategy": "simple-shuffle", "fallbacks": []}
-        self.store_model_in_db = True
-        self.fail_new_model_at: int | None = None  # 1-based index of the /model/new call that fails
-        self.new_model_calls = 0
-        self.reject_router: str | None = None
         self.down = False
         self.unavailable: set[str] = set()  # model groups that fail (503) unless the request names fallbacks
         self.rate_limited: set[str] = set()
@@ -79,11 +75,8 @@ class FakeLiteLLM:
         self.provider_headers: dict[str, list[dict[str, str]]] = {}  # group → raw provider headers, one per answer
         self.too_large: set[str] = set()  # groups that refuse every request as Groq does past the whole TPM limit
         self.answers: dict[str, list[Any]] = {}  # model → queued answers (dict → JSON content, str → raw content)
-        self.route_tier = "SIMPLE"
-        self.spend: dict[str, dict[str, Any]] = {}
         self.calls: list[tuple[str, str, Any]] = []
         self.chat_bodies: list[dict[str, Any]] = []
-        self.hide_new_models = False  # accept /model/new but never show the result (verification failure)
         self.embed_bodies: list[dict[str, Any]] = []
         self.embed_cost: str | None = "0.00002"  # x-litellm-response-cost of an embedding call (None: not reported)
         self.embed_size_override: int | None = None  # answer with vectors of this size (a misconfigured model)
@@ -95,9 +88,6 @@ class FakeLiteLLM:
 
     def answer(self, model: str, *values: Any) -> None:
         self.answers.setdefault(model, []).extend(values)
-
-    def managed(self) -> list[dict[str, Any]]:
-        return [d for d in self.deployments if d["model_info"].get("jobhunt_managed")]
 
     def _json(self, status: int, body: Any, headers: dict[str, str] | None = None) -> httpx.Response:
         return httpx.Response(status, content=json.dumps(body).encode(), headers={
@@ -133,41 +123,11 @@ class FakeLiteLLM:
             ("GET", "/health/latest"): lambda _: self._error(404, "not found"),
             ("POST", "/v1/chat/completions"): self._chat,
             ("POST", "/v1/embeddings"): self._embed,
-            ("POST", "/model/new"): self._new,
-            ("POST", "/model/delete"): self._delete,
-            ("POST", "/auto_router/validate_complexity_router_config"): self._validate,
-            ("GET", "/spend/logs"): lambda _: self._json(200, [self.spend[request.url.params.get("request_id")]]
-                                                         if request.url.params.get("request_id") in self.spend
-                                                         else []),
         }
         handler = routes.get((request.method, path))
         if handler is None:
             return self._error(404, f"{request.method} {path} not found")
         return handler(body)
-
-    def _new(self, body: dict[str, Any]) -> httpx.Response:
-        if not self.store_model_in_db:
-            return self._error(500, "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature.")
-        self.new_model_calls += 1
-        if self.fail_new_model_at == self.new_model_calls:
-            return self._error(400, f"Invalid litellm_params for {body['model_name']}")
-        model_id = uuid.uuid4().hex
-        if not self.hide_new_models:
-            self.deployments.append({"model_name": body["model_name"], "litellm_params": body["litellm_params"],
-                                     "model_info": {**body["model_info"], "id": model_id, "db_model": True}})
-        return self._json(200, {"model_id": model_id, "model_info": {"id": model_id}})
-
-    def _delete(self, body: dict[str, Any]) -> httpx.Response:
-        if not self.store_model_in_db:
-            return self._error(500, "Set `'STORE_MODEL_IN_DB='True'` in your env to enable this feature.")
-        before = len(self.deployments)
-        self.deployments = [d for d in self.deployments if d["model_info"]["id"] != body["id"]]
-        return self._json(200 if len(self.deployments) < before else 404, {"message": "deleted"})
-
-    def _validate(self, body: dict[str, Any]) -> httpx.Response:
-        if self.reject_router:
-            return self._error(400, self.reject_router)
-        return self._json(200, {"valid": True})
 
     def _embed(self, body: dict[str, Any]) -> httpx.Response:
         from app.services.embeddings import hashed_vector
@@ -196,9 +156,6 @@ class FakeLiteLLM:
         requested = body["model"]
         group = requested
         by_name = {d["model_name"]: d for d in self.deployments}
-        router = by_name.get(requested)
-        if router and str(router["litellm_params"].get("model", "")).startswith("auto_router/"):
-            group = router["litellm_params"]["complexity_router_config"]["tiers"][self.route_tier]
         attempted = 0
         queued_raw = self.provider_headers.get(group) or []
         raw = queued_raw.pop(0) if queued_raw else None
@@ -245,14 +202,14 @@ class FakeLiteLLM:
 
 import pytest
 
-from app.services import litellm_client, litellm_config_manager, model_resolution
+from app.services import litellm_client, model_resolution
 from app.settings import get_settings
 
 GATEWAY_SETTINGS = {"litellm_base_url": BASE, "litellm_api_key": None, "litellm_tier_fast": "tier-1-fast",
                     "litellm_tier_primary": "tier-2-reasoning", "litellm_tier_deep": "tier-3-review",
-                    "litellm_auto_router_model": None, "litellm_sync_mode": "admin_api", "ollama_base_url": OLLAMA,
-                    "litellm_default_model": None, "ai_config_cache_seconds": 30, "litellm_managed_config_path": None,
-                    "litellm_config_path": None, "litellm_restart_command": None, "rank_model": None,
+                    "ollama_base_url": OLLAMA,
+                    "litellm_default_model": None, "ai_config_cache_seconds": 30,
+                    "rank_model": None,
                     "tailor_model": None, "review_model": None, "followup_model": None}
 
 
@@ -263,7 +220,6 @@ def litellm(monkeypatch):
     settings = get_settings()
     for name, value in GATEWAY_SETTINGS.items():
         monkeypatch.setattr(settings, name, value)
-    monkeypatch.setattr(litellm_config_manager, "VERIFY_WAIT_SECONDS", 0)
     model_resolution.invalidate()
     yield fake
     litellm_client.use_transport(None)

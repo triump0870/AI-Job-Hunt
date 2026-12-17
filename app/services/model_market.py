@@ -762,9 +762,9 @@ def gateway_rows(db: Session, user_id: int, measured: dict[str, Any],
         if provider in ("ollama", "ollama_chat"):
             platform = ollama_platform(underlying)
             model_id = ollama_cloud_id(underlying) if platform == "ollama_cloud" else underlying
-        elif provider and provider not in ("litellm",) and m.model_type != "AUTO_ROUTER":
+        elif provider and provider != "litellm":
             platform, model_id = provider, underlying
-        else:  # an auto router or a model whose provider nobody reported: only the gateway knows it
+        else:  # a model whose provider nobody reported: only the gateway knows it
             platform, model_id = "gateway", m.litellm_model_name
         out.append(MarketModel(
             platform=platform, model_id=model_id, name=m.display_name or m.litellm_model_name,
@@ -775,8 +775,7 @@ def gateway_rows(db: Session, user_id: int, measured: dict[str, Any],
             used_by=sorted(users.get(m.litellm_model_name, [])), observed=measured.get(m.litellm_model_name),
             observed_by_worker=(by_worker or {}).get(m.litellm_model_name),
             observed_tpm_limit=windows.get(f"LITELLM:{m.litellm_model_name}"[:230]),
-            pricing_note=("an auto router: what it costs depends on the model it picks" if m.model_type == "AUTO_ROUTER"
-                          else "Ollama Cloud is a subscription with usage caps, not priced per token"
+            pricing_note=("Ollama Cloud is a subscription with usage caps, not priced per token"
                           if platform == "ollama_cloud" else None), sources=["gateway"]))
     return out
 

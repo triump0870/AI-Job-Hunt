@@ -131,8 +131,7 @@ function orchModelLine(a) {
   if (a.executed_by === 'claude_desktop') return ['Claude Desktop (MCP)', 'tailoring in Claude Desktop'];
   if (!a.enabled) return ['Switched off', a.mode || ''];
   const model = a.resolved_model || 'No model resolved';
-  const how = a.mode === 'DIRECT' ? `Direct · ${a.provider}` : a.mode === 'AUTO_ROUTER' ? `Auto router${a.router && !a.router.active ? ' (off → tier)' : ''}`
-    : a.mode === 'TIER' ? `Tier · ${a.configured || '—'}` : a.mode === 'FIXED' ? 'Fixed' : (a.mode || '');
+  const how = a.mode === 'DIRECT' ? `Direct · ${a.provider}` : a.mode === 'TIER' ? `Tier · ${a.configured || '—'}` : a.mode === 'FIXED' ? 'Fixed' : (a.mode || '');
   return [model, how];
 }
 // Queue counts from the latest poll win over the graph's (which may be up to a minute old).
@@ -464,8 +463,7 @@ function orchAssignment(a) {
     ${orchKV('Fallback', esc(a.fallback_model || '—'))}${orchKV('Quality escalation', esc(esc2))}
     ${orchKV('Config version', a.config_version ? `v${a.config_version}` : '—')}${orchKV('Enabled', a.enabled ? 'Yes' : 'No')}</div>
     ${a.executed_by === 'claude_desktop' ? '<div class="xs muted mt6">Tailoring and review run in Claude Desktop over MCP: this assignment is not used.</div>' : ''}
-    ${a.note ? `<div class="xs muted mt6">${esc(a.note)}</div>` : ''}
-    ${a.router ? `<div class="xs muted mt6">Auto router ${a.router.active ? `<b>${esc(a.router.model || '')}</b> · classifier ${esc(a.router.classifier || '—')}` : 'is off: the worker uses its tier'}</div>` : ''}</div>`;
+    ${a.note ? `<div class="xs muted mt6">${esc(a.note)}</div>` : ''}</div>`;
 }
 function orchNodeOverview(g, n, d) {
   const live = orchLiveText(orchLive(n.id));
@@ -508,13 +506,7 @@ function orchNodePerformance(g, n, d) {
 function orchNodeRouting(g, n, d) {
   const r = d.routing; if (!r) return '<div class="small muted">Not an AI stage.</div>';
   const list = obj => Object.keys(obj || {}).length ? Object.entries(obj).map(([k, v]) => `<div class="row between small"><span class="mono ellipsis">${esc(k)}</span><b>${v}</b></div>`).join('') : '<div class="small muted">—</div>';
-  const auto = (r.assignments || []).find(a => a.mode === 'AUTO_ROUTER' && a.router);
-  const router = auto ? `<div class="caps-sm mt14 mb8">Auto router</div><div class="orch-router">
-      <div class="orch-router-root">${esc(n.label)} → ${esc(auto.router.active ? auto.router.model || 'router' : 'router off')}</div>
-      ${Object.entries(auto.router.tiers || {}).map(([tier, model]) => { const seen = r.tiers.find(t => t.tier === tier); return `<div class="orch-router-tier"><span class="b small">${esc(tier)}</span><span class="mono small ellipsis">${esc(model || '—')}</span><span class="xs muted">${seen ? `${monPct(seen.share, 0)} · ${seen.requests}` : ''}</span></div>`; }).join('')}
-      ${r.tiers_recorded ? '' : '<div class="xs muted mt6">No historical routing metadata: the router\'s tier choice was not recorded for these requests.</div>'}</div>` : '';
   return `<div class="orch-kvs mb12">${orchKV('Primary answered', r.primary_requests)}${orchKV('Fallback answered', r.fallback_requests)}${orchKV('Fallback unknown', r.fallback_unknown)}${orchKV('Escalations', r.escalations)}</div>
-    ${router}
     <div class="orch-cols mt14"><div><div class="caps-sm mb6">Configured</div>${list(r.configured)}</div><div><div class="caps-sm mb6">Requested</div>${list(r.requested)}</div>
       <div><div class="caps-sm mb6">Actually answered</div>${list(r.actual)}${r.actual_unknown ? `<div class="xs muted">${r.actual_unknown} with no model recorded (unknown)</div>` : ''}</div></div>
     ${Object.keys(r.escalation_reasons || {}).length ? `<div class="caps-sm mt14 mb6">Escalation reasons</div>${list(r.escalation_reasons)}` : ''}

@@ -10,8 +10,6 @@
 # Test Connection → Sync models from LiteLLM → Use LiteLLM gateway → assign nemotron-3-nano:30b-cloud to the tiers.
 #
 # Credentials stay environment references (os.environ/...): never paste a key into this file.
-# This minimal setup has no LiteLLM database, so use sync mode `disabled` or `config_file`; for `admin_api`
-# (runtime-managed models) add STORE_MODEL_IN_DB=True and a DATABASE_URL as in config.example.yaml.
 
 model_list:
   # The name Job Hunt OS sees and assigns to workers.

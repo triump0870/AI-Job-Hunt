@@ -714,8 +714,6 @@ def _route_label(route: str) -> str:
 
 
 def _via(plan: dict[str, Any]) -> str | None:
-    if plan.get("mode") == "AUTO_ROUTER":
-        return "auto router"
     if plan.get("mode") == "TIER" and plan.get("configured"):
         return f"tier {plan['configured']}"
     return None

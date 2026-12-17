@@ -59,7 +59,7 @@ Auto-submit is intentionally not offered: approved packets always become an appl
 - **Application Inbox Agent**: read-only Gmail checks for replies about the applications you submitted — targeted searches, confidence-scored matching, rule-then-model classification, a tracker timeline, safe stage updates and a daily digest — see [Application Inbox Agent](#application-inbox-agent)
 - **Job description recovery**: postings that arrive without a usable description are read from their URL in the background (HTTP, then headless Chromium, then AI-assisted block selection), validated and parsed — see [13. Job Description Recovery](#13-job-description-recovery)
 - **Job Insights**: every approved job gets source-backed research in the background — compensation (posting first, then recruiter, Glassdoor and PayScale through configurable Apify actors), official company values kept apart from employee-reported culture, reported vs generated interview questions, questions to ask, and stage-specific prep — see [14a. Job Insights](#14a-job-insights-company-compensation-and-interview-research)
-- **LiteLLM gateway**: per-worker model assignments, backups and failover, tiers, auto router, version history and rollback (AI Orchestration → Models & routing)
+- **LiteLLM gateway**: per-worker model assignments, backups and failover, tiers, version history and rollback (AI Orchestration → Models & routing)
 - OpenAI, Anthropic, Gemini, **OpenRouter**, or no-cost mock provider
 - LLM monitoring (tokens, context size, latency, estimated cost, failures) and an AI Optimization Advisor whose
   recommendations come with decision briefs, one-click configuration changes (reviewed, versioned, undoable) and
@@ -580,12 +580,12 @@ Job Hunt OS worker (Ranker, Tailor, Reviewer, …)
 ```
 
 In gateway mode no worker calls Ollama, OpenAI, Anthropic, OpenRouter or Gemini directly, and no worker names a
-provider model in code: workers point at a **model**, a **tier** or the **auto router**, and the LiteLLM model name
+provider model in code: workers point at a **model** or a **tier**, and the LiteLLM model name
 (alias) that answers is resolved at request time. The direct providers in section 3 remain available when the
 gateway is off.
 
-PostgreSQL holds the configuration you edit (models, tiers, worker assignments, routing, generation settings and
-LiteLLM sync state). `.env` supplies the bootstrap values and secrets.
+PostgreSQL holds the configuration you edit (models, tiers, worker assignments and generation
+settings). `.env` supplies the bootstrap values and secrets.
 
 ### Recommended: one Ollama account behind LiteLLM
 
@@ -616,7 +616,6 @@ LiteLLM keeps the model a matter of configuration: change it later in AI Orchest
    LLM_PROVIDER=litellm
    LITELLM_BASE_URL=http://localhost:4000
    LITELLM_API_KEY=sk-jobhunt-local
-   LITELLM_SYNC_MODE=disabled          # this minimal proxy has no LiteLLM database
    LITELLM_TIER_FAST=nemotron-3-nano:30b-cloud
    LITELLM_TIER_PRIMARY=nemotron-3-nano:30b-cloud
    LITELLM_TIER_DEEP=nemotron-3-nano:30b-cloud
@@ -628,15 +627,15 @@ Run a LiteLLM proxy (1.102+). An example config with three local Ollama models i
 `integrations/litellm/config.example.yaml`:
 
 ```bash
-STORE_MODEL_IN_DB=True LITELLM_MASTER_KEY=sk-... DATABASE_URL=postgresql://.../litellm \
-  litellm --config config.yaml
+LITELLM_MASTER_KEY=sk-... litellm --config integrations/litellm/config.example.yaml
 ```
 
 - **Base URL**: where the proxy listens (default `http://localhost:4000`).
 - **Master key**: LiteLLM's `LITELLM_MASTER_KEY` (or a virtual key allowed to use the models). Job Hunt OS stores it
   encrypted with `SECRET_KEY`, never returns it and redacts it from logs, Monitoring, audit history and snapshots.
-- **Database**: LiteLLM's own PostgreSQL database (`DATABASE_URL` for the proxy). It is needed for
-  `STORE_MODEL_IN_DB=True`, which is what lets Job Hunt OS change managed models at runtime.
+
+Job Hunt OS only reads from LiteLLM (its models and their facts) and sends it requests. It never changes LiteLLM's
+configuration: add, change and remove models in LiteLLM, then sync.
 
 Then in Job Hunt OS, either set the bootstrap values:
 
@@ -644,13 +643,12 @@ Then in Job Hunt OS, either set the bootstrap values:
 LLM_PROVIDER=litellm
 LITELLM_BASE_URL=http://localhost:4000
 LITELLM_API_KEY=sk-...            # copied (encrypted) into the first account only, like the provider keys
-LITELLM_SYNC_MODE=admin_api       # admin_api | config_file | disabled
 ```
 
 or open **AI Orchestration → Models → LiteLLM connection**, enter the base URL and key, and use **Test Connection**. The test checks
 that LiteLLM is reachable, that the key is accepted, that model discovery works, and measures latency. It reports
 **Connected**, **Disconnected**, **Authentication failed** or **LiteLLM unavailable**, and makes no model call.
-**Use LiteLLM gateway** on the Overview tab switches the account's workers to the gateway (and back).
+**Use LiteLLM gateway** in Settings → Route switches the account's workers to the gateway (and back).
 
 ### Adding models
 
@@ -660,13 +658,7 @@ the underlying provider and model, the context window LiteLLM runs it with (`num
 capabilities (structured output, tools, reasoning, vision) and health. A value neither LiteLLM nor Ollama reports is
 shown as **unknown**, never guessed.
 
-There are two ways to add a model:
-
-- Define it in LiteLLM yourself (its config or its UI), then sync. Job Hunt OS references it and never changes it.
-- **Add local Ollama model** (Models tab): choose a model from the server's Ollama (`OLLAMA_BASE_URL`), give it a
-  LiteLLM name, a context size and keep-alive. Job Hunt OS then *manages* that deployment and creates it in LiteLLM
-  on the next Apply. A managed model can use a credential only as an `os.environ/NAME` reference; a literal
-  secret is refused.
+Define a model in LiteLLM (its config or its UI), then sync. Job Hunt OS references it and never changes it.
 
 **Test** on a model sends one tiny request (a few dozen tokens) and records success, latency, the model that
 actually answered, and whether it returned the JSON it was asked for.
@@ -700,10 +692,8 @@ Suggested defaults, seeded once and then yours to edit:
 
 | Worker | Default |
 |---|---|
-| Inbox Classifier, Job Normalization | Auto Router (FAST tier while the router is off) |
-| Follow-Up | Auto Router (FAST) |
-| Company Insights, Interview Insights | Auto Router (PRIMARY_REASONING) |
-| Resume Parser, JD Parser, Ranker, Resume Matcher, Tailor, Application Answer, Evidence Extraction | Tier PRIMARY_REASONING |
+| Inbox Classifier, Job Normalization, Follow-Up | Tier FAST |
+| Resume Parser, JD Parser, Ranker, Resume Matcher, Tailor, Application Answer, Evidence Extraction, Company Insights, Interview Insights | Tier PRIMARY_REASONING |
 | Reviewer, AI Optimization | Tier DEEP_REVIEW |
 
 For an independent review, give the Reviewer a different model family than the Tailor (for example GPT-OSS for
@@ -712,28 +702,15 @@ tailoring and Qwen for review). Validation points it out when both use the same 
 ### Model modes
 
 - **FIXED** — the worker always uses one model (a LiteLLM model name).
-- **TIER** — the worker uses its tier (FAST, PRIMARY_REASONING, DEEP_REVIEW, or any tier you add on the Routing
+- **TIER** — the worker uses its tier (FAST, PRIMARY_REASONING, DEEP_REVIEW, or any tier you add on the Models
   tab). Change the model behind a tier and every worker on it follows.
-- **AUTO_ROUTER** — the worker's requests go to the LiteLLM auto router, which picks a model per request. While the
-  router is off, the worker uses its tier instead.
 
-### Auto Router
+A router you set up in LiteLLM yourself is one more model here: sync it and assign it like any other. Accounts that
+used the auto router Job Hunt OS deployed were moved to each worker's own tier (migration `0073`), as a new version.
 
-LiteLLM 1.102's complexity router classifies each request into **SIMPLE**, **MEDIUM**, **COMPLEX** or
-**REASONING** and routes it to the model mapped to that tier. On the Routing tab choose the classifier
-(**Disabled**, **Heuristic**, **Heuristic v2**, **LLM classifier** or **Custom Job Hunt classifier**) and map each
-tier to a model, for example SIMPLE → local-fast, MEDIUM and COMPLEX → local-reasoning, REASONING → local-deep. None
-of this mapping is hard-coded.
-
-When "Job Hunt OS deploys this router" is on, the router is a managed deployment
-(`model: auto_router/complexity_router`) and LiteLLM validates its config before it is created. Otherwise the
-router must already exist in LiteLLM under that name, and Job Hunt OS only routes workers to it.
-
-Every gateway request carries metadata — the worker, workflow, job or application id, retry number, whether
-structured output is required, the confidence the worker needs, and on an escalated request the previous answer's
-confidence. `integrations/litellm/jobhunt_classifier.py` is a custom classifier that routes on that metadata: put
-it on the LiteLLM proxy's `PYTHONPATH` and choose **Custom Job Hunt classifier** with the plugin
-`jobhunt_classifier.router`.
+Every gateway request carries metadata LiteLLM can log: the worker, workflow, job or application id, retry number,
+whether structured output is required, the confidence the worker needs, and on an escalated request the previous
+answer's confidence. It never carries content.
 
 ### Quality escalation and fallback
 
@@ -757,10 +734,10 @@ version, models resting):
 
 | Tab | What you do there |
 |---|---|
-| Workers | Pick each worker's model from its row (a tier, a model, or the auto router). **Edit** opens the worker: model, backups (tried in order when the model is rate limited or failing) and on/off; generation settings and quality escalation are folded away. |
-| Models | The catalog from LiteLLM or OpenRouter (sync, add a local Ollama model, test, enable), the tiers, and the auto router (folded away). |
+| Workers | Pick each worker's model from its row (a tier or a model). **Edit** opens the worker: model, backups (tried in order when the model is rate limited or failing) and on/off; generation settings and quality escalation are folded away. |
+| Models | The catalog from LiteLLM or OpenRouter (sync, test, enable) and the tiers. |
 | Reliability | Automatic failover: on/off, routing algorithm, browser alerts, model health; thresholds folded away. |
-| Settings | The route (LiteLLM gateway or a direct provider), the LiteLLM connection and synchronization, the direct provider's models, version history with roll back, and the audit trail. |
+| Settings | The route (LiteLLM gateway or a direct provider), the LiteLLM connection, the direct provider's models, version history with roll back, and the audit trail. |
 
 **Sync from OpenRouter** (Models tab; the main button on the direct OpenRouter route) reads OpenRouter's public model
 list (`/api/v1/models`, cached for `MODEL_MARKET_CACHE_HOURS`, no key needed) and shows the top models for what you
@@ -782,63 +759,40 @@ Every save is validated and applied straight away as a new version, so it reache
 can be rolled back from Settings → History:
 
 ```
-save → validate → apply → LiteLLM sync (only if needed) → verification
+save → validate → apply → a new version
 ```
 
 A save that cannot be applied is refused with its reasons and an **Undo changes** button
 (`POST /api/settings/ai/discard` puts the draft back to the active version and creates no version); the worker editor
 keeps what you typed so you can fix it. Validation checks that models exist and are enabled, capabilities fit the worker,
 contexts and token limits are within known limits, temperatures are valid, fallbacks do not point at themselves or
-loop through LiteLLM's own fallbacks, tiers exist and are mapped, secrets are references and required settings are
-present, and (for the auto router) that LiteLLM accepts the router config.
+loop through LiteLLM's own fallbacks, tiers exist and are mapped, and required settings are present.
 
-**Applying** is one logical operation. Worker assignments, generation settings, fallbacks and escalation are sent with
-each request, so they need no LiteLLM change and no restart: the next request uses them. Only managed models and a
-managed auto router live inside LiteLLM, and they are synchronized according to the sync mode:
+Worker assignments, generation settings, fallbacks and escalation travel with each request, so nothing in LiteLLM
+changes and nothing restarts: the next request uses them. Every attempt, applied or rejected, is in the audit trail
+with who made it and the previous and new values.
 
-| Sync mode | How | Restart |
-|---|---|---|
-| `admin_api` | LiteLLM's `/model/new` and `/model/delete` (needs `STORE_MODEL_IN_DB=True` on the proxy). A replaced deployment is created before the old one is removed. On any failure every operation already made is undone, in reverse. | No |
-| `config_file` | Job Hunt OS renders the one file it owns (`LITELLM_MANAGED_CONFIG_PATH`), validates it, keeps a backup and replaces it atomically. Your LiteLLM config must `include:` it once; Job Hunt OS never edits that config (`LITELLM_CONFIG_PATH`, if set, is only read to check the include). With `LITELLM_RESTART_COMMAND` it restarts LiteLLM and verifies, restoring the previous file and restarting again if verification fails. | Yes |
-| `disabled` | Nothing inside LiteLLM is changed; changes that would need it are refused with an explanation. | — |
-
-Job Hunt OS manages only deployments it created (marked `jobhunt_managed` in their `model_info`, with an owner
-tag). Deployments defined elsewhere, `router_settings` (including LiteLLM's own fallbacks), keys, callbacks and
-general settings are never touched, and a managed name that collides with one of them is refused rather than
-shadowing it.
-
-If LiteLLM rejects the change or verification fails, LiteLLM is put back as it was and the previous version stays
-active. Every attempt — applied, rejected or failed — is in the audit trail with who made it, the previous and new
-values, and the sync result.
-
-**Sync status** is one of **SYNCED**, **PENDING** (unapplied edits, or a managed file waiting for a LiteLLM
-restart), **APPLYING**, **OUT_OF_SYNC** (LiteLLM no longer serves what the active version expects) or **FAILED**,
-with the last sync time and error. **Check runtime** on the Overview tab shows, per worker, the desired model, the
-active model and whether LiteLLM serves it; **Verify** records the result.
-
-Two Applies for one account cannot run at once, and an Apply refuses a draft edited after it was previewed; edits
+An Apply refuses a draft edited after it was previewed; edits
 carry the revision they were based on and are refused (409) when someone else changed the draft first.
 
 ### Rollback
 
 Every successful Apply creates a new, immutable configuration version (v1 is the one seeded from your existing
-settings). **Advanced → Version history** lists them; **Roll back** applies an old version's snapshot as a *new*
-version (v14 → restore v12 creates v15), through the same validation and sync. History is never rewritten. If the
+settings). **Settings → History** lists them; **Roll back** applies an old version's snapshot as a *new*
+version (v14 → restore v12 creates v15), through the same validation. History is never rewritten. If the
 rollback cannot be applied, your current edits are kept.
 
 ### Monitoring
 
-Every gateway request records, next to its tokens, latency and cost: the worker, the configured assignment (model,
-tier or AUTO_ROUTER), the mode, the configuration version, the model requested, the model group and the underlying
-model that actually answered (from LiteLLM's `x-litellm-*` response headers), the auto router tier, whether LiteLLM
+Every gateway request records, next to its tokens, latency and cost: the worker, the configured assignment (model
+or tier), the mode, the configuration version, the model requested, the model group and the underlying
+model that actually answered (from LiteLLM's `x-litellm-*` response headers), whether LiteLLM
 used the fallback, whether Job Hunt OS escalated and why, the answer's confidence and its structured-output
 validity. The LiteLLM call id, the external API request id, the Job Hunt request id and the trace id are all on the
-same row, so a request can be followed across both systems. The `litellm_telemetry` scheduler job fills in the
-auto router's decision (tier and cause) from LiteLLM's spend logs when LiteLLM keeps them.
+same row, so a request can be followed across both systems.
 
 **Monitoring → LLM usage** has a worker filter and a **Model routing** panel: inference time by worker and model,
-escalation and fallback rates, schema failures by model, the slowest model and how often the auto router chose
-each tier. The AI Optimization Advisor receives the same aggregates and may recommend, for example, assigning a
+escalation and fallback rates, schema failures by model, and the slowest model. The AI Optimization Advisor receives the same aggregates and may recommend, for example, assigning a
 worker a stronger tier directly when most of its requests escalate, or a cheaper first pass for a worker that uses a
 large share of inference time. It never changes the configuration.
 
@@ -865,8 +819,7 @@ LITELLM_TIER_DEEP=local-deep
 
 The first time an account's AI configuration is read, it is created from what the account already uses. In gateway
 mode, stage models saved in Settings and `RANK_MODEL`, `TAILOR_MODEL`, `REVIEW_MODEL` and `FOLLOWUP_MODEL` become
-the matching workers' FIXED assignments. `LITELLM_TIER_*` and `LITELLM_AUTO_ROUTER_MODEL` seed the tiers and the
-router. The result is version 1 (source MIGRATION), with every imported value listed in its summary. Nothing is
+the matching workers' FIXED assignments. `LITELLM_TIER_*` seeds the tiers. The result is version 1 (source MIGRATION), with every imported value listed in its summary. Nothing is
 discarded: the saved stage models and `OPENROUTER_MODEL_*` values keep driving the direct-provider modes, and the
 environment values remain the fallback (`LITELLM_DEFAULT_MODEL` answers for a worker whose tier is not mapped yet).
 
@@ -912,9 +865,9 @@ versions, and Route health lists every resting model with a *Put back in service
 **Quality escalation** goes to the escalation model, or to that model's own fallbacks while it is rate limited, never to a worker backup. If none of them can answer, or the escalated request fails, the first valid answer is kept, and Monitoring → Logs records `escalation_skipped`. A schema failure with nowhere to escalate goes to its correction retry, and a manual escalation reports its failure.
 
 **Deleting a model.** On a model's card, ⋯ → **Delete model** removes it from Job Hunt OS: it leaves every picker and
-the configuration, and **Sync from LiteLLM** does not bring it back (a model Job Hunt OS deployed is also removed from
-LiteLLM; one LiteLLM serves on its own stays there). While anything still uses it (a worker, a tier, another model's
-fallbacks, the auto router) the delete is refused with the list of places. **Removed models** under the grid restores one.
+the configuration, and **Sync from LiteLLM** does not bring it back (it stays in
+LiteLLM). While anything still uses it (a worker, a tier, another model's
+fallbacks) the delete is refused with the list of places. **Removed models** under the grid restores one.
 
 Models carry failover too: on a model's card (Models → **Fallbacks**) pick up to four models it falls back to, in order,
 and how long it rests after a rate limit or a run of failures (1 minute to 24 hours, or the Reliability setting, which
@@ -924,35 +877,28 @@ time the model is tried again and returns once it succeeds.
 Every switch (and recovery) raises a browser notification, with a message in the app when notifications are blocked.
 Turn alerts on from the Failover card; the browser asks for permission only then.
 
-### What still needs a LiteLLM restart
+### What is configured in LiteLLM
 
-- `config_file` sync: LiteLLM reads its config only at startup (1.102 has no file watcher or reload endpoint), so a
-  managed-model or router change is live after the restart (automatic with `LITELLM_RESTART_COMMAND`).
-- Turning on `STORE_MODEL_IN_DB=True`, once, to allow `admin_api` sync.
-- Keep-alive and context size of models defined in LiteLLM's own config (not managed by Job Hunt OS): those are
-  deployment settings LiteLLM does not let a client override per request.
-
-Worker assignments, tiers, generation settings, fallbacks, escalation and the choice of router never need a restart.
+Which models exist, their provider credentials, context size (`num_ctx`) and keep-alive are deployment settings in
+LiteLLM. Change them there (restart the proxy if its config file changed), then sync. Everything else never needs a
+restart.
 
 ### AI model settings API
 
 | Route | Purpose |
 |---|---|
-| `GET /api/settings/ai` | Everything the AI Models page shows: connection (no key), draft, active version, workers, models, tiers, routing, pending changes |
-| `PUT /api/settings/ai/connection` | Base URL, API key (write-only), sync mode |
+| `GET /api/settings/ai` | Everything the AI Models page shows: connection (no key), draft, active version, workers, models, tiers, pending changes |
+| `PUT /api/settings/ai/connection` | Base URL, API key (write-only) |
 | `POST /api/settings/ai/test-connection` | Reachability, authentication, discovery, latency |
 | `PUT /api/settings/ai/gateway` | Turn LiteLLM gateway mode on or off |
 | `GET /api/settings/ai/models`, `POST /api/settings/ai/models/sync` | The registry; discover from LiteLLM |
-| `POST /api/settings/ai/models`, `PUT/DELETE /api/settings/ai/models/{model}` | Add a managed local model; edit a model; stop managing it |
+| `PUT /api/settings/ai/models/{model}`, `POST …/{model}/remove`, `POST …/{model}/restore` | Edit, remove or restore a model |
 | `POST /api/settings/ai/models/{model}/test` | Tiny health test |
-| `GET /api/settings/ai/ollama` | Models on the server's Ollama, for the add form |
 | `GET /api/settings/ai/workers`, `PUT /api/settings/ai/workers/{worker_type}` | Worker assignments |
 | `POST /api/settings/ai/workers/{worker_type}/test` | Run the worker's fixture task (draft or active configuration) |
 | `GET /api/settings/ai/tiers`, `PUT/DELETE /api/settings/ai/tiers/{name}` | Tiers |
-| `GET/PUT /api/settings/ai/routing` | The auto router |
 | `POST /api/settings/ai/preview`, `POST /api/settings/ai/apply` | Preview; apply (with the `revision` and `base_version` it was based on) |
 | `POST /api/settings/ai/discard` | Throw away unapplied edits: the draft becomes the active version again (no new version) |
-| `POST /api/settings/ai/verify`, `GET /api/settings/ai/runtime` | Compare with LiteLLM; desired vs active vs served |
 | `GET /api/settings/ai/versions`, `GET /api/settings/ai/versions/{id}`, `POST /api/settings/ai/versions/{id}/restore` | History and rollback |
 | `GET /api/settings/ai/audit` | The audit trail |
 
@@ -1808,12 +1754,11 @@ failure never makes a node ERROR.
 
 ### Configured, requested and actual model
 
-A node shows the **assignment** from the active configuration: in gateway mode the worker's mode (FIXED / TIER /
-AUTO_ROUTER), what it is configured to (a model, a tier, the router) and what requests go to; in direct-provider mode
+A node shows the **assignment** from the active configuration: in gateway mode the worker's mode (FIXED or
+TIER), what it is configured to (a model or a tier) and what requests go to; in direct-provider mode
 the Settings stage model. What **actually answered** comes only from telemetry (`llm_request_logs.model`, with the
-requested model, LiteLLM's model group, router tier, fallback and escalation beside it). A request that recorded no
-model is counted as unknown — it is never filled in from the configuration. Router tiers are shown only when the
-requests recorded them ("No historical routing metadata" otherwise). A live packet's model is labelled *recorded*
+requested model, LiteLLM's model group, fallback and escalation beside it). A request that recorded no
+model is counted as unknown — it is never filled in from the configuration. A live packet's model is labelled *recorded*
 (telemetry since the stage started) or *assigned, not yet recorded*.
 
 ### Model history
@@ -2395,7 +2340,7 @@ gateway call made inside a scheduler sweep still carries its job on the external
 
 **Monitoring** adds, from the same raw rows: p50/p95/p99 per stage and per worker, the failover rate (a request moved
 off a resting model), the share of requests answered by a model other than the configured one (only where both are
-known; the auto router is left out), retrieval latency p50/p95, and cost per successful task on each AI node. Unknown
+known; requests from when the auto router chose the model are left out), retrieval latency p50/p95, and cost per successful task on each AI node. Unknown
 cost stays unknown on every tile and day. `GET /api/monitoring/feedback` returns the account's human correction rate
 (inbox classifications corrected, approvals that overrode the reviewer, parsed postings a person edited) beside its
 recruiter outcomes, kept apart.

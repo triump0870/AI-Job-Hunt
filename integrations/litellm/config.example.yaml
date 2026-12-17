@@ -2,12 +2,8 @@
 # not a requirement: Job Hunt OS discovers whatever LiteLLM serves, and every worker's model is chosen in
 # Settings → AI Models.
 #
-# Start:  STORE_MODEL_IN_DB=True LITELLM_MASTER_KEY=sk-... DATABASE_URL=postgresql://... litellm --config config.yaml
-#   STORE_MODEL_IN_DB=True lets Job Hunt OS apply managed models and the auto router at runtime (admin_api mode).
-#   Without it, use config_file mode (the include below) and restart LiteLLM after each Apply.
-
-include:
-  - jobhunt_models.yaml   # written only by Job Hunt OS in config_file mode (LITELLM_MANAGED_CONFIG_PATH)
+# Start:  LITELLM_MASTER_KEY=sk-... litellm --config integrations/litellm/config.example.yaml
+# Job Hunt OS only reads this proxy's models and sends it requests. Change models here, restart, then sync.
 
 model_list:
   - model_name: local-fast          # FAST tier, e.g. Llama 3.2 3B
@@ -38,4 +34,3 @@ router_settings:
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
-  database_url: os.environ/DATABASE_URL

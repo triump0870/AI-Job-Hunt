@@ -147,7 +147,7 @@ def test_topology_endpoint_is_static_and_needs_no_data(signed_in, user_id):
 
 # ───────────── model assignment ─────────────
 
-def test_fixed_tier_and_auto_router_assignments_come_from_the_active_version(user_id):
+def test_fixed_and_tier_assignments_come_from_the_active_version(user_id):
     with SessionLocal() as db:
         gateway_mode(db, user_id)
         add_version(db, user_id, 1, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "phi-4"}}),
@@ -169,8 +169,8 @@ def test_fixed_tier_and_auto_router_assignments_come_from_the_active_version(use
         ("FIXED", "gpt-oss-20b", "gpt-oss-20b", "qwen-32b")
     assert ranker["config_version"] == 2
     assert (tailor["mode"], tailor["configured"], tailor["resolved_model"]) == ("TIER", "PRIMARY_REASONING", "tier-2")
-    assert inbox["mode"] == "AUTO_ROUTER" and inbox["resolved_model"] == "jobhunt-auto"
-    assert inbox["router"]["active"] is True and inbox["router"]["tiers"]["SIMPLE"] == "llama3.2:3b"
+    # A version from before the auto router was removed is read in today's shape: the worker's own tier.
+    assert (inbox["mode"], inbox["configured"], inbox["resolved_model"]) == ("TIER", "FAST", "tier-1")
     assert workers["REVIEWER"]["enabled"] is False
 
 
