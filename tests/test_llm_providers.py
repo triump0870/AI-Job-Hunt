@@ -14,6 +14,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+import app.main  # noqa: F401  migrates the test database, as every API test does
 from app.services.external_api import RateLimitedCooldown
 from app.services.llm import (
     LLMConfigError,
