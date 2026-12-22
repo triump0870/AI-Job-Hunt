@@ -596,6 +596,34 @@ def followups(ctx: JobContext) -> dict[str, Any]:
     return summary
 
 
+def outreach_weekly(ctx: JobContext) -> dict[str, Any]:
+    """Recruiter outreach's check for accounts that use it: expires stale invite leases, lists acceptance checks due
+    and drafts follow-ups for the person to approve. Sends nothing and makes no request to LinkedIn."""
+    from sqlalchemy import select as _select
+
+    from app.models import OutreachRecruiter
+    from app.services.outreach import weekly
+
+    if not get_settings().outreach_enabled:
+        return skipped("Recruiter outreach is turned off")
+    accounts = _account_ids(ctx)
+    checked, drafted, errors = 0, 0, []
+    for user_id in accounts:
+        try:
+            with _as_user(ctx.sessions(), user_id) as db:
+                if db.scalar(_select(OutreachRecruiter.id).limit(1)) is None:
+                    continue  # this account does not use outreach
+                result = weekly.run(db, actor="scheduler")
+                checked += 1
+                drafted += len(result["new_drafts"])
+        except Exception as exc:
+            errors.append(_error(user_id, exc))
+    summary = {"accounts": len(accounts), "checked": checked, "drafted": drafted, "errors": errors}
+    if not checked and not errors:
+        return skipped("No account uses recruiter outreach", **summary)
+    return summary
+
+
 def auto_tailor_job(ctx: JobContext) -> dict[str, Any]:
     """Queue qualified jobs for tailoring in accounts that turned automatic tailoring on. Ranking queues them
     straight away; this catches any the ranking hook missed. The tailor worker runs them."""
@@ -1062,6 +1090,9 @@ JOBS: list[JobSpec] = [
             "Reports the application queue; submission is not automated."),
     JobSpec("followups", "Follow-ups", "followup_interval_minutes", followups,
             "Drafts due follow-ups without sending them."),
+    JobSpec("outreach_weekly_check", "Recruiter outreach check", "outreach_weekly_check_interval_minutes",
+            outreach_weekly, "Expires stale invite leases, lists acceptance checks and drafts outreach follow-ups. "
+            "Sends nothing."),
     JobSpec("inbox", "Application inbox", "application_inbox_interval_minutes", inbox,
             "Reads connected Gmail accounts (read-only) for updates on submitted applications."),
     JobSpec("analytics", "Analytics", "analytics_interval_minutes", analytics,

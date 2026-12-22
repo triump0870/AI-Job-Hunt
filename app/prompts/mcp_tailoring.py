@@ -88,6 +88,10 @@ MCP_SERVER_INSTRUCTIONS = instructions(
     "Adding jobs found elsewhere: add_job or add_jobs_bulk with the posting's own title, company and text (never "
     "invented); a duplicate comes back with the saved job's job_id. update_job corrects a job; archive_job puts one "
     "away.",
+    "Recruiter outreach (outreach_* tools): Job Hunt OS keeps companies, visa evidence, recruiters, budgets and "
+    "drafts; you do each LinkedIn step in the person's browser and record it. Invites go one at a time through "
+    "outreach_next_invite → outreach_confirm_invite_target → outreach_record_invite_result, only from a queue the "
+    "person approved; stop on `stop`. The outreach_round prompt has the full rules.",
     "Models: list_model_sources shows which catalogs answered; search_models lists models across OpenRouter, "
     "Groq, Ollama, LiteLLM's price list and the user's own gateway; suggest_models ranks them for a worker "
     "(e.g. RANKER) or use case with cost, latency, quality and reliability, compared with the model it uses now; "
