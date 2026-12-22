@@ -15,20 +15,25 @@ rules are copied below so this migration never changes when the app does.
 Downgrade keeps the new assignments, which the previous release also understands; roll back to an older version in
 the app to use the auto router again.
 
-Revision ID: 0073
-Revises: 0072
+An install that ran this step while it was numbered 0073 (before main took that number) skipped recruiter outreach: its
+tables are created first.
+
+Revision ID: 0074
+Revises: 0073
 Create Date: 2026-12-16 18:00:00
 """
 import copy
+import importlib.util
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = '0073'
-down_revision: str | None = '0072'
+revision: str = '0074'
+down_revision: str | None = '0073'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -217,7 +222,18 @@ def upgrade_rows(bind: Any) -> None:
             change_summary="The LiteLLM auto router was removed from workers, tiers and backups"))
 
 
+def _repair_outreach() -> None:
+    if "outreach_rounds" in sa.inspect(op.get_bind()).get_table_names():
+        return
+    path = Path(__file__).parent / "0073_recruiter_outreach.py"
+    spec = importlib.util.spec_from_file_location("_skipped_0073_recruiter_outreach", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.upgrade()
+
+
 def upgrade() -> None:
+    _repair_outreach()
     upgrade_rows(op.get_bind())
 
 

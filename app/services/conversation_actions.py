@@ -19,7 +19,11 @@ KEPT_SCALARS = {"job_id", "job_ids", "minimum_fit_score", "posted_after", "locat
                 "reviewer_score_above", "include_blocked", "offset", "formats", "include_content", "outcome",
                 "blocker_reason", "question_ids", "answer_type", "category", "sensitive", "required",
                 "who_applies", "cover_letter_files", "query", "stage", "within_days", "application_id",
-                "followup_id", "channel", "workplace_type", "source", "fetch_description"}
+                "followup_id", "channel", "workplace_type", "source", "fetch_description",
+                # recruiter outreach: ids, filters and flags only (never names, notes or message bodies)
+                "round_id", "round_ids", "recruiter_id", "recruiter_ids", "invite_id", "message_id", "message_ids",
+                "country", "city", "min_confidence", "exclude_contacted", "target", "selected", "with_notes",
+                "dry_run", "asks_for_email", "already_pending", "was_sent", "kind", "status"}
 
 
 def summarize_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
