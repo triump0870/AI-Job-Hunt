@@ -3029,7 +3029,7 @@ in to, scrapes or sends anything on LinkedIn**, and it stores no LinkedIn passwo
 | Follow-ups | Lists acceptance checks; offers up to 2 matching open jobs from your pipeline; validates and stores drafts | Writes the message, sends it after your approval, records it |
 
 **Nothing is sent without your approval.** Claude shows you a round's queue and calls `outreach_approve_invite_queue`
-only after your yes (or you press **Approve this queue** on the Outreach screen). Follow-up drafts are approved the
+only after your yes (or you press **Approve** in Invite queue on the Outreach screen). Follow-up drafts are approved the
 same way. Before every send Claude calls `outreach_confirm_invite_target` with the name the dialog shows; Job Hunt OS
 answers `go` or records the skip itself (wrong name, LinkedIn asks for the recipient's email, already pending).
 If a lease runs out with no result the invite becomes **uncertain** and is never sent again automatically; settle it

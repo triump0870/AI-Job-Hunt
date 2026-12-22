@@ -65,7 +65,28 @@ def get_summary(country: str | None = None, round_id: int | None = None,
                 db: Session = Depends(get_user_db)) -> dict[str, Any]:
     settings = config.load(db)
     return {**_guard(summary.summary, db, round_id, country), "budgets": budget.report(db, settings),
-            "countries": [countries.as_dict(c) for c in countries.all_countries(db)]}
+            "countries": [countries.as_dict(c) for c in countries.all_countries(db)],
+            "attention": _attention(db), "companies": db.scalar(select(func.count(OutreachCompany.id))) or 0,
+            "followup_chars": settings.followup_chars}
+
+
+def _attention(db: Session) -> dict[str, Any]:
+    """What waits for the person: invites to approve (and the newest round that has some), invites that may or may not
+    have gone out, and follow-up drafts."""
+    waiting = [(round_id, count) for round_id, count in db.execute(
+        select(OutreachInvite.round_id, func.count(OutreachInvite.id))
+        .where(OutreachInvite.status == "queued", OutreachInvite.approved.is_(False))
+        .group_by(OutreachInvite.round_id)).all() if round_id is not None]
+    unsure = dict(db.execute(select(OutreachInvite.round_id, func.count(OutreachInvite.id))
+                             .where(OutreachInvite.status == "uncertain").group_by(OutreachInvite.round_id)).all())
+    by_status = dict(db.execute(select(OutreachMessage.status, func.count(OutreachMessage.id))
+                                .where(OutreachMessage.status.in_(("draft", "approved")))
+                                .group_by(OutreachMessage.status)).all())
+    return {"invites_to_approve": sum(n for _, n in waiting),
+            "approve_round_id": max((r for r, _ in waiting), default=None),
+            "uncertain_invites": sum(unsure.values()),
+            "uncertain_round_id": max((r for r in unsure if r is not None), default=None),
+            "drafts": by_status.get("draft", 0), "approved_messages": by_status.get("approved", 0)}
 
 
 @router.post("/pause/clear")
@@ -170,9 +191,12 @@ def list_rounds(db: Session = Depends(get_user_db)) -> dict:
                                               .group_by(OutreachInvite.round_id, OutreachInvite.status)).all():
         if round_id is not None:
             counts.setdefault(round_id, {})[status] = count
+    waiting = dict(db.execute(select(OutreachInvite.round_id, func.count(OutreachInvite.id))
+                              .where(OutreachInvite.status == "queued", OutreachInvite.approved.is_(False))
+                              .group_by(OutreachInvite.round_id)).all())
     return {"rounds": [{"round_id": r.id, "name": r.name, "countries": r.countries, "role_focus": r.role_focus,
                         "approved_at": r.approved_at.isoformat() + "Z" if r.approved_at else None,
-                        "invites": counts.get(r.id, {})} for r in rows]}
+                        "invites": counts.get(r.id, {}), "to_approve": waiting.get(r.id, 0)} for r in rows]}
 
 
 @router.get("/rounds/{round_id}/invites")
