@@ -29,6 +29,7 @@ dependencies = [
   "tzdata>=2024.1",
   "mcp>=2.3,<3",
   "pyyaml>=6.0,<7",
+  "openpyxl>=3.1,<4",
   "playwright>=1.49,<2",
   "langgraph==1.2.12",
   "langgraph-checkpoint==4.2.0",

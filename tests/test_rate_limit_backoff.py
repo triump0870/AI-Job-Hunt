@@ -270,3 +270,44 @@ def test_a_broken_backoff_store_never_blocks_a_call(owner, monkeypatch):
     monkeypatch.setattr(backoff, "_session_factory", lambda: (_ for _ in ()).throw(RuntimeError("no database")))
     upstream = Provider()
     assert call("OPENROUTER", upstream, owner).status_code == 200, "the call still goes through"
+
+
+# ───────────── two workers limited at the same moment ─────────────
+
+@pytest.mark.parametrize(("theirs", "ours"), [(300, None), (30, 300)])
+def test_two_limits_at_the_same_moment_keep_the_longer_wait(owner, monkeypatch, caplog, theirs, ours):
+    """Both workers find no cooldown and both insert one. The one that loses extends the saved row, not an error."""
+    now = utcnow()
+    real, raced = SessionLocal, []
+
+    def racing():
+        db = real()
+        commit = db.commit
+
+        def commit_after_the_other_worker():
+            if not raced:
+                raced.append(True)
+                with real() as other:
+                    other.add(ProviderCooldown(user_id=owner, provider="WEB", consecutive=1, calls_skipped=0,
+                                               until=now + timedelta(seconds=theirs), last_limited_at=now, updated_at=now))
+                    other.commit()
+            commit()
+
+        db.commit = commit_after_the_other_worker
+        return db
+
+    monkeypatch.setattr(backoff, "_sessions", racing)
+    until = backoff.record_limit(owner, "web", now=now, policy=RateLimitPolicy(base_seconds=30),
+                                 retry_after=now + timedelta(seconds=ours) if ours else None)
+
+    assert raced and until == now + timedelta(seconds=300)
+    row = cooldown(owner, "WEB")
+    assert (row.until, row.consecutive) == (until, 1), "one moment of limiting is one rung"
+    assert "could not record" not in caplog.text
+
+
+def test_a_later_limit_never_shortens_a_running_cooldown(owner):
+    now, policy = utcnow(), RateLimitPolicy(base_seconds=30)
+    asked = backoff.record_limit(owner, "WEB", now=now, policy=policy, retry_after=now + timedelta(seconds=300))
+    assert backoff.record_limit(owner, "WEB", now=now + timedelta(seconds=5), policy=policy) == asked
+    assert cooldown(owner, "WEB").until == asked

@@ -338,10 +338,46 @@ def test_0053_repairs_either_side_of_the_duplicate_0049_0050(tmp_path, old_pair)
     engine.dispose()
 
 
-# ───────────── migration 0073 ─────────────
+@pytest.mark.parametrize(("before", "ran_as"), [("0070", "0071"), ("0071", "0072")])
+def test_an_install_that_ran_outreach_under_an_earlier_number_is_repaired(tmp_path, before, ran_as):
+    """Recruiter outreach was numbered 0071, then 0072, and became 0073 as main took those numbers (the BEFORE_APPROVAL
+    reason, resume families). An install that ran it earlier has the outreach tables and is stamped past main's change:
+    upgrading must keep its outreach rows, create nothing twice, and apply what it skipped."""
+    from alembic.operations import Operations
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'renumbered.db'}")
+    outreach = _migration_module("0073_recruiter_outreach")
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), before)
+        with Operations.context(MigrationContext.configure(connection)):
+            for table in outreach.TABLES:
+                getattr(outreach, f"_create_{table}")()
+        connection.execute(text("UPDATE alembic_version SET version_num = :ran_as"), {"ran_as": ran_as})
+        user = _insert(connection, "users", email="kept@example.test", password_hash="!")
+        _insert(connection, "outreach_rounds", user_id=user, name="Kept round")
+        profile = _insert(connection, "candidate_profiles", user_id=user)
+        first, second = (_insert(connection, "resumes", user_id=user, candidate_profile_id=profile, version=version,
+                                 name=f"v{version}", source="upload", source_filename="cv.pdf", raw_text_hash=str(version) * 64,
+                                 verification_status="UNVERIFIED") for version in (1, 2))
+
+    run_migrations(engine)
+
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head_revision()
+        assert connection.scalar(text("SELECT name FROM outreach_rounds")) == "Kept round"
+        reason = next(c for c in inspect(connection).get_check_constraints("job_insight_tasks")
+                      if c["name"] == "ck_job_insight_tasks_reason")
+        assert "BEFORE_APPROVAL" in reason["sqltext"]
+        assert "archived_at" in {c["name"] for c in inspect(connection).get_columns("resumes")}
+        families = dict(connection.execute(text("SELECT id, family_id FROM resumes")).all())
+    assert families == {first: None, second: first}
+    engine.dispose()
+
+
+# ───────────── migration 0074 ─────────────
 
 def test_the_migration_and_the_app_read_old_snapshots_the_same_way():
-    migration = _migration_module("0073_remove_litellm_administration")
+    migration = _migration_module("0074_remove_litellm_administration")
     for snapshot in (old({"W": worker(mode="AUTO_ROUTER")}), old({"W": worker(tier="AUTO")}, fast=None),
                      old({"W": worker(mode="AUTO_ROUTER", fallback_model="auto")}, on=False),
                      old({"W": worker(mode="FIXED", primary_model="mid", escalation={"tier": "AUTO"})}),
@@ -354,8 +390,8 @@ def test_the_migration_and_the_app_read_old_snapshots_the_same_way():
     ({"escalation": {"model": "auto"}}, [], "workers.W.escalation"),
     ({}, ["auto"], "models.fast.fallback_models"),
     ({}, [], None)])  # nothing a request would notice: no version
-def test_0073_records_every_change_a_request_would_notice(config, model_fallbacks, path):
-    migration = _migration_module("0073_remove_litellm_administration")
+def test_0074_records_every_change_a_request_would_notice(config, model_fallbacks, path):
+    migration = _migration_module("0074_remove_litellm_administration")
     snapshot = old({"W": worker(**config)})
     snapshot["tiers"]["AUTO"]["model"] = None
     snapshot["models"]["fast"]["fallback_models"] = model_fallbacks
@@ -363,7 +399,7 @@ def test_0073_records_every_change_a_request_would_notice(config, model_fallback
     assert [c["path"] for c in changes] == ([path] if path else [])
 
 
-def _seed_0073(connection, email, *, on):
+def _seed_0074(connection, email, *, on):
     user = _insert(connection, "users", email=email)
     snapshot = old({"INBOX_CLASSIFIER": worker(mode="AUTO_ROUTER"), "RANKER": worker(tier="PRIMARY_REASONING")}, on=on)
     for name, entry in snapshot["models"].items():
@@ -382,12 +418,12 @@ def _seed_0073(connection, email, *, on):
     return user
 
 
-def _check_0073(engine):
-    with engine.begin() as connection:
-        command.upgrade(alembic_config(connection), "0072")
-        users = [_seed_0073(connection, "on@example.com", on=True), _seed_0073(connection, "off@example.com", on=False)]
+def _check_0074(engine):
     with engine.begin() as connection:
         command.upgrade(alembic_config(connection), "0073")
+        users = [_seed_0074(connection, "on@example.com", on=True), _seed_0074(connection, "off@example.com", on=False)]
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0074")
     with engine.connect() as connection:
         def rows(sql, **kw):
             return connection.execute(text(sql), kw).all()
@@ -408,16 +444,28 @@ def _check_0073(engine):
         tiers = {(r[0], r[1]): r[2] for r in rows("SELECT user_id, name, litellm_model_name FROM model_tiers")}
         assert tiers[(users[0], "AUTO")] == "mid" and (users[1], "AUTO") not in tiers
     with engine.begin() as connection:
-        command.downgrade(alembic_config(connection), "0072")
-        command.upgrade(alembic_config(connection), "0073")  # nothing left to change: no third version
+        command.downgrade(alembic_config(connection), "0073")
+        command.upgrade(alembic_config(connection), "0074")  # nothing left to change: no third version
         assert connection.scalar(text("SELECT count(*) FROM ai_config_versions")) == 4
 
 
-def test_0073_moves_accounts_off_the_auto_router(tmp_path):
+def test_0074_moves_accounts_off_the_auto_router(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'local.db'}")
-    _check_0073(engine)
+    _check_0074(engine)
     engine.dispose()
 
 
-def test_0073_on_postgresql(migration_engine):
-    _check_0073(migration_engine)
+def test_0074_on_postgresql(migration_engine):
+    _check_0074(migration_engine)
+
+
+def test_an_install_that_ran_0074_as_0073_gets_the_outreach_tables(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'renumbered.db'}")
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0072")
+        connection.execute(text("UPDATE alembic_version SET version_num = '0073'"))
+    run_migrations(engine)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head_revision()
+        assert set(_migration_module("0073_recruiter_outreach").TABLES) <= set(inspect(connection).get_table_names())
+    engine.dispose()
