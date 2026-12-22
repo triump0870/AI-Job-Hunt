@@ -479,7 +479,7 @@ function renderTop() {
   return `<div class="top-row"><div><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div>
     <div class="row gap8 wrap">${seg ? `<div class="seg">${seg}</div>` : ''}
       <button class="btn" data-act="palette">Search · ⌘K</button>
-      ${S.screen === 'settings' ? '' : `<button class="btn ${S.screen === 'approvals' ? '' : 'primary'}" data-act="go" data-screen="discovery" data-mode="setup">New search</button>`}</div></div>`;
+      ${S.screen === 'settings' ? '' : `<button class="btn ${['approvals', 'outreach'].includes(S.screen) ? '' : 'primary'}" data-act="go" data-screen="discovery" data-mode="setup">New search</button>`}</div></div>`;
 }
 
 /* ───────────── overview ───────────── */
@@ -4168,10 +4168,11 @@ document.addEventListener('drop', e => { const col = e.target.closest?.('[data-d
 window.addEventListener('hashchange', () => {
   const [screen, section] = hashParts().path.split('/');
   if (!settingsCanLeave(screen, settingsSection(section))) { setHash(); return; }
-  const before = S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab;
+  const shown = () => S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab + (typeof outreachState === 'function' ? outreachState().tab : '');
+  const before = shown();
   readHash(); setHash();
   if (S.jobFromHash) openJob(S.jobFromHash);
-  if (before !== S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab) {
+  if (before !== shown()) {
     render(); load();
     if (S.screen === 'settings') document.getElementById('settings-heading')?.focus();
     if (S.screen === 'knowledge') document.getElementById('knowledge-heading')?.focus();

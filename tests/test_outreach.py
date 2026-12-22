@@ -519,7 +519,13 @@ def test_the_web_screen_approves_a_queue_and_edits_settings():
     round_id, _ = ready_invites(owner, 2, approve=False)
     invites = client.get(f"/api/outreach/rounds/{round_id}/invites").json()["invites"]
     assert all(not i["approved"] for i in invites)
+    waiting = client.get("/api/outreach/summary").json()["attention"]
+    assert (waiting["invites_to_approve"], waiting["approve_round_id"]) == (2, round_id)
+    assert next(r for r in client.get("/api/outreach/rounds").json()["rounds"]
+                if r["round_id"] == round_id)["to_approve"] == 2
     assert client.post(f"/api/outreach/rounds/{round_id}/approve").json()["approved"] == 2
+    waiting = client.get("/api/outreach/summary").json()["attention"]
+    assert (waiting["invites_to_approve"], waiting["approve_round_id"]) == (0, None)
     summary = client.get("/api/outreach/summary").json()
     assert "budgets" in summary and summary["budgets"]["budgets"]["invites_week"]["cap"] == 90
     changed = client.put("/api/outreach/settings", json={"caps": {"invites_day": 20}}).json()
