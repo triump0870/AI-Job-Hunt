@@ -8,7 +8,7 @@ const attr = esc;
 
 /* ───────────── state ───────────── */
 // Filters on the Tailor and Approvals screens, sent to /api/tailor/queue and /api/approvals.
-function pfDefaults(kind) { return { q: '', min_fit: 0, min_review: 0, board: 'all', location: 'all', status: 'all', ...(kind === 'approvals' ? { easy_apply: 'all' } : {}), sort: kind === 'tailor' ? 'fit' : 'default' }; }
+function pfDefaults(kind) { return { q: '', min_fit: 0, max_fit: 0, min_review: 0, max_review: 0, board: 'all', location: 'all', status: 'all', ...(kind === 'approvals' ? { easy_apply: 'all', work_mode: 'all', salary: 'all' } : {}), sort: kind === 'tailor' ? 'fit' : 'default' }; }
 // Discovery table filters, sent to /api/jobs/search. The date filter is one of: within (last N), older_than, a
 // date_from–date_to range, or posted_unknown (Posted only); date_field says which date they look at.
 const DEFAULT_FILTERS = { q: '', min_fit: 0, max_fit: 0, board: 'all', location: 'all', stage: 'all', description: 'all', domain: 'matching',
@@ -27,6 +27,9 @@ function storedFilters() {
     return freshFilters(kept);
   } catch { return freshFilters(); }
 }
+// A per-browser preference (the Approvals queue collapsed). Storage may be unavailable: then it is simply not kept.
+function storedFlag(key) { try { return localStorage.getItem(`jh:${key}`) === '1'; } catch { return false; } }
+function storeFlag(key, on) { try { localStorage.setItem(`jh:${key}`, on ? '1' : '0'); } catch { /* not kept */ } }
 const S = {
   screen: 'overview', knowledgeSection: 'answers', settingsSection: 'profile', todayVariant: 'focus', discMode: 'triage',
   filters: storedFilters(), datePop: false, dateMode: null, moreFilters: false,
@@ -36,12 +39,12 @@ const S = {
   kitJob: null, tailorJob: null, tailorTab: 'diff', editing: null,
   tailorMode: 'single', tailorChecked: new Set(), tailorRegenerate: false, tailorPages: '',  // '' = the default length in Settings
   pf: { tailor: pfDefaults('tailor'), approvals: pfDefaults('approvals') },
-  approvalJob: null, approvalPicked: new Set(), bulkRejecting: false, rejecting: null, overriding: null, selApp: null, trackerView: 'board', trackerArchive: null, showArchived: false, addingStage: false, tf: { q: '', location: 'all', min_fit: 0 }, rf: { q: '', location: 'all' }, runSel: null, setupSel: null,
+  approvalJob: null, approvalPicked: new Set(), approvalLast: null, dupOpen: new Set(), revising: null, apprTab: 'resume', apprFull: false, apprEditing: null, pendingApprove: null, apprNotes: null, apprFocus: false, apprQueueHidden: storedFlag('appr-queue-hidden'), pfOpen: null, apprKeys: false, roleGapsAll: false, bulkRejecting: false, rejecting: null, overriding: null, selApp: null, trackerView: 'board', trackerArchive: null, showArchived: false, addingStage: false, tf: { q: '', location: 'all', min_fit: 0 }, rf: { q: '', location: 'all' }, runSel: null, setupSel: null,
   scheduling: false, editingRecruiter: false, recruiterDraft: [], ivDraft: null, manualMissing: null,
   polling: null, busy: {}, forms: {}, apifyImport: false, importPick: new Set(), autoRefreshed: false,
 };
 const D = {};
-const SCREENS = ['overview', 'today', 'discovery', 'tailor', 'approvals', 'tracker', 'orchestration', 'workers', 'monitoring', 'knowledge', 'settings'];
+const SCREENS = ['overview', 'today', 'discovery', 'tailor', 'approvals', 'tracker', 'outreach', 'orchestration', 'workers', 'monitoring', 'knowledge', 'settings'];
 
 /* ───────────── helpers ───────────── */
 async function api(url, { method = 'GET', body, form } = {}) {
@@ -64,13 +67,26 @@ async function api(url, { method = 'GET', body, form } = {}) {
 }
 // Location filters group by city (the first part of "Bengaluru, Karnataka, India"), and anything remote as Remote.
 // The server does the same for Discovery, Tailor and Approvals (app.workspace.location_key); facets are [city, count].
-const locationOptions = facets => [['all', 'All locations'], ...(facets || []).map(([k, n]) => [k, `${k} (${n})`])];
-const locationKey = loc => { const l = (loc || '').trim(); return !l ? 'Not listed' : /remote/i.test(l) ? 'Remote' : l.split(',')[0].trim(); };
+// Your preferred locations lead the list (`preferred`, from Settings), then the rest by how many jobs each has.
+const locationOptions = (facets, preferred = []) => {
+  const wanted = preferred.map(p => locationKey(p).toLowerCase());
+  const rank = k => { const i = wanted.indexOf(k.toLowerCase()); return i < 0 ? wanted.length : i; };
+  const list = [...(facets || [])].map((f, i) => [f, i]).sort((a, b) => rank(a[0][0]) - rank(b[0][0]) || a[1] - b[1]).map(([f]) => f);
+  return [['all', 'All locations'], ...list.map(([k, n]) => [k, `${wanted.includes(k.toLowerCase()) ? '★ ' : ''}${k} (${n})`])];
+};
+// Mirrors app.services.locations.location_key: a work-mode prefix ("Hybrid - Bengaluru") is dropped.
+const locationKey = loc => { const l = (loc || '').trim().replace(/^(?:hybrid|on[- ]?site|in[- ]office|office)\s*[-–—:|]\s*/i, '').trim(); return !l ? 'Not listed' : /remote/i.test(l) ? 'Remote' : l.split(',')[0].trim() || 'Not listed'; };
 const qs = obj => new URLSearchParams(Object.entries(obj).filter(([, v]) => v !== '' && v !== null && v !== undefined)).toString();
 let toastTimer;
-function toast(msg, bad = false) {
-  const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (bad ? ' bad' : ''); t.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 4000);
+// `opts.title` adds a bold first line; `opts.top` shows it at the top of the screen (click to dismiss); `opts.ms` how long.
+function toast(msg, bad = false, opts = {}) {
+  const t = $('#toast'); t.className = 'toast' + (bad ? ' bad' : '') + (opts.top ? ' at-top' : ''); t.hidden = false;
+  if (opts.title) {
+    const head = document.createElement('strong'), body = document.createElement('span');
+    head.textContent = opts.title; body.textContent = msg; t.replaceChildren(head, body);
+  } else t.textContent = msg;
+  t.onclick = opts.top ? () => { t.hidden = true; } : null;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, opts.ms || 4000);
 }
 async function busy(key, fn, okMsg) {
   if (S.busy[key]) return;
@@ -181,12 +197,18 @@ function miniMarkdown(md) {
 
 /* ───────────── routing + loading ───────────── */
 function setHash() {
-  const sub = S.screen === 'discovery' ? '/' + S.discMode : S.screen === 'today' ? '/' + S.todayVariant : S.screen === 'settings' ? '/' + S.settingsSection : S.screen === 'knowledge' ? '/' + S.knowledgeSection : S.screen === 'workers' ? '/' + wkState().tab : S.screen === 'orchestration' && orchState().workspace !== 'pipeline' ? '/' + orchState().workspace : '';
-  const next = '#' + S.screen + sub;
+  const sub = S.screen === 'discovery' ? '/' + S.discMode : S.screen === 'today' ? '/' + S.todayVariant : S.screen === 'settings' ? '/' + S.settingsSection + (S.settingsSection === 'resumes' && RD.page === 'resume' && RD.viewId ? '/' + RD.viewId : '') : S.screen === 'knowledge' ? '/' + S.knowledgeSection : S.screen === 'workers' ? '/' + wkState().tab : S.screen === 'outreach' ? '/' + outreachState().tab : S.screen === 'orchestration' && orchState().workspace !== 'pipeline' ? '/' + orchState().workspace : '';
+  // The open job rides along as ?job=<id>, so a reload or a shared link opens it again.
+  const job = S.jobOpen || S.jobFromHash;
+  const next = '#' + S.screen + sub + (job ? '?job=' + job : '');
   if (location.hash !== next) history.replaceState(null, '', next);
 }
+const hashParts = () => { const [path, query = ''] = location.hash.replace(/^#/, '').split('?'); return { path, params: new URLSearchParams(query) }; };
 function readHash() {
-  const [screen, sub] = location.hash.replace(/^#/, '').split('/');
+  const { path, params } = hashParts();
+  const job = Number(params.get('job')) || null;
+  S.jobFromHash = job && job !== S.jobOpen ? job : null;
+  const [screen, sub, third] = path.split('/');
   // The ranking tracker moved from Discovery to Running workers; old links still land on it.
   if (screen === 'discovery' && sub === 'ranking') { S.screen = 'workers'; wkState().tab = 'ranking'; return; }
   // AI models moved from Settings to AI Orchestration → Models.
@@ -197,7 +219,10 @@ function readHash() {
   if (SCREENS.includes(screen)) S.screen = screen;
   if (screen === 'workers' && WK_TABS.some(([id]) => id === sub)) wkState().tab = sub;
   if (screen === 'settings') S.settingsSection = settingsSection(sub);
+  // Settings → Resumes: the list, or one resume's page (#settings/resumes/<version id>).
+  if (screen === 'settings' && sub === 'resumes') { const id = Number(third) || null; RD.page = id ? 'resume' : 'list'; RD.viewId = id; }
   if (screen === 'knowledge') S.knowledgeSection = knowledgeSection(sub);
+  if (screen === 'outreach' && typeof outreachState === 'function') outreachState().tab = outreachTab(sub);
   if (screen === 'discovery' && ['triage', 'table', 'review', 'setup'].includes(sub)) S.discMode = sub;
   if (screen === 'today' && ['focus', 'run'].includes(sub)) S.todayVariant = sub;
 }
@@ -257,6 +282,7 @@ const LOADERS = {
     revealTrackerApp();
   },
   knowledge: loadKnowledge,
+  async outreach() { await loadOutreach(); },
   async monitoring() { await loadMonitoring(); },
   async orchestration() { await loadOrchestration(); },
   async workers() { await loadWorkers(); },
@@ -311,8 +337,8 @@ async function loadSetup() {
 }
 function renderApifyImport() {
   const remote = D.remoteRuns, chosen = S.importPick;
-  if (!remote) return `<div class="small muted" style="padding:14px 16px;background:#fbfbfe;border-bottom:1px solid var(--line2)">${isBusy('remoteRuns') ? 'Loading runs from your Apify account…' : 'Could not load Apify runs.'}</div>`;
-  return `<div style="padding:12px 16px;background:#fbfbfe;border-bottom:1px solid var(--line2)">
+  if (!remote) return `<div class="small muted" style="padding:14px 16px;background:#fefbf5;border-bottom:1px solid var(--line2)">${isBusy('remoteRuns') ? 'Loading runs from your Apify account…' : 'Could not load Apify runs.'}</div>`;
+  return `<div style="padding:12px 16px;background:#fefbf5;border-bottom:1px solid var(--line2)">
     <div class="xs muted mb8">Runs in your Apify account, newest first — including ones started outside Job Hunt OS. Imported jobs are normalized and deduplicated against everything already in your pipeline.</div>
     ${remote.length ? remote.map(r => `<label class="row gap9 top-align" style="padding:8px 0;border-bottom:1px solid var(--line3);cursor:${r.importable ? 'pointer' : 'default'}">
       <input type="checkbox" data-act="pick-remote" data-id="${attr(r.external_run_id)}" ${chosen.has(r.external_run_id) ? 'checked' : ''} ${r.importable ? '' : 'disabled'} style="margin-top:3px;accent-color:var(--brand)">
@@ -394,7 +420,7 @@ async function load() {
 }
 
 /* ───────────── shell ───────────── */
-const NAV = [['overview', 'Overview', null], ['today', 'Today', 'today'], ['discovery', 'Discovery', 'discovery'], ['tailor', 'Tailor', 'tailor'], ['approvals', 'Approvals', 'approvals'], ['tracker', 'Tracker', 'tracker']];
+const NAV = [['overview', 'Overview', null], ['today', 'Today', 'today'], ['discovery', 'Discovery', 'discovery'], ['tailor', 'Tailor', 'tailor'], ['approvals', 'Approvals', 'approvals'], ['tracker', 'Tracker', 'tracker'], ['outreach', 'Outreach', null]];
 // How the system runs, separate from the work itself: AI Orchestration (topology and live packets) and Monitoring
 // (detailed telemetry) are two workspaces of their own.
 const NAV_SYSTEM = [['orchestration', 'AI Orchestration', null], ['workers', 'Running workers', null], ['monitoring', 'Monitoring', null]];
@@ -414,8 +440,17 @@ function renderSideFoot() {
   const a = s.auto_search || {};  // a partial summary must never break the whole shell
   const on = a.setups > 0;
   const last = a.last_run ? `Last run ${fmtDay(a.last_run)} · ${a.last_run_status.toLowerCase()}.` : 'No searches have run yet.';
-  return `<div class="side-card"><div class="side-card-title"><span class="dot" style="background:${on ? '#4ade80' : '#6a7388'}"></span>Auto-search ${on ? 'on' : 'off'}</div>
+  return `<div class="side-card"><div class="side-card-title"><span class="dot" style="background:${on ? '#ccc3b1' : '#787062'}"></span>Auto-search ${on ? 'on' : 'off'}</div>
     <div class="side-card-body">${on ? `${a.setups} scheduled setup${a.setups === 1 ? '' : 's'} · ${a.roles} role${a.roles === 1 ? '' : 's'} × ${Math.max(1, a.locations)} location${a.locations === 1 ? '' : 's'}${a.next_run ? `, next ${fmtDay(a.next_run)}` : ''}.` : 'Searches run when you start them.'} ${esc(last)}</div></div>${account}`;
+}
+// What the queue holds, as things to do: packets to decide, revisions running, approved ones to apply to.
+function approvalsSummary() {
+  const c = D.approvalFacets?.status_counts;
+  if (!c) return 'Nothing leaves this queue without your sign-off';
+  const revising = (D.approvals || []).filter(q => activeTask(q.id)).length;
+  const decide = (c.waiting || 0) + (c.sent_back || 0);
+  return [`${decide} packet${decide === 1 ? ' needs' : 's need'} your decision`, revising && `${revising} being revised`,
+    c.approved && `${c.approved} approved, ready to apply`].filter(Boolean).join(' · ');
 }
 function screenMeta() {
   const s = D.summary, c = s?.counts || {};
@@ -425,12 +460,13 @@ function screenMeta() {
     today: ['Today', `${now.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })} · everything that needs you, in order`],
     discovery: ['Discovery', `${s?.total_jobs ?? 0} in pipeline · ${c.discovery ?? 0} waiting for triage`],
     tailor: ['Tailor & review', 'AI drafts, you approve every claim'],
-    approvals: ['Approvals', 'Nothing leaves this queue without your sign-off'],
+    approvals: ['Approvals', approvalsSummary()],
     tracker: ['Tracker', D.tracker ? `${D.tracker.stats.live} live applications · ${D.tracker.stats.due} follow-ups due` : 'Every submitted application'],
     workers: ['Running workers', 'Background work for your account: JD parsing, JD recovery, ranking and tailoring · kill a stuck task or run one now'],
     orchestration: ['AI Orchestration', 'Live system topology, models and packet execution · what is running, where each job is and which model handles it'],
     monitoring: ['Monitoring', 'Every LLM request: tokens, context, latency, cost and failures · recommendations never change anything automatically'],
     knowledge: ['Knowledge bank', 'Answer once, reuse in every ATS form'],
+    outreach: ['Recruiter outreach', 'Claude works LinkedIn; Job Hunt OS keeps the list, the limits and your approvals'],
     settings: ['Settings', 'A workspace that works your way'],
   }[S.screen];
 }
@@ -443,7 +479,7 @@ function renderTop() {
   return `<div class="top-row"><div><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div>
     <div class="row gap8 wrap">${seg ? `<div class="seg">${seg}</div>` : ''}
       <button class="btn" data-act="palette">Search · ⌘K</button>
-      ${S.screen === 'settings' ? '' : '<button class="btn primary" data-act="go" data-screen="discovery" data-mode="setup">New search</button>'}</div></div>`;
+      ${S.screen === 'settings' ? '' : `<button class="btn ${['approvals', 'outreach'].includes(S.screen) ? '' : 'primary'}" data-act="go" data-screen="discovery" data-mode="setup">New search</button>`}</div></div>`;
 }
 
 /* ───────────── overview ───────────── */
@@ -499,14 +535,14 @@ function renderOverview() {
     <section class="card" style="flex:1 1 300px;min-width:0"><div class="card-title mb4">Applications per week</div><div class="card-sub mb16">Target is ${o.weekly_target} · six-week trend</div>
       <div class="vbars">${o.weeks.map(w => `<div class="vbar" title="${w.n} applied"><span class="tiny faint tc">${w.n || ''}</span><i style="height:${w.pct}"></i><div class="tiny faint tc mt6">${esc(w.label)}</div></div>`).join('')}</div></section>
     <section class="card" style="flex:1 1 280px;min-width:0"><div class="card-title mb14">What the searches are returning</div>
-      <div class="col gap12">${o.role_mix.length ? o.role_mix.map((r, i) => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(r.label)}</span><span class="mono muted">${r.n}</span></div>${bar(r.pct, ['#5b4ae8', '#a79bf0', '#c6cad8', '#e0a136'][i], 'thick')}</div>`).join('') : '<div class="small muted">Nothing discovered yet.</div>'}</div>
+      <div class="col gap12">${o.role_mix.length ? o.role_mix.map((r, i) => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(r.label)}</span><span class="mono muted">${r.n}</span></div>${bar(r.pct, ['#17140f', '#8c826f', '#d2c9b7', '#b3aa99'][i], 'thick')}</div>`).join('') : '<div class="small muted">Nothing discovered yet.</div>'}</div>
       <div class="small muted mt14" style="padding-top:14px;border-top:1px solid var(--line2)">Median fit of new jobs: <b>${o.median_fit ?? '—'}</b>.${o.median_fit != null && o.median_fit < 60 ? ' Tighten the search profile if that keeps falling.' : ''}</div></section>
-    <section class="card dark" style="flex:1 1 260px;min-width:0"><div class="card-title mb14" style="color:#cfd5e4">Time in stage</div>
+    <section class="card dark" style="flex:1 1 260px;min-width:0"><div class="card-title mb14" style="color:#dcd4c3">Time in stage</div>
       <div class="col gap12">
-        <div><div class="small" style="color:#8a92a8">Discovered → triaged</div><div class="mono bb" style="font-size:19px">${days(t.triage)}</div></div>
-        <div><div class="small" style="color:#8a92a8">Shortlisted → applied</div><div class="mono bb" style="font-size:19px">${days(t.apply)}</div></div>
-        <div><div class="small" style="color:#8a92a8">Applied → first reply</div><div class="mono bb" style="font-size:19px">${days(t.reply)}</div></div></div>
-      <div class="small mt16" style="color:#8a92a8;line-height:1.5;padding-top:14px;border-top:1px solid #252c42">${esc(bottleneck)}</div>
+        <div><div class="small" style="color:#988f80">Discovered → triaged</div><div class="mono bb" style="font-size:19px">${days(t.triage)}</div></div>
+        <div><div class="small" style="color:#988f80">Shortlisted → applied</div><div class="mono bb" style="font-size:19px">${days(t.apply)}</div></div>
+        <div><div class="small" style="color:#988f80">Applied → first reply</div><div class="mono bb" style="font-size:19px">${days(t.reply)}</div></div></div>
+      <div class="small mt16" style="color:#988f80;line-height:1.5;padding-top:14px;border-top:1px solid #2d2821">${esc(bottleneck)}</div>
       <button class="btn primary block mt12" data-act="go" data-screen="approvals">Clear the approval queue</button></section>
   </div>${renderOutcomes(o)}</div>`;
 }
@@ -537,14 +573,14 @@ function renderOutcomes(o) {
       : '<div class="small muted">No applications sent in the last ' + o.outcome_days + ' days.</div>'}</section>`;
   const fitRows = o.fit_vs_outcome;
   const fit = `<section class="card" style="flex:1 1 280px;min-width:0"><div class="card-title mb4">Does fit predict replies?</div><div class="card-sub mb14">Reply rate by the ranker's fit score.</div>
-      <div class="col gap12">${fitRows.length ? fitRows.map(r => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(r.label)}</span><span class="mono muted">${r.replies}/${r.applied} · ${esc(r.rate)}</span></div>${bar(r.rate === '—' ? '0%' : r.rate, '#0f9c86', 'thick')}</div>`).join('') : '<div class="small muted">No applications sent yet.</div>'}</div></section>`;
+      <div class="col gap12">${fitRows.length ? fitRows.map(r => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(r.label)}</span><span class="mono muted">${r.replies}/${r.applied} · ${esc(r.rate)}</span></div>${bar(r.rate === '—' ? '0%' : r.rate, '#8f8778', 'thick')}</div>`).join('') : '<div class="small muted">No applications sent yet.</div>'}</div></section>`;
   const inbox = o.inbox
     ? `<section class="card" style="flex:1 1 280px;min-width:0"><div class="row base between wrap"><div class="card-title mb4">Company emails</div><span class="small muted">last 30 days</span></div><div class="card-sub mb14">${o.inbox.total} email${o.inbox.total === 1 ? '' : 's'} matched to your applications by the Application Inbox.</div>
       <div class="statgrid">${o.inbox.groups.map(g => `<div class="box"><div class="mono bb" style="font-size:19px">${g.n}</div><div class="tiny muted">${esc(g.label)}</div></div>`).join('')}</div>
       ${o.inbox.needs_action ? `<button class="btn block mt12" data-act="go" data-screen="tracker" data-view="inbox">${o.inbox.needs_action} email${o.inbox.needs_action === 1 ? ' needs' : 's need'} a reply or action</button>` : ''}</section>`
     : `<section class="card" style="flex:1 1 280px;min-width:0"><div class="card-title mb4">Company emails</div><div class="small muted">Connect Gmail in Settings → Application Inbox to count interview invites, assessments and rejections here.</div></section>`;
   const passed = o.pass_reasons.length ? `<section class="card" style="flex:1 1 280px;min-width:0"><div class="card-title mb4">Why you pass on jobs</div><div class="card-sub mb14">Reasons given when turning jobs down, last 30 days. Tighten the search setup for the top one.</div>
-      <div class="col gap12">${o.pass_reasons.map((r, i) => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(r.label)}</span><span class="mono muted">${r.n}</span></div>${bar(r.pct, ['#c22f4e', '#e0a136', '#a79bf0', '#c6cad8'][i], 'thick')}</div>`).join('')}</div></section>` : '';
+      <div class="col gap12">${o.pass_reasons.map((r, i) => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(r.label)}</span><span class="mono muted">${r.n}</span></div>${bar(r.pct, ['#70685b', '#b3aa99', '#8c826f', '#d2c9b7'][i], 'thick')}</div>`).join('')}</div></section>` : '';
   return `<div class="split gap16">${tableCard('Where companies reply', 'Replies by job location. Remote roles are grouped together.', o.by_location, 'LOCATION', 'location')}
     ${tableCard('Which roles get replies', 'Replies by your target roles, then by role type (AI/ML Engineer, Software Engineer…) read from the job title. Levels like Senior or Staff are grouped together.', o.by_role, 'ROLE', 'role')}</div>
   <div class="split gap16">${ended}${fit}</div>
@@ -573,19 +609,19 @@ function renderToday() {
       <button class="linkbtn" data-act="go" data-screen="discovery" data-mode="triage">${t.pending_triage ? `Triage ${t.pending_triage} new job${t.pending_triage === 1 ? '' : 's'} →` : 'Start a new search →'}</button></section>
     <section class="card pad18"><div class="row base between mb14"><div class="card-title">Follow-ups due</div><a href="#tracker" data-act="go" data-screen="tracker">Open tracker</a></div>
       <div class="col gap9">${t.followups.length ? t.followups.map(f => {
-        const c = { overdue: ['#c22f4e', '#fffafb', 'var(--bad)'], today: ['#e0a136', '#fffdf9', 'var(--warn)'], soon: ['#c6cad8', '#fff', 'var(--muted)'] }[f.tone];
+        const c = { overdue: ['#70685b', '#fefbf5', 'var(--bad)'], today: ['#b3aa99', '#fffdf8', 'var(--warn)'], soon: ['#d2c9b7', '#fffdf8', 'var(--muted)'] }[f.tone];
         return `<div class="box row gap12" style="background:${c[1]};padding:12px 14px"><div style="width:3px;align-self:stretch;border-radius:99px;background:${c[0]}"></div>
         <div class="grow"><div class="b" style="font-size:13.5px">${esc(f.company)} · ${esc(f.role)}</div><div class="small muted mt4">${esc(f.detail)}</div></div>
         <span class="xs b none" style="color:${c[2]}">${esc(f.due)}</span>${btn(label('nudge' + f.application_id, 'Draft nudge', 'Drafting…'), 'draft-nudge', { app: f.application_id }, 'sm none', isBusy('nudge' + f.application_id))}</div>`; }).join('') : '<div class="small muted">No follow-ups due in the next 3 days.</div>'}</div></section>
   </div>
   <div class="c-side stack" style="gap:18px">
-    <section class="card dark pad18"><div class="base b" style="color:#cfd5e4">This week</div>
-      <div class="row gap10" style="align-items:flex-end;margin:10px 0 4px"><span class="mono bb" style="font-size:40px;line-height:1">${w.applied}</span><span class="base" style="color:#8a92a8;padding-bottom:6px">of ${w.target} applications</span></div>
+    <section class="card dark pad18"><div class="base b" style="color:#dcd4c3">This week</div>
+      <div class="row gap10" style="align-items:flex-end;margin:10px 0 4px"><span class="mono bb" style="font-size:40px;line-height:1">${w.applied}</span><span class="base" style="color:#988f80;padding-bottom:6px">of ${w.target} applications</span></div>
       <div class="bar fat" style="margin:12px 0 14px"><i style="width:${Math.min(100, 100 * w.applied / w.target)}%;background:var(--brand)"></i></div>
       <div class="grid-auto" style="grid-template-columns:repeat(3,1fr);gap:10px">
-        <div><div class="mono bb" style="font-size:17px">${w.replies}</div><div class="tiny" style="color:#8a92a8">Replies</div></div>
-        <div><div class="mono bb" style="font-size:17px">${w.interviews}</div><div class="tiny" style="color:#8a92a8">Interviews</div></div>
-        <div><div class="mono bb" style="font-size:17px">${esc(w.response_rate)}</div><div class="tiny" style="color:#8a92a8">Response</div></div></div></section>
+        <div><div class="mono bb" style="font-size:17px">${w.replies}</div><div class="tiny" style="color:#988f80">Replies</div></div>
+        <div><div class="mono bb" style="font-size:17px">${w.interviews}</div><div class="tiny" style="color:#988f80">Interviews</div></div>
+        <div><div class="mono bb" style="font-size:17px">${esc(w.response_rate)}</div><div class="tiny" style="color:#988f80">Response</div></div></div></section>
     <section class="card pad18"><div class="card-title mb4">Funnel</div><div class="small muted mb14">Last 30 days</div>
       <div class="col gap9">${t.funnel.map(f => `<div><div class="row between small mb4"><span style="font-weight:500">${esc(f.label)}</span><span class="mono muted">${f.n}</span></div>${bar(f.pct, f.color, 'thick')}</div>`).join('')}</div></section>
     <section class="card pad18"><div class="card-title mb12">Needs your attention</div><div class="col gap9">
@@ -606,12 +642,12 @@ function renderRunSheet(t) {
     <div class="card" style="padding:22px 24px"><div class="caps" style="letter-spacing:.08em;color:var(--faint)">${esc(now.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' }).toUpperCase())} · RUN SHEET</div>
       <div class="pretty" style="font-size:26px;font-weight:600;letter-spacing:-.02em;margin:8px 0 6px">${open.length ? `${['Zero', 'One', 'Two', 'Three', 'Four', 'Five'][open.length]} thing${open.length === 1 ? '' : 's'}, then you're done for the day.` : "You're done for the day."}</div>
       <div class="muted" style="font-size:13.5px">${open.length ? `Estimated ${total} minutes. Nothing else on this screen needs you.` : 'Come back tomorrow, or start a new search.'}</div></div>
-    ${items.map(i => { const first = !i.done && n++ === 0; return `<div class="card row gap16" style="padding:18px 20px;${first ? 'border-color:var(--brand-line)' : ''}${i.done ? ';background:#fbfcfe' : ''}">
-      <div style="width:26px;height:26px;flex:none;border-radius:99px;border:2px solid ${i.done ? '#0f9c86' : first ? '#5b4ae8' : '#9aa1b2'};display:grid;place-items:center;font-size:12px;font-weight:700;color:${i.done ? '#0f9c86' : first ? '#5b4ae8' : '#9aa1b2'}">${i.done ? '✓' : n}</div>
+    ${items.map(i => { const first = !i.done && n++ === 0; return `<div class="card row gap16" style="padding:18px 20px;${first ? 'border-color:var(--brand-line)' : ''}${i.done ? ';background:#fefcf6' : ''}">
+      <div style="width:26px;height:26px;flex:none;border-radius:99px;border:2px solid ${i.done ? '#8f8778' : first ? '#17140f' : '#a89f8f'};display:grid;place-items:center;font-size:12px;font-weight:700;color:${i.done ? '#8f8778' : first ? '#17140f' : '#a89f8f'}">${i.done ? '✓' : n}</div>
       <div class="grow"><div class="b" style="font-size:15px;${i.done ? 'text-decoration:line-through' : ''}">${esc(i.title)}</div><div class="small muted mt4 pretty">${esc(i.sub)}</div></div>
       <span class="xs faint mono none">${i.minutes} min</span>${btn(i.cta, i.act, i.data || {}, first ? 'primary none' : 'none')}</div>`; }).join('')}
     <div class="card row gap14 wrap" style="padding:18px 20px"><div class="grow"><div class="b" style="font-size:13.5px">Weekly pace</div><div class="small muted mt4">${t.week.applied} of ${t.week.target} applications · ${esc(t.week.response_rate)} response rate</div></div>
-      <div class="row" style="gap:5px">${t.week.days.map(d => { const max = Math.max(2, ...t.week.days.map(x => x.n)); return `<div style="width:26px" class="tc"><div style="height:34px;border-radius:6px;background:#f0f1f7;display:flex;align-items:flex-end;overflow:hidden"><div style="width:100%;height:${100 * d.n / max}%;background:${d.future ? '#a79bf0' : '#5b4ae8'}"></div></div><div class="tiny faint mt4">${d.label}</div></div>`; }).join('')}</div></div>
+      <div class="row" style="gap:5px">${t.week.days.map(d => { const max = Math.max(2, ...t.week.days.map(x => x.n)); return `<div style="width:26px" class="tc"><div style="height:34px;border-radius:6px;background:#f6f1e6;display:flex;align-items:flex-end;overflow:hidden"><div style="width:100%;height:${100 * d.n / max}%;background:${d.future ? '#8c826f' : '#17140f'}"></div></div><div class="tiny faint mt4">${d.label}</div></div>`; }).join('')}</div></div>
   </div>`;
 }
 
@@ -660,14 +696,14 @@ const until = iso => {
 const later = iso => !!iso && until(iso) !== 'now';
 // How long until a queued ranking starts, from what the server measured (never shown when nothing is measured).
 const rankEta = sec => sec == null ? '' : sec <= 5 ? 'starting next' : sec < 60 ? `~${sec}s` : sec < 3600 ? `~${Math.round(sec / 60)}m` : `~${Math.round(sec / 3600)}h`;
-const RANK_STAGE_COLOR = { ranking: '#5b4ae8', queued: '#8b93ad', waiting: '#c3c8da', retry: '#e0a136' };
+const RANK_STAGE_COLOR = { ranking: '#17140f', queued: '#9a9181', waiting: '#d0c7b6', retry: '#b3aa99' };
 // One bar per job in the queue: where it is now, its place in line and when it should start.
 function rankProgress(t, total) {
   if (t.percent == null) return '';
   const place = t.queue_position ? `#${t.queue_position}${total ? ` of ${total}` : ''}` : '';
   const eta = rankEta(t.eta_seconds);
   const note = [place, t.stage_label, t.stage === 'ranking' && eta ? `${eta} left` : eta].filter(Boolean).join(' · ');
-  return `<div class="row base gap8 mt6"><span class="grow" style="max-width:220px">${bar(t.percent + '%', RANK_STAGE_COLOR[t.stage] || '#5b4ae8')}</span>
+  return `<div class="row base gap8 mt6"><span class="grow" style="max-width:220px">${bar(t.percent + '%', RANK_STAGE_COLOR[t.stage] || '#17140f')}</span>
     <span class="tiny mono faint none">${esc(note)}</span>${wkRankWhy(t)}</div>`;
 }
 async function loadRanking() {
@@ -763,7 +799,7 @@ function renderRanking(r = D.ranking) {
     <section class="card">
       <div class="row wrap gap10 mb14"><div class="grow" style="min-width:220px"><div class="card-title">${inFlight || c.filtering ? 'Ranking in the background' : 'Ranking is idle'}</div>
         <div class="card-sub">${esc(workerTxt)}${w.enabled ? ' · runs on the server, safe to leave this page' : ''}</div>
-        <div class="row base gap8 mt8"><span class="grow">${bar(pct + '%', '#5b4ae8')}</span><span class="xs mono muted none">${finished}/${total} in the last day</span></div>
+        <div class="row base gap8 mt8"><span class="grow">${bar(pct + '%', '#17140f')}</span><span class="xs mono muted none">${finished}/${total} in the last day</span></div>
         <div class="xs muted mt6">Up to ${r.concurrency} ranking${r.concurrency === 1 ? '' : 's'} at a time${r.typical_seconds ? ` · about ${rankEta(r.typical_seconds).replace('~', '')} each` : ''} · <a href="#workers/settings">change</a></div></div>
         ${btn(label('rankBatch', 'Queue unranked jobs', 'Queueing…'), 'rank-batch', {}, 'sm', isBusy('rankBatch'))}
         ${btn(label('rankRefresh', 'Refresh', 'Refreshing…'), 'ranking-refresh', {}, 'sm', isBusy('rankRefresh'))}</div>
@@ -800,7 +836,7 @@ function renderTriage() {
         ${q.domain_counts?.not_matching ? `<a href="#" class="xs" data-act="show-not-matching" title="Outside your domain: hidden at discovery, never ranked">${q.domain_counts.not_matching} hidden as not matching →</a>` : ''}</div></section>
     <section class="card pad16"><div class="row between mb10"><div class="card-title sm">Saved searches</div>${setups.length ? pill(`${setups.length} setup${setups.length === 1 ? '' : 's'}`, 'muted') : ''}</div>
       <div class="col gap6">${setups.map(x => `<div class="box" style="cursor:pointer" data-act="open-setup" data-id="${x.id}"><div class="row between gap8"><span class="small b ellipsis">${esc(x.name)}</span>${pill(x.schedule_label, x.schedule_kind !== 'manual' && x.enabled ? 'good' : 'muted')}</div><div class="xs muted mt4">${esc((x.settings.roles || []).join(' · ') || 'No roles yet')} · ${esc((x.settings.locations || []).join(' · ') || 'Any location')}</div></div>`).join('') || '<div class="small muted">No saved searches yet.</div>'}</div>
-      <div class="col gap6 mt10">${(D.runs || []).slice(0, 3).map(r => `<div class="xs muted row gap8"><span class="dot" style="background:${r.status === 'SUCCEEDED' ? '#0f9c86' : r.completed_at ? '#c22f4e' : '#e0a136'}"></span>Run #${r.id} · ${r.created_jobs} new from ${r.item_count} · ${fmtDay(r.created_at)}</div>`).join('')}</div>
+      <div class="col gap6 mt10">${(D.runs || []).slice(0, 3).map(r => `<div class="xs muted row gap8"><span class="dot" style="background:${r.status === 'SUCCEEDED' ? '#8f8778' : r.completed_at ? '#70685b' : '#b3aa99'}"></span>Run #${r.id} · ${r.created_jobs} new from ${r.item_count} · ${fmtDay(r.created_at)}</div>`).join('')}</div>
       <button class="btn block mt12" data-act="go" data-screen="discovery" data-mode="setup">Edit search setup</button></section></div>`;
   if (!job) {
     return `<div class="split"><div class="c-main">${`<section class="card">${empty('Inbox zero', done ? `You triaged ${done} job${done === 1 ? '' : 's'} this session. Nothing else is waiting.` : 'No untriaged jobs match these filters.', `${btn('Run the saved search', 'run-search', {}, 'primary')}${btn('Browse all jobs', 'go', { screen: 'discovery', mode: 'table' })}${btn('Add a job manually', 'go', { screen: 'discovery', mode: 'setup' })}`)}</section>`}</div>${side}</div>`;
@@ -893,11 +929,12 @@ function activeFilters(j) {
   if (dateMode(f) !== 'any' && (DATE_KEYS.some(k => f[k]))) add(DATE_KEYS, dateLabel(f));
   if (f.min_fit) add(['min_fit'], `Fit ≥ ${f.min_fit}`);
   if (f.stage && f.stage !== 'all') add(['stage'], f.stage === 'unranked' ? 'Unranked' : statusTitle(f.stage));
-  if (f.max_fit) add(['max_fit'], `Fit ≤ ${f.max_fit}`, true);
+  if (f.max_fit) add(['max_fit'], `Fit ≤ ${f.max_fit}`);
   if (f.board && f.board !== 'all') add(['board'], f.board, true);
   if (f.location && f.location !== 'all') add(['location'], name(locationOptions(j.locations), f.location), true);
   if (f.domain && f.domain !== 'matching') add(['domain'], f.domain === 'all' ? 'Any domain' : 'Not matching', true);
   if (f.description && f.description !== 'all') add(['description'], name(j.description_states || [], f.description), true);
+  if (f.salary === 'only') add(['salary'], 'Salary listed');
   if (f.work_mode && f.work_mode !== 'all') add(['work_mode'], WORK_MODE_NAMES[f.work_mode] || f.work_mode, true);
   if (f.job_type && f.job_type !== 'all') add(['job_type'], titleCase(f.job_type), true);
   if (f.setup_id) add(['setup_id'], `Setup: ${name(j.setups || [], f.setup_id)}`, true);
@@ -912,7 +949,6 @@ const titleCase = s => String(s).replace(/(^|[\s-])(\w)/g, (m, a, b) => a + b.to
 function filterBar(j, opts) {
   const f = S.filters, active = activeFilters(j), moreCount = active.filter(a => a.more).length;
   const hasDate = DATE_KEYS.some(k => f[k]);
-  const fitCaps = [[0, 'Any'], [49, 'Below 50'], [69, 'Below 70'], [79, 'Below 80']];
   // A real checkbox inside a pill, so the shared data-filter handler and the keyboard work as on any checkbox.
   const toggle = (key, text, title = '') => `<label class="filter-toggle ${f[key] ? 'on' : ''}" ${title ? `title="${attr(title)}"` : ''}><input type="checkbox" id="flt-${key.replace(/_/g, '-')}" data-filter="${key}" ${f[key] ? 'checked' : ''}><span class="filter-toggle-mark" aria-hidden="true">✓</span>${text}</label>`;
   const field = (text, control) => `<label class="field xs">${text}${control}</label>`;
@@ -927,12 +963,13 @@ function filterBar(j, opts) {
     </div>
     <div class="filter-pills">
       <button type="button" class="filter-pill ${hasDate ? 'on' : ''}" id="flt-date" data-act="date-pop" aria-expanded="${S.datePop}" aria-controls="flt-date-panel"><span aria-hidden="true">◷</span>${esc(dateLabel(f))}<span class="filter-caret" aria-hidden="true">${S.datePop ? '▴' : '▾'}</span></button>
-      <select class="select filter-pill ${f.min_fit ? 'on' : ''}" id="flt-min" data-filter="min_fit" aria-label="Minimum fit">${opts([[0, 'Any fit'], [50, 'Fit ≥ 50'], [70, 'Fit ≥ 70'], [80, 'Fit ≥ 80']], f.min_fit)}</select>
+      ${rangePill('discovery', 'fit', 'flt-fit')}
       <select class="select filter-pill ${stage !== 'all' ? 'on' : ''}" id="flt-stage" data-filter="stage" aria-label="Stage">${opts([['all', 'All stages'], ['unranked', 'Unranked'], ...['discovered', 'shortlisted', 'maybe', 'archived', 'dismissed', 'tailored', 'needs_retailor', 'pending_approval', 'approved', 'applied'].map(s => [s, statusTitle(s)])], f.stage)}</select>
       <span class="grow"></span>
       <button type="button" class="filter-pill ${S.moreFilters || moreCount ? 'on' : ''}" data-act="toggle-more-filters" aria-expanded="${S.moreFilters}" aria-controls="flt-more">More filters${moreCount ? `<span class="filter-count" aria-label="${moreCount} active">${moreCount}</span>` : ''}<span class="filter-caret" aria-hidden="true">${S.moreFilters ? '▴' : '▾'}</span></button>
     </div>
     ${S.datePop ? datePopover(f) : ''}
+    ${rangeEditor('discovery')}
     ${S.moreFilters ? `<div class="filter-more" id="flt-more">
       ${group('Role', `
         ${field('Location', `<select class="select" id="flt-location" data-filter="location">${opts(locationOptions(j.locations || []), f.location)}</select>`)}
@@ -942,7 +979,6 @@ function filterBar(j, opts) {
         ${field('Board', `<select class="select" id="flt-board" data-filter="board">${opts([['all', 'All boards'], ...(j.boards || []).map(b => [b, b])], f.board)}</select>`)}
         ${field('Search setup', `<select class="select" id="flt-setup" data-filter="setup_id">${opts([['', 'Any setup'], ...(j.setups || [])], f.setup_id)}</select>`)}`)}
       ${group('Match', `
-        ${field('Fit up to', `<select class="select" id="flt-max" data-filter="max_fit">${opts(fitCaps, f.max_fit)}</select>`)}
         ${field('Domain', `<select class="select" id="flt-domain" data-filter="domain" title="Jobs outside your domain are hidden at discovery and never ranked (Settings → Domain filter)">${opts([['matching', `Matching (${j.domain_counts?.matching ?? 0})`], ['not_matching', `Not matching (${j.domain_counts?.not_matching ?? 0})`], ['all', 'Any domain']], f.domain || 'matching')}</select>`)}
         ${field('Description', `<select class="select" id="flt-description" data-filter="description">${opts([['all', 'Any description'], ...(j.description_states || []).map(([k, name, n]) => [k, `${name} (${n})`])], f.description)}</select>`)}`)}
       ${group('Must mention', `<div class="filter-wide">${tagBox('flt', 'keywords', f.keywords || [], 'Python, Lead/Principal… then Enter', 6)}<div class="xs faint mt6">Jobs must mention all of them; use / for either</div></div>`)}
@@ -1005,7 +1041,7 @@ function renderTable() {
       ${resumeSelect('bulk-resume', '', { placeholder: 'Use resume…', disabled: isBusy('bulkResume'), fill: false })}
       <span class="grow"></span>${btn('Clear selection', 'clear-selection', {}, 'sm ghost')}
     </div>` : ''}
-    <div class="row between wrap" style="padding:9px 14px;border-bottom:1px solid var(--line2);background:#fbfbfe"><span class="row gap8 wrap"><span class="small muted">${j.total ? `Showing ${start}–${Math.min(j.page * j.per_page, j.total)} of ${j.total} jobs` : 'No matches'}</span>${listingCheckButton(j)}</span><span class="small muted">Page ${j.page} of ${j.pages} · ${j.total + (j.applied_hidden || 0) === j.total_all ? 'no filters applied' : `${j.total_all - j.total - (j.applied_hidden || 0)} hidden by filters`}${j.applied_hidden ? ` · ${j.applied_hidden} applied job${j.applied_hidden === 1 ? '' : 's'} hidden` : ''}</span></div>
+    <div class="row between wrap" style="padding:9px 14px;border-bottom:1px solid var(--line2);background:#fefbf5"><span class="row gap8 wrap"><span class="small muted">${j.total ? `Showing ${start}–${Math.min(j.page * j.per_page, j.total)} of ${j.total} jobs` : 'No matches'}</span>${listingCheckButton(j)}</span><span class="small muted">Page ${j.page} of ${j.pages} · ${j.total + (j.applied_hidden || 0) === j.total_all ? 'no filters applied' : `${j.total_all - j.total - (j.applied_hidden || 0)} hidden by filters`}${j.applied_hidden ? ` · ${j.applied_hidden} applied job${j.applied_hidden === 1 ? '' : 's'} hidden` : ''}</span></div>
     ${allOnPage && j.total > j.items.length && S.checked.size < j.total ? `<div class="banner" style="border-radius:0;border-width:0 0 1px">All ${j.items.length} on this page are selected. <a href="#" data-act="select-all-matching">${isBusy('selectAll') ? 'Selecting…' : `Select all ${j.total} matching jobs`}</a></div>` : ''}
     ${S.checked.size && S.checked.size >= j.total && j.total > j.items.length ? `<div class="banner" style="border-radius:0;border-width:0 0 1px">All ${S.checked.size} matching jobs are selected. <a href="#" data-act="clear-selection">Clear selection</a></div>` : ''}
     <div class="jgrid jhead"><input type="checkbox" data-act="check-all" ${allOnPage ? 'checked' : ''} aria-label="Select page"><span>OPPORTUNITY</span><span class="tr">FIT</span><span>STAGE</span><span>SOURCE</span><span class="tr">POSTED</span></div>
@@ -1014,7 +1050,7 @@ function renderTable() {
       <div style="min-width:0"><div class="b ellipsis" style="font-size:13.5px">${esc(r.title)}</div><div class="xs muted ellipsis">${esc(r.company)}${r.location ? ' · ' + esc(r.location) : ''}</div></div>
       <div class="tr mono bb ${fitCls(r.fit)}" style="font-size:13.5px">${fitTxt(r.fit)}</div><div class="col gap4" style="align-items:flex-start">${r.domain_match === 'NOT_MATCHING' ? `<span title="${attr(r.domain_reason || 'Outside your domain')}">${pill('Not matching', 'warn')}</span>` : r.domain_match === 'PENDING' ? pill('AI check', 'muted') : r.domain_match === 'REVIEW' ? pill('Needs review', 'warn') : statusPill(r.status)}${descBadge(r.description_state)}</div><div class="xs muted">${esc(r.board)}</div><div class="tr xs ${r.posted_ago || r.posted_raw ? 'muted' : 'faint'}" title="${attr(`found ${r.posted}`)}">${esc(r.posted_ago || r.posted_raw || `found ${r.posted}`)}</div></div>`).join('')}
     ${!j.total ? `<div class="empty small muted">No jobs match these filters. <a href="#" data-act="reset-filters">Reset</a> to see all ${j.total_all}.</div>` : ''}
-    <div class="row wrap gap10 pager" style="padding:12px 14px;background:#fbfbfe"><div class="row gap6"><span class="small muted">Rows</span><select class="select" style="margin:0;width:auto;padding:6px 8px" id="flt-per" data-filter="per_page">${opts([[10, 10], [25, 25], [50, 50]], f.per_page)}</select></div><div class="grow"></div>
+    <div class="row wrap gap10 pager" style="padding:12px 14px;background:#fefbf5"><div class="row gap6"><span class="small muted">Rows</span><select class="select" style="margin:0;width:auto;padding:6px 8px" id="flt-per" data-filter="per_page">${opts([[10, 10], [25, 25], [50, 50]], f.per_page)}</select></div><div class="grow"></div>
       ${btn('← Prev', 'page', { page: j.page - 1 }, 'sm', j.page <= 1)}${pages.map(p => btn(String(p), 'page', { page: p }, 'sm ' + (p === j.page ? 'on' : ''))).join('')}${btn('Next →', 'page', { page: j.page + 1 }, 'sm', j.page >= j.pages)}</div>
   </section>
   <section class="card pad18 c-side sticky-panel">${sel ? `
@@ -1126,13 +1162,13 @@ function renderSetup() {
         <div class="row gap6">${D.runs.some(r => !r.completed_at) ? btn(label('refreshPending', `Refresh ${D.runs.filter(r => !r.completed_at).length} pending`, 'Checking…'), 'refresh-pending', {}, 'sm', isBusy('refreshPending') || !data.apify_configured) : ''}${btn(S.apifyImport ? 'Close import' : 'Import from Apify', 'toggle-apify-import', {}, 'sm soft', !data.apify_configured)}</div></div>
         <div class="card-sub">Pick a run to see exactly what it searched and everything it pulled.</div></div>
       ${S.apifyImport ? renderApifyImport() : ''}
-      ${D.runs.length ? D.runs.slice(0, 6).map(r => `<div class="lrow click ${r.id === S.runSel ? 'sel' : ''}" data-act="select-run" data-id="${r.id}" style="align-items:flex-start"><span class="dot" style="width:7px;height:7px;margin-top:6px;background:${r.status === 'SUCCEEDED' ? '#0f9c86' : r.completed_at ? '#c22f4e' : '#e0a136'}"></span><div class="grow"><div class="row base gap6 wrap"><span class="small b">Run #${r.id} · ${esc(r.status.toLowerCase())}</span>${r.saved_search_name ? pill(r.saved_search_name, 'plain') : ''}</div><div class="xs muted mt4"><span class="mono">${esc((r.actor_id || '').split('/').pop())}</span> · ${r.created_jobs} new from ${r.item_count} results · ${fmtDateTime(r.created_at)}</div></div></div>`).join('') : `<div class="small muted" style="padding:16px">No runs yet.</div>`}
-      ${run ? `<div style="padding:16px;background:#fbfbfe">
+      ${D.runs.length ? D.runs.slice(0, 6).map(r => `<div class="lrow click ${r.id === S.runSel ? 'sel' : ''}" data-act="select-run" data-id="${r.id}" style="align-items:flex-start"><span class="dot" style="width:7px;height:7px;margin-top:6px;background:${r.status === 'SUCCEEDED' ? '#8f8778' : r.completed_at ? '#70685b' : '#b3aa99'}"></span><div class="grow"><div class="row base gap6 wrap"><span class="small b">Run #${r.id} · ${esc(r.status.toLowerCase())}</span>${r.saved_search_name ? pill(r.saved_search_name, 'plain') : ''}</div><div class="xs muted mt4"><span class="mono">${esc((r.actor_id || '').split('/').pop())}</span> · ${r.created_jobs} new from ${r.item_count} results · ${fmtDateTime(r.created_at)}</div></div></div>`).join('') : `<div class="small muted" style="padding:16px">No runs yet.</div>`}
+      ${run ? `<div style="padding:16px;background:#fefbf5">
         <div class="row base between wrap gap8 mb12"><div class="base b">Run #${run.id}</div><div class="row gap6">${pill(run.status, run.status === 'SUCCEEDED' ? 'good' : run.completed ? 'bad' : 'warn')}${data.apify_configured ? btn(label('pull' + run.id, run.completed ? 'Pull again' : 'Check status &amp; pull', 'Checking…'), 'pull-run', { id: run.id, reimport: run.completed ? '1' : '' }, 'sm', isBusy('pull' + run.id)) : ''}</div></div>
         <div class="grid-auto w96 mb14">${[['pulled', 'Pulled', 'var(--ink)'], ['new', 'New', 'var(--good)'], ['duplicates', 'Duplicates', 'var(--muted)'], ['filtered', 'Filtered out', 'var(--warn)']].map(([k, l, c]) => `<div class="box" style="padding:9px 10px"><div class="mono bb" style="font-size:17px;color:${c}">${run.counts[k]}</div><div class="tiny muted">${l}</div></div>`).join('')}</div>
         <div class="box mb12"><div class="caps mb8" style="font-size:11px">WHAT IT SEARCHED</div><div class="col gap6">${run.context.map(([k, v]) => `<div class="row top-align small" style="gap:10px"><span class="faint none" style="width:72px">${esc(k)}</span><span class="ink2 grow pretty">${esc(v)}</span></div>`).join('')}</div></div>
         <div class="box" style="padding:0;overflow:hidden"><div class="row between" style="padding:10px 12px;border-bottom:1px solid var(--line3)"><span class="caps" style="font-size:11px">EVERYTHING IT PULLED</span><span class="tiny faint">showing ${Math.min(6, run.results.length)} of ${run.counts.new}</span></div>
-          ${run.results.slice(0, 6).map(r => `<div class="row gap9" style="padding:9px 12px;border-bottom:1px solid #f8f9fd;cursor:pointer" data-act="open-job" data-id="${r.id}"><span class="mono bb small ${fitCls(r.fit)}" style="width:22px">${fitTxt(r.fit)}</span><div class="grow"><div class="small b ellipsis">${esc(r.title)}</div><div class="tiny muted ellipsis">${esc(r.company)} · ${esc(r.board)}</div></div>${pill(r.verdict, r.verdict === 'new' ? 'good' : 'warn')}</div>`).join('') || '<div class="small muted" style="padding:12px">No new jobs were imported by this run.</div>'}
+          ${run.results.slice(0, 6).map(r => `<div class="row gap9" style="padding:9px 12px;border-bottom:1px solid #fcf9f2;cursor:pointer" data-act="open-job" data-id="${r.id}"><span class="mono bb small ${fitCls(r.fit)}" style="width:22px">${fitTxt(r.fit)}</span><div class="grow"><div class="small b ellipsis">${esc(r.title)}</div><div class="tiny muted ellipsis">${esc(r.company)} · ${esc(r.board)}</div></div>${pill(r.verdict, r.verdict === 'new' ? 'good' : 'warn')}</div>`).join('') || '<div class="small muted" style="padding:12px">No new jobs were imported by this run.</div>'}
           <button class="linkbtn" data-act="go" data-screen="discovery" data-mode="table">See every job in the table →</button></div></div>` : ''}
     </section>
     ${renderManualAdd()}
@@ -1176,28 +1212,110 @@ function renderManualAdd() {
 /* ───────────── packet filters (Tailor, Approvals) ───────────── */
 const PF_STATUS = {
   tailor: [['all', 'All packets'], ['not_tailored', 'Not tailored'], ['has_packet', 'Has packet'], ['needs_retailor', 'Needs re-tailoring'], ['sent_back', 'Sent back'], ['untailored', 'Master resume only']],
-  approvals: [['all', 'All statuses'], ['starred', 'Starred'], ['waiting', 'Waiting'], ['sent_back', 'Sent back'], ['approved', 'Approved']],
+  approvals: [['all', 'All statuses'], ['starred', 'Starred'], ['waiting', 'New'], ['sent_back', 'Sent back'], ['approved', 'Approved'], ['rejected', 'Rejected']],
 };
 const PF_SORT = {
   tailor: [['fit', 'Sort: best fit'], ['reviewer', 'Sort: reviewer score'], ['new', 'Sort: newest'], ['company', 'Sort: company']],
-  approvals: [['default', 'Sort: waiting first'], ['reviewer', 'Sort: reviewer score'], ['fit', 'Sort: best fit'], ['new', 'Sort: newest'], ['company', 'Sort: company']],
+  approvals: [['default', 'Sort: waiting first'], ['reviewer', 'Sort: reviewer score'], ['fit', 'Sort: best fit'], ['posted', 'Sort: posted most recently'], ['new', 'Sort: found most recently'], ['company', 'Sort: company']],
 };
+const PF_MODES = [['all', 'Any work mode'], ['remote', 'Remote'], ['hybrid', 'Hybrid'], ['onsite', 'On-site'], ['not_stated', 'Work mode not stated']];
 const pfActive = kind => JSON.stringify(S.pf[kind]) !== JSON.stringify(pfDefaults(kind));
+// A score pill (fit or reviewer) for either bound: "min:N" is ≥ N, "max:N" is ≤ N, "custom" opens the range editor.
+// Shared by Discovery, Tailor and Approvals; a value no preset names gets its own option so the pill always shows it.
+const RANGE_FIELDS = { fit: { keys: ['min_fit', 'max_fit'], prefix: 'Fit', any: 'Any fit', min: [50, 70, 80], max: [30, 50, 70] },
+  review: { keys: ['min_review', 'max_review'], prefix: 'Reviewer', any: 'Any reviewer score', min: [50, 65, 75, 85], max: [50, 65] } };
+const rangeLabel = (prefix, lo, hi) => lo && hi ? `${prefix} ${lo}–${hi}` : lo ? `${prefix} ≥ ${lo}` : hi ? `${prefix} ≤ ${hi}` : '';
+function rangePillChoices(field, lo, hi) {
+  const r = RANGE_FIELDS[field];
+  const choices = [['any', r.any], ...r.min.map(n => [`min:${n}`, `${r.prefix} ≥ ${n}`]), ...r.max.map(n => [`max:${n}`, `${r.prefix} ≤ ${n}`])];
+  const pick = lo && hi ? 'range' : lo ? `min:${lo}` : hi ? `max:${hi}` : 'any';
+  if (!choices.some(([v]) => v === pick)) choices.push([pick, rangeLabel(r.prefix, lo, hi)]);
+  return { choices: [...choices, ['custom', 'Custom range…']], pick };
+}
+const rangeTarget = scope => scope === 'discovery' ? S.filters : S.pf[scope];
+function rangePill(scope, field, id) {
+  const [loKey, hiKey] = RANGE_FIELDS[field].keys, f = rangeTarget(scope);
+  const { choices, pick } = rangePillChoices(field, f[loKey], f[hiKey]);
+  const editing = S.rangeEdit?.scope === scope && S.rangeEdit?.field === field;
+  return `<select class="select filter-pill ${f[loKey] || f[hiKey] || editing ? 'on' : ''}" id="${id}" data-range-pill="${scope}:${field}" aria-label="${field === 'fit' ? 'Fit score' : 'Reviewer score'}">${choices.map(([v, t]) => `<option value="${attr(v)}" ${v === pick ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+}
+function setRange(scope, field, lo, hi) {
+  const [loKey, hiKey] = RANGE_FIELDS[field].keys, f = rangeTarget(scope);
+  f[loKey] = lo; f[hiKey] = hi;
+  if (scope === 'discovery') f.page = 1;
+  S.rangeEdit = null; load();
+}
+// The custom range editor under a filter bar's pills: whole scores from 0 to 100, either end optional.
+function rangeEditor(scope) {
+  const edit = S.rangeEdit;
+  if (edit?.scope !== scope) return '';
+  const r = RANGE_FIELDS[edit.field], [loKey, hiKey] = r.keys, f = rangeTarget(scope);
+  const box = (id, label, value) => `<label class="field xs">${label}<input class="input range-input" type="number" inputmode="numeric" min="0" max="100" step="1" id="${id}" value="${value || ''}" placeholder="${label === 'From' ? '0' : '100'}"></label>`;
+  return `<div class="date-panel range-panel" id="range-panel" role="group" aria-label="Custom ${attr(r.prefix.toLowerCase())} range">
+    <div class="xs muted">Custom ${esc(r.prefix === 'Fit' ? 'fit score' : 'reviewer score')} range, 0–100. Leave an end empty for no limit.</div>
+    <div class="row gap10 mt8 range-row">${box('range-lo', 'From', f[loKey])}<span class="range-dash" aria-hidden="true">–</span>${box('range-hi', 'To', f[hiKey])}
+      <span class="grow"></span>${btn('Cancel', 'range-cancel', {}, 'sm ghost')}${btn('Apply', 'range-apply', {}, 'sm primary')}</div>
+    ${S.rangeError ? `<div class="xs mt6" style="color:var(--bad)" role="alert">${esc(S.rangeError)}</div>` : ''}
+  </div>`;
+}
+// Every packet filter that differs from its default, except the status tabs and sort (always on screen).
+function pfActiveChips(kind, facets) {
+  const f = S.pf[kind], out = [], add = (keys, text) => out.push({ keys, text });
+  const name = (list, v) => (list.find(([k]) => String(k) === String(v)) || [v, v])[1];
+  if (f.q) add(['q'], `“${f.q}”`);
+  if (f.min_fit && f.max_fit) add(['min_fit', 'max_fit'], `Fit ${f.min_fit}–${f.max_fit}`);
+  else if (f.min_fit) add(['min_fit'], `Fit ≥ ${f.min_fit}`);
+  else if (f.max_fit) add(['max_fit'], `Fit ≤ ${f.max_fit}`);
+  if (f.min_review || f.max_review) add(['min_review', 'max_review'], rangeLabel('Reviewer', f.min_review, f.max_review));
+  if (f.board && f.board !== 'all') add(['board'], f.board);
+  if (f.location && f.location !== 'all') add(['location'], name(locationOptions(facets.locations || []), f.location));
+  if (f.easy_apply === 'only') add(['easy_apply'], 'Easy Apply only');
+  if (f.work_mode && f.work_mode !== 'all') add(['work_mode'], PF_MODES.find(([k]) => k === f.work_mode)?.[1] || f.work_mode);
+  return out;
+}
 function renderPacketFilters(kind, facets) {
-  const f = S.pf[kind];
+  const f = S.pf[kind], counts = facets.status_counts || {}, chips = pfActiveChips(kind, facets);
   const opts = (list, cur) => list.map(([v, t]) => `<option value="${attr(v)}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(t)}</option>`).join('');
-  const sel = (key, list) => `<select class="select" style="margin:0;width:auto" id="pf-${kind}-${key}" data-pf="${kind}" data-pfkey="${key}">${opts(list, f[key])}</select>`;
-  return `<section class="card flush"><div class="toolbar" style="border-bottom:0">
-    <input class="input grow" style="min-width:180px;margin:0" id="pf-${kind}-q" data-pf="${kind}" data-pfkey="q" value="${attr(f.q)}" placeholder="Search title, company or location…">
-    ${sel('min_fit', [[0, 'Any fit'], [50, 'Fit ≥ 50'], [70, 'Fit ≥ 70'], [80, 'Fit ≥ 80']])}
-    ${sel('min_review', [[0, 'Any reviewer score'], [50, 'Reviewer ≥ 50'], [65, 'Reviewer ≥ 65'], [75, 'Reviewer ≥ 75'], [85, 'Reviewer ≥ 85']])}
-    ${sel('board', [['all', 'All boards'], ...facets.boards.map(b => [b, b])])}
-    ${sel('location', locationOptions(facets.locations))}
-    ${'easy_apply' in f ? sel('easy_apply', [['all', 'Any apply method'], ['only', `Easy Apply only (${facets.easy_apply || 0})`]]) : ''}
-    ${sel('status', PF_STATUS[kind])}${sel('sort', PF_SORT[kind])}
-    <span class="small muted none">${facets.total === facets.total_all ? `${facets.total_all} job${facets.total_all === 1 ? '' : 's'}` : `${facets.total} of ${facets.total_all}`}</span>
-    ${btn('Reset', 'pf-reset', { kind }, 'sm', !pfActive(kind))}
-  </div></section>`;
+  const pillSel = (key, list, label, on) => `<select class="select filter-pill ${on ? 'on' : ''}" id="pf-${kind}-${key}" data-pf="${kind}" data-pfkey="${key}" aria-label="${attr(label)}">${opts(list, f[key])}</select>`;
+  const status = f.status || 'all';
+  const shown = facets.total === facets.total_all ? `${facets.total_all} job${facets.total_all === 1 ? '' : 's'}` : `${facets.total} of ${facets.total_all} jobs`;
+  const toggle = (key, text, title, count) => `<label class="filter-toggle ${f[key] === 'only' ? 'on' : ''}" title="${attr(title)}"><input type="checkbox" id="pf-${kind}-${key.replace('_', '-')}" data-pf="${kind}" data-pfkey="${key}" ${f[key] === 'only' ? 'checked' : ''}><span class="filter-toggle-mark" aria-hidden="true">✓</span>${text} <span class="pf-tab-count">${count || 0}</span></label>`;
+  const search = `<input class="input grow filter-search" id="pf-${kind}-q" data-pf="${kind}" data-pfkey="q" value="${attr(f.q)}" placeholder="Search title, company or location…" aria-label="Search jobs">`;
+  const sort = `<select class="select" id="pf-${kind}-sort" data-pf="${kind}" data-pfkey="sort" aria-label="Sort">${opts(PF_SORT[kind], f.sort)}</select>`;
+  // On Approvals a status with nothing in it is hidden (All and the tab you are on always show).
+  const tabList = PF_STATUS[kind].filter(([k]) => kind !== 'approvals' || k === 'all' || k === status || counts[k] === undefined || counts[k] > 0);
+  const tabs = `<div class="pf-status" role="tablist" aria-label="Status">${tabList.map(([k, t]) => `<button type="button" role="tab" class="pf-tab ${status === k ? 'on' : ''}" aria-selected="${status === k}" data-act="pf-status" data-kind="${kind}" data-status="${k}">${esc(k === 'all' ? 'All' : t)}${counts[k] === undefined ? '' : `<span class="pf-tab-count">${counts[k]}</span>`}</button>`).join('')}</div>`;
+  const pills = `${rangePill(kind, 'fit', `pf-${kind}-fit`)}
+      ${rangePill(kind, 'review', `pf-${kind}-review`)}
+      ${facets.boards?.length > 1 || f.board !== 'all' ? pillSel('board', [['all', 'All boards'], ...facets.boards.map(b => [b, b])], 'Board', f.board !== 'all') : ''}
+      ${pillSel('location', locationOptions(facets.locations || [], facets.preferred_locations || []), 'Location', f.location !== 'all')}
+      ${'work_mode' in f && facets.work_modes ? pillSel('work_mode', PF_MODES.map(([k, t]) => [k, k === 'all' ? t : `${t} (${facets.work_modes[k] || 0})`]), 'Work mode', f.work_mode !== 'all') : ''}
+      ${'salary' in f && (facets.with_salary || f.salary === 'only') ? toggle('salary', 'Salary listed', 'Only jobs whose posting states a salary', facets.with_salary) : ''}
+      ${'easy_apply' in f && (facets.easy_apply || f.easy_apply === 'only') ? toggle('easy_apply', 'Easy Apply only', 'Only jobs you can apply to with Easy Apply', facets.easy_apply) : ''}`;
+  const chipRow = chips.length || status !== 'all' ? `<div class="filter-chips" aria-label="Active filters">${chips.map(a => `<span class="chip">${esc(a.text)}<button type="button" aria-label="Remove filter ${attr(a.text)}" data-act="pf-clear" data-kind="${kind}" data-keys="${a.keys.join(',')}">×</button></span>`).join('')}<a href="#" class="xs" data-act="pf-reset" data-kind="${kind}">Clear all</a></div>` : '';
+  if (kind === 'approvals') {
+    // One row: search, status, a Filters popover holding every other filter, and sort. Active filters show as
+    // chips under it only when there are any.
+    const active = chips.filter(c => c.keys[0] !== 'q').length;
+    return `<section class="card flush filterbar packet-filters pf-compact">
+    <div class="pf-bar">${search}${tabs}
+      <div class="pf-pop-anchor"><button type="button" class="btn sm ${active ? 'soft' : ''}" data-act="pf-open" data-kind="${kind}" aria-expanded="${S.pfOpen === kind}" aria-haspopup="true">Filters${active ? ` <span class="pf-tab-count">${active}</span>` : ''} ▾</button>
+        ${S.pfOpen === kind ? `<div class="pf-pop" role="group" aria-label="Filters"><div class="filter-pills">${pills}</div>${rangeEditor(kind)}<div class="row between mt10"><span class="xs muted">${shown}</span><a href="#" class="xs" data-act="pf-open" data-kind="${kind}">Done</a></div></div>` : ''}</div>
+      ${sort}${facets.total === facets.total_all ? '' : `<span class="xs muted none pf-shown">${shown}</span>`}</div>
+    ${chipRow}
+  </section>`;
+  }
+  return `<section class="card flush filterbar packet-filters">
+    <div class="toolbar filter-find">${search}${sort}</div>
+    ${tabs}
+    <div class="filter-pills">
+      ${pills}
+      <span class="grow"></span>
+      <span class="xs muted">${shown}</span>
+    </div>
+    ${rangeEditor(kind)}
+    ${chipRow}
+  </section>`;
 }
 const pfNoMatch = kind => `<section class="card">${empty('No jobs match these filters', `${S.pf[kind].q ? `Nothing matches “${esc(S.pf[kind].q)}” with the current filters. ` : ''}Loosen or reset the filters to see all ${(kind === 'tailor' ? D.tailorFacets : D.approvalFacets).total_all}.`, btn('Reset filters', 'pf-reset', { kind }, 'primary'))}</section>`;
 
@@ -1246,14 +1364,14 @@ function renderTaskStack(tasks = D.tasks || [], all = tasks) {
       ${(t.status === 'failed' || wkStoppedTailor(t)) && !retried(t) && S.screen === 'workers' ? wkSelectBox('tailoring', t.id, t.title) : ''}
       <div class="grow" style="min-width:0"><div class="small b ellipsis">${esc(t.title)} <span class="muted" style="font-weight:400">· ${esc(t.company)}</span></div>
         <div class="xs ${t.status === 'failed' ? '' : 'muted'} ellipsis" style="${t.status === 'failed' ? 'color:var(--bad)' : ''}">${t.mode === 'skip' ? 'Skip tailoring · ' : t.mode === 'review' ? 'Review only · ' : ''}${detail}</div>
-        ${active ? `<div class="row base gap8 mt6"><span class="grow">${bar(t.progress + '%', t.status === 'running' ? '#5b4ae8' : '#c9cbe0')}</span><span class="xs mono muted none" style="width:34px;text-align:right">${t.progress}%</span></div>` : ''}</div>
+        ${active ? `<div class="row base gap8 mt6"><span class="grow">${bar(t.progress + '%', t.status === 'running' ? '#17140f' : '#d4cbb9')}</span><span class="xs mono muted none" style="width:34px;text-align:right">${t.progress}%</span></div>` : ''}</div>
       ${typeof wkLastRun === 'function' ? wkLastRun(t) : ''}${typeof wkModelCells === 'function' ? wkModelCells(t) : ''}${wkTailorActions(t)}${S.screen === 'workers' ? wkRowNudge('tailoring', t.job_id, t.status.toUpperCase()) : ''}${actions}${taskPill(t)}</div>`;
   }).join('');
   return `<section class="card flush">
     <div class="row wrap gap10" style="padding:14px 18px;border-bottom:1px solid var(--line2)">
       <div class="grow" style="min-width:220px"><div class="card-title" style="font-size:16px">${running || queued ? 'Tailoring in the background' : 'Tailoring finished'}</div>
         <div class="card-sub">${parts}${running || queued ? ' · runs on the server, safe to leave this page' : ''}</div>
-        <div class="row base gap8 mt8"><span class="grow">${bar(overall + '%', '#5b4ae8')}</span><span class="xs mono muted none">${finished}/${total}</span></div></div>
+        <div class="row base gap8 mt8"><span class="grow">${bar(overall + '%', '#17140f')}</span><span class="xs mono muted none">${finished}/${total}</span></div></div>
       ${queued ? btn(`Cancel queued (${queued})`, 'tasks-cancel', {}, 'sm') : ''}
       ${done ? btn('Review in Approvals', 'go', { screen: 'approvals' }, 'sm soft') : ''}
     </div>
@@ -1274,7 +1392,7 @@ function renderBulkTailor(queue) {
   const untailored = queue.filter(needsWork);
   const allOn = queue.every(j => S.tailorChecked.has(j.id));
   const allToggle = `<input type="checkbox" data-act="tailor-select" data-which="${allOn ? 'none' : 'all'}" ${allOn ? 'checked' : ''} aria-label="Select all jobs">`;
-  const head = `<div class="lrow caps" style="gap:12px;padding-top:9px;padding-bottom:9px;background:#fafbfe;font-size:10.5px;letter-spacing:.06em">
+  const head = `<div class="lrow caps" style="gap:12px;padding-top:9px;padding-bottom:9px;background:#fdfbf5;font-size:10.5px;letter-spacing:.06em">
       ${allToggle}<span class="none" style="width:26px" title="AI fit score">FIT</span><span class="grow">JOB</span>
       <span class="none" style="width:54px;text-align:right" title="Independent reviewer score of the latest packet">REVIEWER</span>
       <span class="none" style="width:48px;text-align:right" title="Share of the posting's ATS keywords the packet covers">ATS</span>
@@ -1402,63 +1520,381 @@ function renderTailorSingle(queue) {
 }
 
 /* ───────────── approvals ───────────── */
-const reviewNoteRow = n => `<div class="row top-align gap10"><span class="note-dot" style="background:${{ good: '#0f9c86', warn: '#e0a136', bad: '#c22f4e' }[n.tone]}"></span><div class="small ink2 pretty" style="line-height:1.55">${esc(n.text)}</div></div>`;
-// What the reviewer said about this packet, so it can be judged without going back to Tailor. Concerns come first
-// (blocking reasons ahead of gaps): they are what an approval has to weigh.
-function renderApprovalReview(job, r, minScore) {
+const reviewNoteRow = n => `<div class="row top-align gap10"><span class="note-dot" style="background:${{ good: '#8f8778', warn: '#b3aa99', bad: '#70685b' }[n.tone]}"></span><div class="small ink2 pretty" style="line-height:1.55">${esc(n.text)}</div></div>`;
+// A queue row's two scores, labelled: the reviewer's score of the packet (coloured against your minimum) and the
+// job's fit. They are different numbers and read as one if either is unlabelled.
+function approvalRowScores(q, minScore) {
+  const rev = q.reviewer_score;
+  const color = q.status === 'approved' || q.status === 'rejected' || rev == null ? 'var(--faint)'
+    : rev >= minScore ? 'var(--ink)' : 'var(--bad)';
+  const below = rev != null && rev < minScore && q.status !== 'approved' && q.status !== 'rejected';
+  return `<span class="col none" style="align-items:flex-end;line-height:1.2"><span class="appr-qscore ${below ? 'below' : ''}" style="color:${color}" title="Resume review: how well this packet holds up (your minimum is ${minScore})"><span class="xs faint" style="font-weight:500">rev </span>${fitTxt(rev)}</span><span class="xs muted" title="Job fit: how well the job matches you">fit ${fitTxt(q.fit)}</span></span>`;
+}
+const ANSWER_TONE = { verified: 'good', draft: 'warn', other_job: 'warn', confirm: 'warn', unverified: 'warn', needs_input: 'bad' };
+const ANSWER_PILL = { verified: 'verified', draft: 'draft', other_job: 'other job', confirm: 'confirm', unverified: 'unverified', needs_input: 'needs you' };
+// The questions this job's application is known to ask, and the answer each would get. Answers saved for other
+// jobs' questions are never listed here (app.services.approval_review.job_answers).
+function renderJobAnswers(answers) {
+  const items = Array.isArray(answers) ? [] : answers?.items || [];
+  if (!items.length) return `<div class="small muted">This job's application questions aren't known yet. They appear once you paste the form's questions in Job insights, or when an application run reads the form. Answers you saved for other jobs aren't shown here.</div>`;
+  return `<div class="col gap9">${items.map(x => `<div class="box"><div class="small muted">${esc(x.question)}${x.origin === 'predicted' ? ' <span class="xs faint">· likely asked</span>' : ''}</div><div class="row gap8 mt4 top-align"><span class="small ${x.answer ? 'b' : 'muted'} grow clamp3" title="${attr(x.answer || '')}">${esc(x.answer || (x.state === 'confirm' ? 'Saved — you confirm it on the form' : 'No answer yet'))}</span><span title="${attr(x.label)}">${pill(ANSWER_PILL[x.state] || x.state, ANSWER_TONE[x.state] || 'muted')}</span></div>${x.state === 'other_job' || x.state === 'needs_input' ? `<div class="xs mt4" style="color:var(--warn-deep)">${esc(x.label)}</div>` : ''}</div>`).join('')}</div>`;
+}
+function renderJobAnswersSection(answers) {
+  const items = Array.isArray(answers) ? [] : answers?.items || [];
+  if (!items.length) return `<div class="appr-sec appr-slim" data-answers-empty><span class="small muted" title="They appear once you paste the form's questions in Job insights, or when an application run reads the form. Answers you saved for other jobs aren't shown here.">No application questions known yet · paste them in Job insights</span></div>`;
+  return `<div class="appr-sec"><div class="base b mb10">This job's application questions</div>${renderJobAnswers(answers)}</div>`;
+}
+// The status in the queue's own words: a sent-back packet is "sent back" here, as in the tabs.
+const APPR_STATUS = { tailored: ['new', 'muted'], pending_approval: ['sent back', 'muted'], approved: ['approved', 'muted'], rejected: ['rejected', 'muted'] };
+function renderApprovals() {
+  const list = D.approvals; if (!list) return loading();
+  if (!D.approvalFacets.total_all) return renderApprovalsBody(list);
+  return `<div class="stack">${renderPacketFilters('approvals', D.approvalFacets)}${renderApprovalBulkBar(list)}${list.length ? renderApprovalsBody(list) : pfNoMatch('approvals')}${renderApproveUndo()}</div>`;
+}
+// Postings of one role (same company, same title) collapse into one row; "+N" opens the rest. The first is the one
+// with the best reviewer score. Picking a collapsed row picks every posting in it, so one decision covers them all.
+function approvalGroups(list) {
+  const groups = new Map();
+  for (const q of list) {
+    const key = q.duplicate_key || `#${q.id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(q);
+  }
+  return [...groups.values()];
+}
+const groupIds = (list, q) => list.filter(x => x.duplicate_key && x.duplicate_key === q.duplicate_key).map(x => x.id);
+// What a queue row needs for triage without opening it: where, how, pay and when the employer posted it.
+const approvalRowFacts = q => [q.location, APPR_MODE[q.work_mode] || '', q.salary || '', q.posted_ago ? `posted ${q.posted_ago}` : ''].filter(Boolean).join(' · ');
+// A sent-back packet with no revision running says so, so "sent back" is never a silent dead end.
+function approvalRevisionPill(q) {
+  if (q.status !== 'pending_approval' || activeTask(q.id)) return '';
+  const last = (D.tasks || []).filter(t => t.job_id === q.id).sort((a, b) => b.id - a.id)[0];
+  return last?.status === 'failed' ? `<span title="${attr(last.error || '')}">${pill('revision failed', 'bad')}</span>` : '';
+}
+// Rows are shaded grey by reviewer score: the best score gets the darkest shade, fading down the ranking; equal
+// scores share a shade and a row with no score stays unshaded.
+const APPR_SHADE_MAX = 0.13;
+function approvalShades(list) {
+  const scores = [...new Set(list.map(q => q.reviewer_score).filter(v => v != null))].sort((a, b) => b - a);
+  const steps = Math.max(scores.length, 2);
+  return new Map(scores.map((v, i) => [v, +(APPR_SHADE_MAX * (1 - i / steps)).toFixed(3)]));
+}
+function approvalRow(q, list, minScore, { extra = 0, child = false, open = false, shades = null } = {}) {
+  const ids = extra && !open ? groupIds(list, q) : [q.id];
+  const on = ids.every(id => S.approvalPicked.has(id));
+  const line = [q.company, q.age, approvalRowFacts(q)].filter(Boolean).join(' · ');
+  const shade = q.reviewer_score != null ? (shades || approvalShades(list)).get(q.reviewer_score) : null;
+  return `<div class="lrow click appr-row ${q.id === S.approvalJob ? 'sel' : ''} ${child ? 'appr-child' : ''}" data-act="select-approval" data-id="${q.id}"${shade ? ` data-shade="${shade}" style="--shade:${shade}"` : ''}>
+    <span class="appr-check" data-act="approval-check" data-id="${q.id}" data-ids="${ids.join(',')}" role="checkbox" aria-checked="${on}" tabindex="0" aria-label="Select ${attr(q.title)}${ids.length > 1 ? ` and its ${ids.length - 1} other postings` : ''}"><input type="checkbox" tabindex="-1" ${on ? 'checked' : ''} aria-hidden="true"></span>
+    ${starButton(q)}
+    <div class="grow" style="min-width:0"><div class="row gap6" style="min-width:0"><span class="small b appr-title" title="${attr(q.title)}">${esc(q.title)}</span>${extra ? `<button type="button" class="dup-chip" data-act="approval-dup-toggle" data-key="${attr(q.duplicate_key)}" aria-expanded="${open}" title="${open ? 'Hide' : 'Show'} the ${extra} other posting${extra === 1 ? '' : 's'} of this role">${open ? '−' : '+'}${extra}</button>` : ''}</div>
+      <div class="xs muted ellipsis" title="${attr(line)}">${esc(line)}</div>
+      ${q.easy_apply || q.approval_override || activeTask(q.id) || q.posting_closed || approvalRevisionPill(q) ? `<div class="row gap4 wrap mt2">${q.easy_apply ? pill('Easy Apply', 'brand') : ''}${q.approval_override ? pill('waived', 'warn') : ''}${approvalTaskPill(q)}${approvalRevisionPill(q)}${postingClosedPill(q)}</div>` : ''}</div>
+    ${approvalRowScores(q, minScore)}</div>`;
+}
+const RG_TONE = { met: 'good', partial: 'warn', missing: 'bad', unknown: 'muted' };
+// The job's requirements against what the candidate's facts show (the Ranker's assessments).
+function renderRoleGaps(gaps, notShown = []) {
+  if (!gaps?.length && !notShown.length) return '';
+  gaps = gaps || [];
+  const shown = S.roleGapsAll ? gaps : gaps.filter(g => g.status !== 'met').slice(0, 8);
+  const met = gaps.filter(g => g.status === 'met').length;
+  // The reviewer's "the resume doesn't show this" notes lead the list: they are what tailoring could still add.
+  const missing = notShown.length ? `<div class="col gap6 mb8">${notShown.map(t => `<div class="rg-row"><div class="small">${esc(t)}<div class="xs muted mt2">The reviewer says the resume doesn't show this</div></div>${pill('not shown', 'warn')}</div>`).join('')}</div>` : '';
+  if (!gaps.length) return `<div class="mt16"><div class="caps-sm mb8">JOB REQUIREMENTS · ${notShown.length} not shown in the resume</div>${missing}</div>`;
+  return `<div class="mt16"><div class="caps-sm mb8">JOB REQUIREMENTS · ${met} of ${gaps.length} met${notShown.length ? ` · ${notShown.length} not shown in the resume` : ''}</div>${missing}
+    <div class="col gap6">${shown.map(g => `<div class="rg-row"><div class="small"><b>${esc(g.requirement)}</b>${g.level === 'required' ? ' <span class="xs faint">required</span>' : ''}${g.fatal ? ` ${pill('hard requirement', 'bad')}` : ''}
+      ${g.supported ? `<div class="xs muted mt2">Shown: ${esc(g.supported)}</div>` : ''}${g.unsupported ? `<div class="xs muted mt2">Not shown: ${esc(g.unsupported)}</div>` : ''}</div>${pill(g.status, RG_TONE[g.status])}</div>`).join('') || '<div class="small muted">Every requirement the ranker assessed is met.</div>'}</div>
+    ${gaps.length > shown.length || S.roleGapsAll ? `<button type="button" class="linkish xs mt8" data-act="role-gaps-all">${S.roleGapsAll ? 'Show only what is not met' : `Show the ${met} met`}</button>` : ''}</div>`;
+}
+const APPR_MODE = { remote: 'Remote', hybrid: 'Hybrid', onsite: 'On-site' };
+// The role's facts the decision needs, under the title. A place outside your preferred locations is flagged amber.
+function renderApprovalFacts(f, job) {
+  if (!f) return '';
+  const item = (text, warn = false, title = '') => `<span class="fact ${warn ? 'warn' : ''}" ${title ? `title="${attr(title)}"` : ''}>${esc(text)}</span>`;
+  const out = [];
+  const away = f.location_wanted === false && !!f.location;
+  out.push(item(`${f.location || 'Location not listed'}${away ? ' — not a preferred location' : ''}`, away, away ? 'Not one of your preferred locations (Settings)' : ''));
+  out.push(item(f.work_mode_label || 'work mode not stated'));
+  out.push(item(f.salary ? f.salary.text : 'salary not listed', false, f.salary ? 'As the posting states it' : 'The posting does not state a salary'));
+  if (f.seniority) out.push(item(f.seniority));
+  if (f.posted_at) out.push(item(`posted ${toDate(f.posted_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}`));
+  out.push(item(f.route?.label ? (f.route.auto_submit ? `can auto-apply via ${f.route.label}` : `you apply on ${f.route.label}`) : 'no apply link', false, 'Where the application form lives'));
+  const links = job ? `<a class="xs" href="#" data-act="open-job" data-id="${job.id}">Job details</a>${job.url ? `<a class="xs" href="${attr(job.url)}" target="_blank" rel="noopener">Open posting ↗</a>` : ''}` : '';
+  return `<div class="facts">${out.join('')}${links ? `<span class="facts-links">${links}</span>` : ''}</div>`;
+}
+// Fix links on a check: the screen that fixes it, a settings page, or sending the packet back.
+function checkFix(c, job) {
+  const f = c.fix; if (!f) return '';
+  if (f.act) return `<button type="button" class="linkish xs" data-act="${attr(f.act)}" data-id="${job.id}">${esc(f.label)}</button>`;
+  if (f.href) return `<a class="xs" href="${attr(f.href)}">${esc(f.label)}</a>`;
+  return `<a class="xs" href="#" data-act="go" data-screen="${attr(f.screen)}" data-job="${job.id}">${esc(f.label)}</a>`;
+}
+// Blockers (fix before sending) are red, nudges amber, and passed checks fold into one line. Nothing here gates
+// Approve: the person may approve whatever the checks say.
+// The reviewer's findings about the packet itself, split by the check they explain: disputed claims belong to
+// "Claims backed by evidence", every other packet issue to "No invented experience". Each is listed once, under its
+// check; whatever no failing check shows stays in the review section (approvalNoteSplit.rest).
+const CLAIM_RE = /^(Unsupported|Overstated): /;
+function approvalNoteSplit(checks, notes) {
+  const failing = new Set((checks || []).filter(c => c.state !== 'ok').map(c => c.label));
+  const packet = (notes || []).filter(n => n.tone === 'bad').map(n => n.text);
+  const claims = failing.has('Claims backed by evidence') ? packet.filter(t => CLAIM_RE.test(t)) : [];
+  const other = failing.has('No invented experience') ? packet.filter(t => !CLAIM_RE.test(t)) : [];
+  return { claims, other, rest: packet.filter(t => !claims.includes(t) && !other.includes(t)) };
+}
+// The verdict, in one line, then only what fails: blockers (fix before sending) red, nudges amber, each with the
+// link that fixes it. Passed checks fold into one quiet line. Nothing here gates Approve: the person may approve
+// whatever the checks say; the header only makes the fix the primary button while a blocker fails.
+// Collapsibles that stay open across re-renders: the screen re-renders on every poll and task refresh, which would
+// otherwise rebuild each <details> closed. A key names one collapsible of one job; the toggle listener keeps the set.
+const KEEP_OPEN = new Set();
+const keepOpen = key => `data-keep="${attr(key)}"${KEEP_OPEN.has(key) ? ' open' : ''}`;
+function renderApprovalChecks(list, job, notes = []) {
+  const blockers = list.filter(c => c.state !== 'ok' && c.level === 'blocker');
+  const nudges = list.filter(c => c.state !== 'ok' && c.level !== 'blocker');
+  const passed = list.filter(c => c.state === 'ok');
+  const split = approvalNoteSplit(list, notes);
+  const listed = c => c.label === 'Claims backed by evidence' ? split.claims : c.label === 'No invented experience' ? split.other : [];
+  const row = (c, tone) => {
+    const items = listed(c);
+    return `<div class="check-row ${tone}" data-check="${attr(c.label)}"><div class="grow" style="min-width:0"><span class="small"><b class="lbl">${esc(c.label)}</b> <span class="muted">— ${esc(c.detail)}</span></span>${items.length
+      ? `<details class="check-items" ${keepOpen(`check:${job?.id}:${c.label}`)}><summary class="xs">Show ${items.length === 1 ? 'it' : `all ${items.length}`}</summary><ul>${items.map(t => `<li class="small pretty">${esc(t)}</li>`).join('')}</ul></details>` : ''}</div>${checkFix(c, job)}</div>`;
+  };
+  const verdict = blockers.length
+    ? `<span class="verdict bad"><i class="vdot"></i>Fix ${blockers.length === 1 ? '1 thing' : `${blockers.length} things`} before sending</span>`
+    : `<span class="verdict good"><i class="vdot"></i>Ready to send</span>`;
+  const note = nudges.length ? `<span class="verdict-note">${nudges.length} to check</span>` : !blockers.length ? `<span class="verdict-note">all ${list.length} checks pass</span>` : '';
+  return `<div class="appr-sec appr-verdict" data-verdict="${blockers.length ? 'fix' : 'ready'}"><div class="row wrap gap8" style="align-items:baseline">${verdict}${note}</div>
+    ${blockers.length || nudges.length ? `<div class="col gap6 mt8">${blockers.map(c => row(c, 'bad')).join('')}${nudges.map(c => row(c, 'warn')).join('')}</div>` : ''}
+    ${passed.length && (blockers.length || nudges.length) ? `<details class="checks-passed mt8" ${keepOpen(`passed:${job?.id}`)}><summary>${passed.length} check${passed.length === 1 ? '' : 's'} passed</summary><div class="passed-list">${passed.map(c => `<span class="ok-chip" title="${attr(c.detail)}">${esc(c.label)}</span>`).join('')}</div></details>` : ''}</div>`;
+}
+// Sending a packet back: tick what the revision should change (the reviewer's findings) and add your own words.
+// The revision pass is queued at once unless you untick it.
+function renderRevisionPicker(job, r) {
+  const items = (r?.review || []).filter(n => n.tone !== 'good');
+  const picked = fv('revise', 'picked', null) || items.filter(n => n.tone === 'bad').map(n => n.text);
+  const retailor = fv('revise', 'retailor', true);
+  return `<div class="appr-sec" style="background:var(--brand-softer)">
+    <div class="row between wrap gap10 mb10"><div><div class="base b">Send back for revision</div>
+      <div class="xs muted mt4">Tick what the next version should fix. The Tailor still uses only your verified facts.</div></div>
+      <a href="#" class="small" data-act="revise-close">Cancel</a></div>
+    ${items.length ? `<div class="col gap6 mb10">${items.map((n, i) => `<label class="row top-align gap8 small"><input type="checkbox" data-act="revise-pick" data-i="${i}" ${picked.includes(n.text) ? 'checked' : ''}><span class="pretty">${esc(n.text)}</span></label>`).join('')}</div>` : ''}
+    ${inputF('revise', 'note', '', 'placeholder="Anything else to change (optional)" maxlength="400"')}
+    ${(fv('approvalNotes', job.id, D.approval?.notes) || '').trim() ? `<label class="row top-align gap8 small mt8"><input type="checkbox" data-act="revise-notes" ${fv('revise', 'with_notes', false) ? 'checked' : ''}><span>Also send my notes: <span class="muted">${esc(String(fv('approvalNotes', job.id, D.approval?.notes)).slice(0, 160))}</span></span></label>` : ''}
+    <label class="row gap8 small mt10"><input type="checkbox" data-act="revise-retailor" ${retailor ? 'checked' : ''}>Start the revision now (runs in the background)</label>
+    <div class="row gap8 wrap mt10">${btn(label('revise', 'Send back', 'Sending back…'), 'revise', { id: job.id }, 'primary', isBusy('revise'))}</div></div>`;
+}
+const APPR_TABS = [['resume', 'Resume'], ['edits', 'Edits'], ['cover', 'Cover letter']];
+// The packet as it will be sent: the full resume, the edits (accept or revert each here) and the cover letter.
+function renderApprovalPacket(job, r, focus = false) {
+  const tab = S.apprTab || 'resume', approved = job.status === 'approved';
+  let body;
+  if (tab === 'edits') {
+    const edits = r.edits || [];
+    body = edits.length ? `<div class="col gap8">${edits.map(e => `<div class="diff ${e.status}"><div class="row between mb6"><span class="caps">${esc(e.section)}</span>${pill(e.status === 'review' ? 'review this' : e.status, { accepted: 'good', review: 'warn', reverted: 'muted' }[e.status])}</div>
+      <div class="diff-before pretty">${esc(e.before)}</div>${S.apprEditing === e.index ? `<textarea class="textarea" id="appr-edit-text-${e.index}" aria-label="Edited text">${esc(e.after)}</textarea>` : `<div class="diff-after pretty">${esc(e.after)}</div>`}
+      <div class="row wrap gap8 mt8">${e.evidence ? pill('evidence · ' + e.evidence, 'good') : pill('no verified evidence matched', 'warn')}<span class="grow"></span>${S.apprEditing === e.index ? `${btn('Cancel', 'appr-edit-cancel', {}, 'sm')}${btn(label('appr-edit', 'Save edit', 'Saving…'), 'appr-edit-save', { index: e.index, resume: r.id, job: job.id }, 'sm primary', isBusy('appr-edit'))}` : btn('Edit', 'appr-edit-start', { index: e.index }, 'sm')}${S.apprEditing === e.index ? '' : e.status !== 'accepted' ? btn(e.status === 'reverted' ? 'Restore' : 'Accept', 'appr-edit', { index: e.index, resume: r.id, status: 'accepted', job: job.id }, 'sm soft') : ''}${e.status !== 'reverted' ? btn('Revert', 'appr-edit', { index: e.index, resume: r.id, status: 'reverted', job: job.id }, 'sm') : ''}</div></div>`).join('')}</div>`
+      : `<div class="small muted">${r.untailored ? 'This packet uses your master resume unchanged: there are no edits.' : 'No edits recorded for this version.'}</div>`;
+  } else if (tab === 'cover') {
+    body = `${textareaF('cover' + r.id, 'text', r.cover_letter || '', 'style="min-height:220px;font-size:13px" aria-label="Cover letter"')}<div class="row gap8 mt8"><span class="xs muted grow">${r.cover_words} words${approved ? ' · editing withdraws the approval' : ''}</span>${btn(label('cover', 'Save cover letter', 'Saving…'), 'appr-cover-save', { resume: r.id, job: job.id }, 'sm primary', isBusy('cover'))}</div>`;
+  } else {
+    body = focus ? `<div class="doc">${miniMarkdown(r.markdown)}</div>`
+      : `<div class="doc ${S.apprFull ? '' : 'clip'}">${miniMarkdown(r.markdown)}</div><button type="button" class="linkish xs mt6" data-act="appr-full">${S.apprFull ? 'Collapse' : 'Show the whole resume'}</button>`;
+  }
+  return `<div class="appr-sec"><div class="row between wrap gap8 mb10"><div class="tabs under">${APPR_TABS.map(([id, t]) => `<button class="${tab === id ? 'on' : ''}" data-act="appr-tab" data-id="${id}">${t}${id === 'edits' && r.edits?.length ? ` <span class="faint">${r.edits.length}</span>` : ''}</button>`).join('')}</div>
+    <div class="row gap10"><a class="small" href="/api/jobs/${job.id}/resume.pdf" target="_blank" rel="noopener">Open PDF ↗</a><a class="small" href="#" data-act="go" data-screen="tailor" data-job="${job.id}">Edit in Tailor</a></div></div>${body}</div>`;
+}
+// The reviewer's findings: what to fix in the packet, what the reviewer suggests, then how the candidate meets the
+// job's requirements (the Ranker's assessments) and what holds up.
+function renderApprovalReview(job, r, minScore, gaps, checks = []) {
   const unreviewed = r.reviewer_score == null;
   const notes = r.review || [];
-  const concerns = [...notes.filter(n => n.tone === 'bad'), ...notes.filter(n => n.tone === 'warn')];
+  // Packet issues a failing check already lists (claims, invented terms) are not repeated here.
+  const rest = approvalNoteSplit(checks, notes).rest.map(text => ({ tone: 'bad', text }));
+  const suggestions = notes.filter(n => n.tone === 'warn').map(n => n.text);
   const strengths = notes.filter(n => n.tone === 'good');
   const group = (title, items) => items.length ? `<div><div class="caps-sm mb8">${title} · ${items.length}</div><div class="col gap10">${items.map(reviewNoteRow).join('')}</div></div>` : '';
   const body = unreviewed
     ? `<div class="small muted">This packet has not been reviewed, so there are no notes yet. <a href="#" data-act="go" data-screen="tailor" data-job="${job.id}">Send it to review in Tailor</a>.</div>`
     : notes.length
-      ? `<div class="grid-auto" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px">${group('TO WEIGH BEFORE APPROVING', concerns)}${group('WHAT HOLDS UP', strengths)}</div>`
+      ? `<div class="col gap16">${group('OTHER REVIEWER NOTES', rest)}${group('WHAT HOLDS UP', strengths)}</div>`
       : '<div class="small muted">The reviewer left no notes.</div>';
-  return `<div id="approval-review" style="padding:18px 22px;border-bottom:1px solid var(--line2)">
-    <div class="row gap8 mb12">${pill('AI', 'brand')}<span class="base b">Reviewer notes</span>${unreviewed ? '' : `<span class="mono bb base" style="margin-left:auto;color:${r.reviewer_score >= minScore ? 'var(--good)' : 'var(--bad)'}">${fitTxt(r.reviewer_score)} / 100</span>`}</div>
-    ${body}</div>`;
+  return `<div id="approval-review" class="appr-sec">
+    <div class="row gap8 mb12"><span class="base b">How the resume fits this job</span></div>
+    ${unreviewed ? '' : renderScoreWhy(D.approval?.score_why, job?.id)}${renderRoleGaps(gaps, unreviewed ? [] : suggestions)}<div class="mt16">${body}</div></div>`;
 }
-function renderApprovals() {
-  const list = D.approvals; if (!list) return loading();
-  if (!D.approvalFacets.total_all) return renderApprovalsBody(list);
-  return `<div class="stack">${renderPacketFilters('approvals', D.approvalFacets)}${list.length ? renderApprovalsBody(list) : pfNoMatch('approvals')}</div>`;
+// What stands behind the reviewer's score, from its own stored review (nothing recomputed).
+function renderScoreWhy(w, jobId) {
+  if (!w) return '';
+  const facts = [w.recommendation && `recommends ${String(w.recommendation).toLowerCase().replaceAll('_', ' ')}`, w.confidence != null && `${w.confidence}% confident`,
+    `${w.disputed} disputed claim${w.disputed === 1 ? '' : 's'}`, `${w.checks_failed} evidence check${w.checks_failed === 1 ? '' : 's'} failed`].filter(Boolean);
+  return `<details class="mb12" ${keepOpen(`why:${jobId}`)}><summary class="xs" style="cursor:pointer;color:var(--brand-ink)">Why ${fitTxt(w.score)}? ${w.score >= w.minimum ? `clears your minimum of ${w.minimum}` : `${w.minimum - Math.round(w.score)} below your minimum of ${w.minimum}`}</summary>
+    <div class="box mt8 xs">${w.summary ? `<div class="pretty mb6">${esc(w.summary)}</div>` : ''}<div class="muted">${esc(facts.join(' · '))}</div>${w.decision_reasons.length ? `<ul class="mt6" style="padding-left:16px">${w.decision_reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>` : ''}</div></details>`;
+}
+// The next job that still needs a decision after `id`, in the order the queue shows it (a collapsed group shows
+// only its first posting), wrapping round; null when none is left.
+function nextToDecide(id) {
+  const shown = [...document.querySelectorAll('.appr-row')].map(r => Number(r.dataset.id));
+  const order = shown.length ? shown : (D.approvals || []).map(q => q.id);
+  const open = new Set((D.approvals || []).filter(q => q.to_decide && q.id !== id).map(q => q.id));
+  const at = order.indexOf(id);
+  return order.slice(at + 1).find(x => open.has(x)) || order.find(x => open.has(x)) || null;
+}
+async function selectApproval(id) {
+  if (!id) return;
+  if (id !== S.approvalJob) { S.revising = null; S.rejecting = null; S.overriding = null; S.apprFull = false; S.roleGapsAll = false; S.apprEditing = null; }
+  S.approvalJob = id; render();
+  insEnsure(id);
+  D.approval = await api(`/api/approvals/${id}`).catch(() => null);
+  render();
+  document.querySelector(`.appr-row[data-id="${id}"]`)?.scrollIntoView?.({ block: 'nearest' });
+}
+const UNDO_MS = 5000;
+// Send the approval that is counting down. `openKit` opens its apply kit afterwards (the person asked for it).
+function commitApproval(withKit = false) {
+  const p = S.pendingApprove; if (!p) return null;
+  clearTimeout(p.timer); S.pendingApprove = null;
+  return busy('approve', async () => {
+    const out = await api(`/api/jobs/${p.id}/approve`, { method: 'POST', body: { override: p.override, note: p.note } });
+    await load();
+    if (withKit) openKit(p.id);
+    return out;
+  }, out => `${p.title}: ${out?.approval_override ? 'approved below your minimum' : 'approved'}${p.effect === 'auto' ? ' · queued for the guarded submission' : ' · its apply kit is under Approved'}`);
+}
+function renderApproveUndo() {
+  const p = S.pendingApprove; if (!p) return '';
+  return `<div class="undo-bar" role="status"><span class="grow">Approving <b>${esc(p.title)}</b>${p.effect === 'auto' ? ' and queueing the guarded submission' : ''} in a few seconds</span>
+    <button type="button" class="btn sm" data-act="approve-undo">Undo</button><button type="button" class="btn sm good" data-act="approve-now" data-kit="${p.effect === 'auto' ? '' : '1'}">${p.effect === 'auto' ? 'Approve now' : 'Approve now & open kit'}</button></div>`;
+}
+// After a decision, move on to the next job that still needs one, so the queue is worked top to bottom.
+async function advanceApproval(id) {
+  const next = nextToDecide(id);
+  if (next) S.approvalJob = next;
+  S.revising = null; S.rejecting = null; S.apprFull = false;
+  await load();
+}
+const APPR_KEYS = [['J / K', 'Next / previous job'], ['F', 'Full screen on or off'], ['A', 'Approve'], ['R', 'Send back for revision'], ['X', 'Reject'], ['S', 'Star'], ['Space', 'Select the job'], ['?', 'Show or hide these shortcuts']];
+// The queue column. Collapsed, it is a narrow rail with the position and ‹ › (the detail takes the width).
+function renderApprovalQueue(list, minScore) {
+  const fresh = list.filter(x => x.waiting).length;
+  const toDecide = list.filter(x => x.to_decide).length;
+  const at = list.findIndex(q => q.id === S.approvalJob);
+  if (S.apprQueueHidden) {
+    return `<section class="card flush appr-queue appr-rail" aria-label="Queue (collapsed)">
+      <button type="button" class="rail-btn" data-act="appr-queue-toggle" title="Show the queue" aria-label="Show the queue">›</button>
+      <div class="rail-pos" title="${toDecide} to decide">${at + 1}<span>of ${list.length}</span></div>
+      <button type="button" class="rail-btn" data-act="appr-step" data-dir="-1" title="Previous job (K)" aria-label="Previous job">↑</button>
+      <button type="button" class="rail-btn" data-act="appr-step" data-dir="1" title="Next job (J)" aria-label="Next job">↓</button></section>`;
+  }
+  const allOn = list.every(q => S.approvalPicked.has(q.id));
+  const shades = approvalShades(list);
+  const rows = approvalGroups(list).map(group => {
+    const [first, ...rest] = [...group].sort((x, y) => (y.reviewer_score ?? -1) - (x.reviewer_score ?? -1));
+    // The group holding the job on screen stays open, so the selected row is always visible.
+    const open = rest.length > 0 && (S.dupOpen.has(first.duplicate_key) || rest.some(q => q.id === S.approvalJob));
+    return approvalRow(first, list, minScore, { extra: rest.length, open, shades }) + (open ? rest.map(q => approvalRow(q, list, minScore, { child: true, shades })).join('') : '');
+  }).join('');
+  const legend = `rev: the reviewer's score of the packet, marked ↓ when below your minimum (${minScore}). fit: how well the job matches you. Rows are shaded darker the higher the reviewer score.`;
+  return `<section class="card flush c-narrow appr-queue"><div class="card-head row gap8 appr-qhead"><span class="appr-check" data-act="approval-check-all" role="checkbox" aria-checked="${allOn}" tabindex="0" aria-label="Select every job in the queue"><input type="checkbox" tabindex="-1" aria-hidden="true" ${allOn ? 'checked' : ''}></span><span class="small b grow" title="${fresh} new · ${toDecide - fresh} sent back">Queue · ${toDecide} to decide</span>
+      <span class="help-dot" title="${attr(legend)}" tabindex="0" aria-label="${attr(legend)}">?</span><button type="button" class="icon-btn" data-act="appr-keys" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">⌨</button><button type="button" class="icon-btn" data-act="appr-queue-toggle" title="Collapse the queue" aria-label="Collapse the queue">‹</button></div>
+    <div class="appr-scroll">${rows}</div></section>`;
 }
 function renderApprovalsBody(list) {
   if (!list.length) return `<section class="card">${empty('The queue is clear', 'Tailored packets land here for your sign-off.', btn('Go to Tailor', 'go', { screen: 'tailor' }, 'primary'))}</section>`;
-  const a = D.approval;
-  const waiting = list.filter(x => x.waiting).length;
-  const allOn = list.every(q => S.approvalPicked.has(q.id));
-  const queue = `<section class="card flush c-narrow"><div class="card-head row gap10"><input type="checkbox" data-act="approval-check-all" ${allOn ? 'checked' : ''} aria-label="Select every job in the queue"><span class="card-title sm grow">Queue · ${waiting} waiting</span></div>
-    ${renderApprovalBulkBar(list)}
-    ${list.map(q => `<div class="lrow click ${q.id === S.approvalJob ? 'sel' : ''}" data-act="select-approval" data-id="${q.id}"><input type="checkbox" data-act="approval-check" data-id="${q.id}" ${S.approvalPicked.has(q.id) ? 'checked' : ''} aria-label="Select ${attr(q.title)}">${starButton(q)}<div class="grow"><div class="base b ellipsis">${esc(q.title)}</div><div class="xs muted">${esc(q.company)} · ${esc(q.age)}</div></div>${q.easy_apply ? pill('Easy Apply', 'brand') : ''}${q.approval_override ? pill('waived', 'warn') : ''}${approvalTaskPill(q)}${postingClosedPill(q)}<span class="mono bb base" style="color:${q.status === 'approved' ? 'var(--faint)' : (q.reviewer_score || 0) >= 75 ? 'var(--good)' : (q.reviewer_score || 0) >= 65 ? 'var(--warn)' : 'var(--bad)'}">${fitTxt(q.reviewer_score)}</span></div>`).join('')}</section>`;
-  if (!a) return `<div class="split">${queue}<section class="card c-main">${loading()}</section></div>`;
+  const minScore = D.approvalFacets?.min_review_score ?? D.approval?.min_review_score ?? 70;
+  const queue = renderApprovalQueue(list, minScore);
+  const cls = `split appr ${S.apprQueueHidden ? 'no-queue' : ''}`;
+  if (!D.approval) return `<div class="${cls}">${queue}<section class="card c-main">${loading()}</section></div>`;
+  // Full screen holds the one copy of the detail (its fields have ids): the page shows where it went.
+  const detail = S.apprFocus ? `<section class="card c-main appr-detail">${empty('Open in full screen', 'This job is open in full screen.', btn('Back to the page', 'appr-focus-close', {}, ''))}</section>` : renderApprovalDetail(D.approval, list);
+  return `<div class="${cls}">${queue}${detail}</div>`;
+}
+// One job's decision: header (title, scores, actions, facts) and the body. The same markup on the page and in full
+// screen (`focus`), so both behave alike.
+function renderApprovalDetail(a, list, focus = false) {
   const r = a.resume, job = a.job;
   const approved = job.status === 'approved';
   // A packet the reviewer scored below your minimum can still be approved — deliberately, and on the record.
   const below = !!r && r.reviewer_score != null && r.reviewer_score < a.min_review_score;
   const approveAct = below ? 'approve-override-open' : 'approve';
-  return `<div class="split">${queue}
-  <section class="card flush c-main">
-    <div class="row between wrap gap12" style="padding:18px 22px;border-bottom:1px solid var(--line2)"><div><div class="row gap8" style="font-size:17px;font-weight:600">${starButton(job)}<span>${esc(job.title)} · ${esc(job.company)}</span></div><div class="small muted mt4">Fit ${fitTxt(job.fit)} · reviewer ${fitTxt(r?.reviewer_score)} · tailored ${esc(r?.generated || '')} · ${statusPill(job.status)} ${postingClosedPill(job)}${list.find(x => x.id === job.id)?.easy_apply ? ` ${pill('Easy Apply', 'brand')}` : ''}</div></div>
-      <div class="row gap8 wrap">${btn('Job details', 'open-job', { id: job.id })}${job.url ? `<a class="btn" href="${attr(job.url)}" target="_blank" rel="noopener">Open posting ↗</a>` : ''}${btn(label('reject', 'Reject', 'Rejecting…'), 'reject-open', { id: job.id }, 'ghost danger', isBusy('reject'))}${approved ? btn('Open apply kit', 'open-kit', { id: job.id }, 'good') : `${btn(label('revise', 'Needs revision', 'Sending back…'), 'revise', { id: job.id }, '', isBusy('revise'))}${btn(label('approve', below ? 'Approve anyway…' : 'Approve → apply kit', 'Approving…'), approveAct, { id: job.id }, 'good', isBusy('approve') || !r)}`}</div></div>
-    ${pipelineBanner({ ...job, pipeline: a.pipeline }, '12px 22px 0')}
-    ${a.approval?.override ? `<div class="banner warn" style="margin:0 22px;display:block"><b>Approved below your reviewer minimum.</b>${a.approval.note ? ` ${esc(a.approval.note)}` : ''}</div>` : ''}
+  const effect = a.approve_effect || { label: 'Approve → apply kit', detail: '' };
+  // While a blocker fails, its fix is the primary button and Approve steps back to a plain one — still enabled: the
+  // checks never gate the decision, they only decide which button looks like the next step.
+  const blocker = approved || !r ? null : (a.checklist || []).find(c => c.state !== 'ok' && c.level === 'blocker' && c.fix);
+  const fixBtn = !blocker ? '' : blocker.fix.act === 'revise-open' ? ''
+    : blocker.fix.href ? `<a class="btn sm primary" href="${attr(blocker.fix.href)}" data-appr-fix>${esc(blocker.fix.label)}</a>`
+    : `<button type="button" class="btn sm primary" data-act="go" data-screen="${attr(blocker.fix.screen)}" data-job="${job.id}" data-appr-fix>${esc(blocker.fix.label)}</button>`;
+  const decide = approved ? btn('Open apply kit', 'open-kit', { id: job.id }, 'sm good')
+    : `<span title="${attr(effect.detail)}">${btn(label('approve', below ? 'Approve anyway…' : effect.label, 'Approving…'), approveAct, { id: job.id }, blocker || below ? 'sm' : 'sm good', isBusy('approve') || !r)}</span>`;
+  const keys = S.apprKeys ? `<div class="appr-sec" style="background:var(--soft)"><div class="row between mb8"><span class="small b">Keyboard shortcuts</span><a href="#" class="small" data-act="appr-keys">Close</a></div><div class="grid-auto" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:6px">${APPR_KEYS.map(([k, t]) => `<div class="xs"><span class="kbd">${esc(k)}</span> ${esc(t)}</div>`).join('')}</div></div>` : '';
+  const score = (name, value, tone, title) => `<span class="appr-stat ${tone || ''}" title="${attr(title)}"><span class="k">${name}</span> <b>${fitTxt(value)}</b>${tone === 'bad' ? `<span class="under">below ${a.min_review_score}</span>` : ''}</span>`;
+  const revTone = r?.reviewer_score != null && r.reviewer_score < a.min_review_score ? 'bad' : '';
+  const hasNotes = (fv('approvalNotes', job.id, a.notes) || '').trim();
+  return `<section class="card flush c-main appr-detail ${focus ? 'focus' : ''}"><div class="appr-head">
+    <div class="row between gap10 appr-head-row"><div class="row gap8" style="min-width:0;flex:1 1 320px">${starButton(job)}<span class="appr-h-title ellipsis" title="${attr(`${job.title} · ${job.company}`)}">${esc(job.title)} <span class="muted">· ${esc(job.company)}</span></span>${APPR_STATUS[job.status] ? pill(APPR_STATUS[job.status][0], APPR_STATUS[job.status][1]) : statusPill(job.status)}${postingClosedPill(job)}</div>
+      <div class="row gap6 wrap end">${score('Job fit', job.fit, '', 'How well the job matches you (the Ranker)')}${score('Resume review', r?.reviewer_score, revTone, `How well this packet holds up (the Reviewer) · your minimum is ${a.min_review_score}`)}<span class="appr-stat-sep" aria-hidden="true"></span><span class="xs faint">tailored ${esc(r?.generated || '')}</span></div></div>
+    <div class="row between gap8 wrap mt8 appr-head-row2">${renderApprovalFacts(a.facts, job)}
+      <div class="row gap6 wrap end appr-actions">${focus ? '' : `<button type="button" class="icon-btn lg" data-act="appr-focus" title="Open full screen (F)" aria-label="Open full screen">⤢</button>`}<button type="button" class="icon-btn lg ${hasNotes ? 'on' : ''}" data-act="appr-notes" data-id="${job.id}" title="${hasNotes ? 'Your notes (you have some)' : 'Notes for yourself'}" aria-label="Notes">✎${hasNotes ? '<span class="dot" aria-hidden="true"></span>' : ''}</button>${btn(label('reject', 'Reject', 'Rejecting…'), 'reject-open', { id: job.id }, 'sm quiet', isBusy('reject'))}${approved ? '' : btn('Send back', 'revise-open', { id: job.id }, blocker?.fix.act === 'revise-open' ? 'sm primary' : 'sm', isBusy('revise') || !r)}${decide}${fixBtn}</div></div>
+    ${a.stale ? `<div class="banner ${a.stale.kind === 'closed' ? 'bad' : 'warn'} mt8" style="display:block"><b>${a.stale.kind === 'closed' ? 'Posting closed.' : 'Old posting.'}</b> ${esc(a.stale.text)}</div>` : ''}
+    ${S.apprNotes === job.id ? `<div class="mt8"><textarea class="textarea" id="approval-notes" data-act-blur="save-notes" data-id="${job.id}" placeholder="Notes for yourself. Saved when you click away; Send back offers them to the revision.">${esc(fv('approvalNotes', job.id, a.notes))}</textarea></div>` : ''}</div>
+    <div class="appr-body">
+    ${keys}
+    ${pipelineBanner({ ...job, pipeline: a.pipeline }, '14px 18px 0', { actionCls: 'sm' })}
+    ${a.approval?.override ? `<div class="banner warn" style="margin:12px 18px 0;display:block"><b>Approved below your reviewer minimum.</b>${a.approval.note ? ` ${esc(a.approval.note)}` : ''}</div>` : ''}
     ${S.rejecting === job.id ? renderRejectPicker(job, a) : ''}
+    ${S.revising === job.id ? renderRevisionPicker(job, r) : ''}
     ${S.overriding === job.id ? renderApprovalOverride(job, a, r) : ''}
-    ${renderInsightsCard(job.id)}
-    ${r ? `<div style="padding:18px 22px;border-bottom:1px solid var(--line2)"><div class="base b mb12">Pre-submit checklist</div>
-      <div class="grid-auto" style="grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px">${a.checklist.map(c => `<div class="check-item ${c.state}"><span class="mark">${c.state === 'ok' ? '✓' : '!'}</span><div><div class="small b lbl">${esc(c.label)}</div><div class="xs muted mt4">${esc(c.detail)}</div></div></div>`).join('')}</div></div>
-    ${renderApprovalReview(job, r, a.min_review_score)}
-    <div class="grid-auto" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0">
-      <div style="padding:18px 22px;border-right:1px solid var(--line2)"><div class="row between mb10"><div class="base b">Tailored resume</div><a class="small" href="#" data-act="go" data-screen="tailor" data-job="${job.id}">Edit in Tailor</a></div><div class="doc clip">${miniMarkdown(r.markdown)}</div></div>
-      <div style="padding:18px 22px"><div class="base b mb10">ATS answers to reuse</div>
-        <div class="col gap9">${a.answers.length ? a.answers.map(x => `<div class="box"><div class="small muted">${esc(x.question)}</div><div class="row gap8 mt4"><span class="small b grow">${esc(x.answer || 'Awaiting answer')}</span>${pill(x.sensitive ? 'confirm' : x.verified ? 'verified' : 'unverified', x.sensitive || !x.verified ? 'warn' : 'good')}</div></div>`).join('') : '<div class="small muted">No saved answers. Add them in the Knowledge bank.</div>'}</div>
-        <textarea class="textarea mt12" id="approval-notes" data-act-blur="save-notes" data-id="${job.id}" placeholder="Notes for yourself — saved when you click away">${esc(fv('approvalNotes', job.id, a.notes))}</textarea></div></div>` : empty('No packet', 'This job has no tailored resume.')}
-  </section></div>`;
+    ${r ? `${renderApprovalChecks(a.checklist || [], job, r.review)}
+    <div class="appr-cols"><div class="appr-col">${renderApprovalPacket(job, r, focus)}</div>
+    <div class="appr-col">${renderApprovalReview(job, r, a.min_review_score, a.role_gaps, a.checklist || [])}
+    ${renderJobAnswersSection(a.answers)}
+    ${renderInsightsCard(job.id)}</div></div>` : empty('No packet', 'This job has no tailored resume.')}
+  </div></section>`;
 }
-// Packets that can be made again (Retailor) or reviewed again (Re-review): not decided yet, and not already being
+// Full screen: the same detail over the whole window, with the queue position and ‹ › on top. Decisions move on to
+// the next job here too, so the whole queue can be worked without leaving it.
+function renderApprovalFocus() {
+  if (!S.apprFocus || S.screen !== 'approvals') return '';
+  const list = D.approvals || [], a = D.approval;
+  const at = list.findIndex(q => q.id === S.approvalJob);
+  return `<div class="overlay appr-focus-wrap"><div class="appr-focus" role="dialog" aria-modal="true" aria-label="Approval, full screen">
+    <div class="appr-focus-bar"><button type="button" class="btn sm ghost" data-act="appr-step" data-dir="-1" title="Previous job (K)">‹ Previous</button>
+      <span class="small muted">${at + 1} of ${list.length} · ${list.filter(x => x.to_decide).length} to decide</span>
+      <button type="button" class="btn sm ghost" data-act="appr-step" data-dir="1" title="Next job (J)">Next ›</button><span class="grow"></span>
+      <button type="button" class="btn sm" data-act="appr-focus-close" title="Back to the page (Esc)">Exit full screen ⤡</button></div>
+    ${a ? renderApprovalDetail(a, list, true) : `<div style="padding:40px">${loading()}</div>`}</div></div>`;
+}
+// Acting on several picked jobs, across the full width above the queue. An action that applies to none of them is
+// hidden, not greyed out; each button says how many it acts on and, where some are left out, why.
+function renderApprovalBulkBar(list) {
+  const picked = list.filter(q => S.approvalPicked.has(q.id));
+  if (!picked.length) return '';
+  const n = approvalBulkCounts(picked), working = isBusy('bulkApproval');
+  const links = picked.filter(q => postingUrl(q.url)).length;
+  const left = (count, why) => count < picked.length ? ` · ${picked.length - count} ${why}` : '';
+  const approveWhy = left(n.approve, 'skipped: approved, unreviewed or below your minimum');
+  const head = `<section class="card flush appr-bulk"><div class="row wrap gap8" style="padding:10px 18px">
+    <span class="small b">${picked.length} selected</span><a href="#" class="small" data-act="approval-check-none">Clear</a><span class="grow"></span>
+    ${links ? `<span title="${attr(links < picked.length ? `${picked.length - links} selected job${picked.length - links === 1 ? ' has' : 's have'} no posting link` : 'Open each selected posting in a new tab')}">${btn(`Open ${links} posting${links === 1 ? '' : 's'} ↗`, 'bulk-open-postings', {}, 'sm ghost')}</span>` : ''}
+    ${n.review ? `<span title="Run the Reviewer again on each packet's current version. Nothing is rewritten.">${btn(label('bulkRereview', `Re-review ${n.review}`, 'Queueing…'), 'bulk-rereview', {}, 'sm', working || isBusy('bulkRereview'))}</span>` : ''}
+    ${n.retailor ? `<span title="Tailor again from each packet's last review, then review the new version. In the background: you can leave this page.">${btn(label('bulkRetailor', `Re-tailor ${n.retailor}`, 'Queueing…'), 'bulk-retailor', {}, 'sm', working || isBusy('bulkRetailor'))}</span>` : ''}
+    ${n.revise ? `<span title="Sends them back and starts a revision for each${attr(left(n.revise, 'already sent back'))}">${btn(label('bulkApproval', `Send back ${n.revise}`, 'Working…'), 'bulk-approval', { action: 'revise' }, 'sm', working)}</span>` : ''}
+    ${btn(`Reject ${picked.length}…`, 'bulk-reject-open', {}, 'sm danger-outline', working || S.bulkRejecting)}
+    ${n.approve ? `<span title="${attr(`Approves packets that cleared your reviewer minimum${approveWhy}. To waive the minimum, approve that packet on its own.`)}">${btn(label('bulkApproval', `Approve ${n.approve}`, 'Working…'), 'bulk-approval', { action: 'approve' }, 'sm good', working)}</span>` : ''}
+    </div>${n.approve < picked.length ? `<div class="xs muted" style="padding:0 18px 10px">${n.approve ? `Approve acts on ${n.approve} of ${picked.length}${approveWhy}.` : 'None of these can be approved in bulk: they are approved, unreviewed or below your minimum.'}</div>` : ''}`;
+  if (!S.bulkRejecting) return head + '</section>';
+  const reasons = D.approval?.rejection_reasons || [];
+  const chosen = fv('bulkReject', 'reason', '');
+  return head + `<div style="padding:12px 18px;border-top:1px solid var(--line2);background:var(--warn-soft)">
+    <div class="row between gap10 mb8"><div class="small b">Reject ${picked.length} job${picked.length === 1 ? '' : 's'}?</div><a href="#" class="small" data-act="bulk-reject-close">Cancel</a></div>
+    <div class="xs muted mb8">They leave the approval queue and your pipeline. Tailored resumes are kept, and nothing is sent to anyone.</div>
+    <div class="row gap6 wrap mb8">${reasons.map(x => `<button type="button" class="btn sm ${chosen === x.id ? 'soft' : ''}" data-act="bulk-reject-reason" data-id="${attr(x.id)}">${chosen === x.id ? '✓ ' : ''}${esc(x.label)}</button>`).join('')}</div>
+    ${inputF('bulkReject', 'notes', '', 'placeholder="Anything worth remembering (optional)" maxlength="2000"')}
+    <div class="row gap8 wrap mt10">${btn(label('bulkApproval', `Reject ${picked.length}${chosen ? ' with this reason' : ''}`, 'Rejecting…'), 'bulk-approval', { action: 'reject' }, 'danger-solid sm', working)}</div></div></section>`;
+}
+
+// Packets that can be made again (Re-tailor) or reviewed again (Re-review): not decided yet, and not already being
 // worked on. The server checks the same and skips the rest with a reason (app.services.tailor_tasks.enqueue).
 const approvalRedoable = picked => picked.filter(q => ['tailored', 'pending_approval'].includes(q.status) && !activeTask(q.id));
 // Acting on several queued jobs at once. Each button counts only the picked jobs it applies to; the server
@@ -1476,12 +1912,12 @@ function approvalBulkCounts(picked) {
 // A retailoring or re-review running in the background for this packet.
 function approvalTaskPill(q) {
   const task = activeTask(q.id);
-  return task ? pill(task.mode === 'review' ? 're-reviewing' : 'retailoring', 'brand') : '';
+  return task ? pill(task.mode === 'review' ? 're-reviewing' : 're-tailoring', 'brand') : '';
 }
 // The daily posting check found this posting closed; the job stays because you approved it.
 const postingClosedPill = job => job.posting_closed ? `<span title="${attr(`The posting was found closed ${job.posting_closed.ago || ''}. Kept because you approved it.`)}">${pill('posting closed', 'bad')}</span>` : '';
 // A star marks a job to come back to. It is a bookmark only: it changes no workflow state.
-const starButton = job => `<button type="button" class="star-btn ${job.starred ? 'on' : ''}" data-act="approval-star" data-id="${job.id}" aria-pressed="${job.starred ? 'true' : 'false'}" aria-label="${job.starred ? 'Unstar' : 'Star'} ${attr(job.title)}" title="${job.starred ? 'Starred — click to unstar' : 'Star this job'}">${job.starred ? '★' : '☆'}</button>`;
+const starButton = job => `<button type="button" class="star-btn ${job.starred ? 'on' : ''}" data-act="approval-star" data-id="${job.id}" aria-pressed="${job.starred ? 'true' : 'false'}" aria-label="${job.starred ? 'Unstar' : 'Star'} ${attr(job.title)}" title="${job.starred ? 'Starred: pinned to the top of the queue. Click to unpin.' : 'Star to pin this job to the top of the queue (a bookmark only)'}">${job.starred ? '★' : '☆'}</button>`;
 // Only web links are opened in a new tab; a posting URL comes from a job board and is not trusted.
 function postingUrl(url) { return /^https?:\/\//i.test(url || '') ? url : ''; }
 // One tab per picked posting. window.open runs inside the click itself, before any await, or the browser
@@ -1508,30 +1944,6 @@ function bulkApprovalMsg(out) {
   const n = out.done.length, skipped = out.skipped.length;
   const first = skipped ? ` · ${skipped} skipped (${out.skipped[0].title ? `${out.skipped[0].title}: ` : ''}${out.skipped[0].reason}${skipped > 1 ? ', …' : ''})` : '';
   return `${BULK_APPROVAL_DONE[out.action]} ${n} job${n === 1 ? '' : 's'}${first}`;
-}
-function renderApprovalBulkBar(list) {
-  const picked = list.filter(q => S.approvalPicked.has(q.id));
-  if (!picked.length) return '';
-  const n = approvalBulkCounts(picked), working = isBusy('bulkApproval');
-  const links = picked.filter(q => postingUrl(q.url)).length;
-  const head = `<div class="row wrap gap8" style="padding:10px 18px;border-bottom:1px solid var(--line2);background:var(--brand-softer)">
-    <span class="small b grow">${picked.length} selected</span>
-    <span title="${attr(links < picked.length ? `${picked.length - links} selected job${picked.length - links === 1 ? ' has' : 's have'} no posting link` : 'Open each selected posting in a new tab')}">${btn(`Open postings${links ? ` ${links}` : ''} ↗`, 'bulk-open-postings', {}, 'sm', !links)}</span>
-    ${btn('Reject…', 'bulk-reject-open', {}, 'sm ghost danger', working || S.bulkRejecting)}
-    ${btn(label('bulkApproval', `Needs revision${n.revise ? ` ${n.revise}` : ''}`, 'Working…'), 'bulk-approval', { action: 'revise' }, 'sm', working || !n.revise)}
-    <span title="Tailor again from each packet's last review, then review the new version. In the background: you can leave this page.">${btn(label('bulkRetailor', `Retailor${n.retailor ? ` ${n.retailor}` : ''}`, 'Queueing…'), 'bulk-retailor', {}, 'sm', working || isBusy('bulkRetailor') || !n.retailor)}</span>
-    <span title="Run the Reviewer again on each packet's current version. Nothing is rewritten.">${btn(label('bulkRereview', `Re-review${n.review ? ` ${n.review}` : ''}`, 'Queueing…'), 'bulk-rereview', {}, 'sm', working || isBusy('bulkRereview') || !n.review)}</span>
-    <span title="Approves packets that cleared your reviewer minimum. To waive the minimum, approve that packet on its own.">${btn(label('bulkApproval', `Approve${n.approve ? ` ${n.approve}` : ''}`, 'Working…'), 'bulk-approval', { action: 'approve' }, 'sm good', working || !n.approve)}</span>
-    <a href="#" class="small" data-act="approval-check-none">Clear</a></div>`;
-  if (!S.bulkRejecting) return head;
-  const reasons = D.approval?.rejection_reasons || [];
-  const chosen = fv('bulkReject', 'reason', '');
-  return head + `<div style="padding:12px 18px;border-bottom:1px solid var(--line2);background:var(--warn-soft)">
-    <div class="row between gap10 mb8"><div class="small b">Reject ${picked.length} job${picked.length === 1 ? '' : 's'}?</div><a href="#" class="small" data-act="bulk-reject-close">Cancel</a></div>
-    <div class="xs muted mb8">They leave the approval queue and your pipeline. Tailored resumes are kept, and nothing is sent to anyone.</div>
-    <div class="row gap6 wrap mb8">${reasons.map(x => `<button type="button" class="btn sm ${chosen === x.id ? 'soft' : ''}" data-act="bulk-reject-reason" data-id="${attr(x.id)}">${chosen === x.id ? '✓ ' : ''}${esc(x.label)}</button>`).join('')}</div>
-    ${inputF('bulkReject', 'notes', '', 'placeholder="Anything worth remembering (optional)" maxlength="2000"')}
-    <div class="row gap8 wrap mt10">${btn(label('bulkApproval', `Reject ${picked.length}${chosen ? ' with this reason' : ''}`, 'Rejecting…'), 'bulk-approval', { action: 'reject' }, 'danger-solid sm', working)}</div></div>`;
 }
 // Approving a packet the reviewer scored below your minimum. The minimum can be waived for one packet; the
 // review itself cannot be skipped, so a packet nobody scored is not offered this.
@@ -1570,7 +1982,7 @@ function renderBoardReview() {
       <div class="small muted mt4">${r.jobs.length} matching of ${r.total} open roles${open.length < r.jobs.length ? ` · ${r.jobs.length - open.length} already in your pipeline` : ''}. Untick any you don't want.</div></div>
       ${btn('Close', 'board-review-close', {}, 'none')}</div>
     <div class="row gap8" style="padding:10px 24px">${btn('Select all', 'board-review-all', {}, 'ghost sm')}${btn('Select none', 'board-review-none', {}, 'ghost sm')}</div>
-    <div style="max-height:52vh;overflow:auto;border-top:1px solid var(--line2)">${r.jobs.length ? r.jobs.map(j => `<label class="row gap10" style="padding:10px 24px;border-bottom:1px solid #f8f9fd;${j.in_pipeline ? 'opacity:.5' : 'cursor:pointer'}">
+    <div style="max-height:52vh;overflow:auto;border-top:1px solid var(--line2)">${r.jobs.length ? r.jobs.map(j => `<label class="row gap10" style="padding:10px 24px;border-bottom:1px solid #fcf9f2;${j.in_pipeline ? 'opacity:.5' : 'cursor:pointer'}">
       <input type="checkbox" data-act="toggle-board-job" data-ref="${attr(j.source_ref)}" ${r.selected.has(j.source_ref) ? 'checked' : ''} ${j.in_pipeline ? 'disabled' : ''}>
       <div class="grow"><div class="small b">${esc(j.title)}</div><div class="tiny muted">${esc([j.team, j.location].filter(Boolean).join(' · ')) || '—'}${j.in_pipeline ? ' · already added' : ''}</div></div>
       ${j.url ? `<a class="tiny" href="${attr(j.url)}" target="_blank" rel="noopener">Posting ↗</a>` : ''}</label>`).join('') : '<div class="small muted" style="padding:20px 24px">No roles match these filters.</div>'}</div>
@@ -1591,7 +2003,7 @@ function renderKit() {
         <div class="caps mb10">1 · TAKE THESE</div><div class="col gap9">${k.files.map(f => `<div class="box row gap12"><div class="avatar" style="width:32px;height:32px;border-radius:8px;font-size:10px;background:var(--soft);color:var(--muted)">${f.kind}</div><div class="grow"><div class="small b ellipsis">${esc(f.name)}</div><div class="xs muted">${esc(f.meta)}</div></div><a class="btn sm soft" href="${attr(f.href)}" download="${attr(f.name)}">Download</a></div>`).join('')}</div>
         <div class="caps" style="margin:20px 0 11px">2 · PASTE THESE</div><div class="col gap8">${k.answers.length ? k.answers.map(x => `<div class="box row gap10"><div class="grow"><div class="xs muted">${esc(x.question)}</div><div class="small b mt4">${esc(x.answer)}</div></div>${btn('Copy', 'copy-answer', { id: x.id, text: x.answer }, 'ghost sm none')}</div>`).join('') : '<div class="small muted">No verified answers yet — anything you type into their form can be saved to the Knowledge bank afterwards.</div>'}</div>
       </div>
-      <div style="padding:20px 24px;background:#fbfbfe">
+      <div style="padding:20px 24px;background:#fefbf5">
         <div class="caps mb10">3 · SUBMIT ON THEIR SITE</div>
         ${k.status === 'applied' ? '' : renderKitClaim(k)}
         ${job.url ? `<a class="btn primary block lg" style="border-radius:11px;padding:14px" href="${attr(job.url)}" target="_blank" rel="noopener">Open ${esc(job.company)} application ↗</a>` : `<div class="banner warn">No posting URL was captured for this job.</div>`}
@@ -1686,7 +2098,7 @@ function renderKitQuestions(k) {
   };
   return `<div class="mt10"><div class="small b">${left ? `${left} of ${qs.length} question${qs.length === 1 ? '' : 's'} to answer` : 'All answered: it continues on the next pass'}</div>
     <div class="xs muted mt4 pretty">The form asks these and nothing verified answers them yet. What you save here goes to the Knowledge bank as a verified answer, and is reused for the same question on other applications.</div>
-    ${qs.map(q => `<div class="box mt8" style="padding:10px;border-radius:10px"><div class="small pretty">${esc(q.question)}${q.sensitive ? ` ${pill('Sensitive · confirmed per application', 'bad')}` : ''}</div>
+    ${qs.map(q => `<div class="box mt8" style="padding:10px;border-radius:10px"><div class="small pretty">${esc(q.question)}${q.sensitive ? ` ${pill('Sensitive · confirmed per application', 'bad')}` : ''}</div>${q.note ? `<div class="xs mt4" style="color:var(--warn-deep)">${esc(q.note)}</div>` : ''}
       ${q.answered ? `<div class="row gap8 mt6"><span class="small b pretty grow">${esc(q.answer)}</span>${pill('Saved', 'good')}</div>`
         : `<div class="mt6">${field(q)}</div>${btn(label(`kitq-${q.id}`, 'Save answer', 'Saving…'), 'kit-answer', { qid: q.id }, 'sm mt6', isBusy(`kitq-${q.id}`))}`}</div>`).join('')}
     ${btn('Open these in the Knowledge bank', 'kit-open-questions', { ids: qs.map(q => q.id).join(',') }, 'sm ghost mt8')}</div>`;
@@ -1797,7 +2209,7 @@ async function trackerArchivePreview() {
 }
 
 // A soft colour per company, so the same employer reads the same everywhere on the board.
-const AVATAR_TONES = [['#eeecff', '#3a2bb5'], ['#e3f6f2', '#0f7a68'], ['#fff3e0', '#9a5a00'], ['#fdeef1', '#a8263f'], ['#e8f1fd', '#1f5fa8'], ['#f1ecfb', '#6b3fa8']];
+const AVATAR_TONES = [['#f3ede1', '#17140f'], ['#f7f1e7', '#726a5d'], ['#f8f4eb', '#70685b'], ['#f6f1e7', '#5c5549'], ['#f5f0e4', '#625b4f'], ['#f4eee1', '#595247']];
 function companyAvatar(name, cls = '') {
   const text = String(name || '?').trim();
   let h = 0; for (const ch of text) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -1828,12 +2240,12 @@ function renderTracker() {
   if (!apps.length) return `<div class="stack">${head}${toolbar}<section class="card">${empty('No applications match', 'Try another location or clear the filters.', btn('Reset filters', 'tracker-reset-filters', {}, 'primary'))}</section></div>`;
   if (S.trackerView === 'timeline') {
     const events = apps.flatMap(a => a.timeline.map(e => ({ ...e, app: a }))).sort((x, y) => y.at.localeCompare(x.at));
-    return `<div class="stack">${head}${toolbar}<section class="card">${events.map(e => `<div class="tl"><div class="tl-rail"><span class="d" style="background:${KIND_DOT[e.kind] || '#c6cad8'}"></span><span class="l"></span></div><div style="padding-bottom:16px" class="grow row top-align gap10">${companyAvatar(e.app.company, 'sm')}<div class="grow"><div class="small b">${esc(e.app.company)} · ${esc(e.title)}</div><div class="xs muted mt4">${fmtDateTime(e.at)}${e.detail && e.kind !== 'stage' ? ' · ' + esc(e.detail) : ''}</div></div></div>${btn('Open', 'select-app', { id: e.app.id, board: 1 }, 'sm none')}</div>`).join('')}</section></div>`;
+    return `<div class="stack">${head}${toolbar}<section class="card">${events.map(e => `<div class="tl"><div class="tl-rail"><span class="d" style="background:${KIND_DOT[e.kind] || '#d2c9b7'}"></span><span class="l"></span></div><div style="padding-bottom:16px" class="grow row top-align gap10">${companyAvatar(e.app.company, 'sm')}<div class="grow"><div class="small b">${esc(e.app.company)} · ${esc(e.title)}</div><div class="xs muted mt4">${fmtDateTime(e.at)}${e.detail && e.kind !== 'stage' ? ' · ' + esc(e.detail) : ''}</div></div></div>${btn('Open', 'select-app', { id: e.app.id, board: 1 }, 'sm none')}</div>`).join('')}</section></div>`;
   }
   // The panel only ever shows a card the board shows (folded columns included), so its actions never act on an
   // application the filters hid. A link to one hidden application reveals it first (revealTrackerApp).
   const sel = apps.find(a => a.id === S.selApp) || apps.find(a => !stageFolded(a.stage) && !a.archived) || apps[0];
-  const selStage = t.stages.find(s => s.id === sel.stage) || { label: sel.stage, dot: '#c6cad8' };
+  const selStage = t.stages.find(s => s.id === sel.stage) || { label: sel.stage, dot: '#d2c9b7' };
   const column = st => {
     const cards = apps.filter(a => a.stage === st.id);
     if (stageFolded(st.id)) return `<div class="kcol folded" data-drop-stage="${st.id}" data-act="tracker-fold" data-id="${st.id}" title="${attr(`Show ${st.label}`)}" role="button" aria-expanded="false">
@@ -1859,7 +2271,7 @@ function renderTracker() {
       <div class="row wrap gap6 grow">${t.stages.map(st => `<button class="tr-move ${st.id === sel.stage ? 'on' : ''}" data-act="move-stage" data-app="${sel.id}" data-stage="${st.id}" ${st.id === sel.stage ? 'aria-current="true"' : ''}><span class="dot" style="background:${st.dot}"></span>${esc(st.label)}</button>`).join('')}</div><span class="xs muted none drag-hint">or drag the card between columns</span></div>
     <div class="split gap18">
       <div style="flex:1 1 320px;min-width:0"><div class="caps mb12">HISTORY</div>
-        <div class="col">${sel.timeline.map(e => `<div class="tl"><div class="tl-rail"><span class="d" style="background:${KIND_DOT[e.kind] || '#c6cad8'}"></span><span class="l"></span></div><div style="padding-bottom:16px"><div class="small b">${esc(e.title)}</div><div class="xs muted mt4 pretty">${eventTime(e)}${e.detail && e.kind !== 'stage' ? ' · ' + esc(e.detail) : ''}</div>${eventContact(e)}</div></div>`).join('')}</div>
+        <div class="col">${sel.timeline.map(e => `<div class="tl"><div class="tl-rail"><span class="d" style="background:${KIND_DOT[e.kind] || '#d2c9b7'}"></span><span class="l"></span></div><div style="padding-bottom:16px"><div class="small b">${esc(e.title)}</div><div class="xs muted mt4 pretty">${eventTime(e)}${e.detail && e.kind !== 'stage' ? ' · ' + esc(e.detail) : ''}</div>${eventContact(e)}</div></div>`).join('')}</div>
         ${renderEmailActivity(sel)}
         <div class="logbox"><select class="select" style="width:auto;padding:6px 8px" id="log-kind">${['note', 'call', 'email', 'referral'].map(k => `<option value="${k}">${k[0].toUpperCase() + k.slice(1)}</option>`).join('')}</select>
           <input class="input bare grow" id="log-text" placeholder="Log something — call, email, referral…" data-enter="log-event" data-app="${sel.id}">${btn(label('log', 'Add', 'Adding…'), 'log-event', { app: sel.id }, 'sm', isBusy('log'))}</div>
@@ -1869,7 +2281,7 @@ function renderTracker() {
         ${renderRecruiters(sel)}
         <div class="box" style="padding:13px"><div class="caps mb8">SUBMITTED</div>
           <div class="small ink2" style="line-height:1.5">${sel.resume_id ? `<a href="#" data-act="go" data-screen="tailor" data-job="${sel.job_id}">${esc(sel.docs)}</a>` : esc(sel.docs)}</div>${sel.notes ? `<div class="xs muted mt8 pretty">${esc(sel.notes)}</div>` : ''}</div>
-        <div class="box" style="padding:13px;border-color:#e2ddff;background:var(--brand-softer)"><div class="row gap6 mb8">${pill('AI', 'brand')}<span class="xs b" style="color:var(--brand-ink)">Follow-up draft</span></div>
+        <div class="box" style="padding:13px;border-color:#e8e0d0;background:var(--brand-softer)"><div class="row gap6 mb8">${pill('AI', 'brand')}<span class="xs b" style="color:var(--brand-ink)">Follow-up draft</span></div>
           ${sel.inbox_reply ? '<div class="xs mb8" style="color:var(--good)">The employer already replied (Email activity), so a follow-up is probably unnecessary.</div>' : ''}${sel.draft_status === 'sent' ? '<div class="xs mb8 muted">Sent: this is the follow-up that went out.</div>' : ''}
           <div class="small ink2 pretty" style="line-height:1.55;white-space:pre-wrap">${esc(sel.draft || 'No draft yet. Generate one — nothing is ever sent for you.')}</div>
           <div class="row gap8 mt10 wrap">${sel.draft ? btn('Review &amp; copy', 'copy-draft', { app: sel.id }, 'sm primary') : ''}${followupButtons(sel)}${btn(label('nudge' + sel.id, sel.draft ? 'Regenerate' : 'Draft follow-up', 'Drafting…'), 'draft-nudge', { app: sel.id, stay: 1 }, 'sm' + (sel.draft ? '' : ' primary'), isBusy('nudge' + sel.id))}</div></div>
@@ -1947,7 +2359,7 @@ function renderScheduleForm(sel) {
     <div class="row gap8 wrap">${field('contact_email', 'type="email" placeholder="Email" style="margin:0;flex:1 1 160px"')}${field('contact_phone', 'type="tel" placeholder="Phone" style="margin:0;flex:1 1 140px"')}</div></div>
     <div class="row gap8 mt10">${btn('Cancel', 'schedule-cancel', {}, 'sm')}${btn(label('schedule', 'Save', 'Saving…'), 'schedule-save', { app: sel.id }, 'sm primary', isBusy('schedule'))}</div></div>`;
 }
-const KIND_DOT = { applied: '#5b4ae8', stage: '#0f9c86', note: '#c6cad8', call: '#0f9c86', email: '#a79bf0', referral: '#a79bf0', interview: '#e0a136', followup: '#a79bf0' };
+const KIND_DOT = { applied: '#17140f', stage: '#8f8778', note: '#d2c9b7', call: '#8f8778', email: '#8c826f', referral: '#8c826f', interview: '#b3aa99', followup: '#8c826f' };
 
 /* ───────────── job modal + palette ───────────── */
 // A job you turned down says so wherever it turns up again, with the reason when you gave one.
@@ -1956,16 +2368,25 @@ const rejectionBanner = j => !j.rejection ? ''
 
 // Where a job is held in the workflow (ranker.pipeline_status) and the one action that puts it back. Approval is
 // refused while `approval_blocked`, so the banner says so where the person would try to approve.
-const pipelineBanner = (j, margin = '0 24px') => {
+// The action is the banner's own button, except on the job modal, where it is the header's primary button
+// (`withAction: false`) so the modal never offers two competing primary actions.
+const pipelineAction = (j, cls = 'sm primary') => {
+  const p = j?.pipeline;
+  return p?.action === 'rank'
+    ? btn(label('pipeline' + j.id, p.action_label, 'Queueing…'), 'pipeline-rank', { id: j.id }, cls, isBusy('pipeline' + j.id))
+    : p?.action === 'description' ? btn(p.action_label, 'open-job', { id: j.id }, cls) : '';
+};
+// The states in which a job is put away rather than moving: the stepper and header say so.
+const PIPELINE_HELD = { ARCHIVED: 'Archived', SKIPPED: 'Out of ranking', FAILED: 'Failed' };
+const pipelineBanner = (j, margin = '0 24px', { withAction = true, actionCls = 'sm primary' } = {}) => {
   const p = j?.pipeline;
   if (!p) return '';
-  const when = p.since ? ` · ${esc(fmtDay(p.since))}` : '';
-  const action = p.action === 'rank'
-    ? btn(label('pipeline' + j.id, p.action_label, 'Queueing…'), 'pipeline-rank', { id: j.id }, 'sm primary', isBusy('pipeline' + j.id))
-    : p.action === 'description' ? btn(p.action_label, 'open-job', { id: j.id }, 'sm primary') : '';
+  const when = p.since ? `<span class="faint"> · ${esc(fmtDay(p.since))}</span>` : '';
+  const reason = p.reason ? (p.reason.length > 160 ? p.reason.slice(0, 160) + '…' : p.reason) : '';
+  // The reason leads: it is what the person needs to judge the hold. The policy explanation follows, smaller.
   return `<div class="banner warn" data-pipeline="${attr(p.state)}" style="margin:${margin};display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap">
-    <div class="grow" style="min-width:220px"><b>${esc(p.title)}</b>${when}${p.approval_blocked ? ' · <span class="b">approval is on hold</span>' : ''}
-      <div class="small mt4">${esc(p.message)}</div>${p.reason ? `<div class="xs muted mt4" title="${attr(p.reason)}">Last step: ${esc(p.reason.length > 160 ? p.reason.slice(0, 160) + '…' : p.reason)}</div>` : ''}</div>${action}</div>`;
+    <div class="grow" style="min-width:220px"><b>${esc(p.title)}</b>${reason ? ` — <span class="b" data-pipeline-reason title="${attr(p.reason)}">${esc(reason)}</span>` : ''}${when}${p.approval_blocked ? ' · <span class="b">approval is on hold</span>' : ''}
+      <div class="xs mt4" style="color:var(--warn-deep)">${esc(p.message)}</div></div>${withAction ? pipelineAction(j, actionCls) : ''}</div>`;
 };
 
 // The resume a job is ranked and tailored with (Job.resume_id / resume_choice): auto = the best-tagged resume
@@ -2107,15 +2528,70 @@ function renderDescriptionEditor(j) {
       ${j.needs_description ? '' : btn('Cancel', 'cancel-job-description', { id: j.id }, 'sm')}</div></div>`;
 }
 
+// The facts a person weighs first, under the title (workspace.job_facts). Unknown stays "not listed", never a guess.
+const WORK_MODE_LABEL = { remote: 'Remote', hybrid: 'Hybrid', onsite: 'On-site' };
+const factChip = (text, tone, title = '', data = '') => `<span class="pill ${tone}" title="${attr(title || text)}" ${data}><span class="pt">${esc(text)}</span></span>`;
+function jobFacts(j) {
+  const f = j.facts;
+  if (!f) return '';
+  const r = f.route;
+  const chips = [
+    f.work_mode ? factChip(WORK_MODE_LABEL[f.work_mode] || f.work_mode, 'plain') : factChip('Work mode not listed', 'muted', 'The posting does not say remote, hybrid or on-site'),
+    f.salary?.text ? factChip(f.salary.text, 'plain', 'Salary stated in the posting') : factChip('Salary not listed', 'muted', 'The posting states no salary'),
+    r ? factChip(r.who_applies === 'claude' ? `Auto-apply · ${r.label}` : `You apply${r.label ? ' · ' + r.label : ''}`, r.who_applies === 'claude' ? 'good' : 'muted', r.reason, `data-job-route="${attr(r.who_applies)}"`) : '',
+    f.visa_sponsorship === false ? factChip('No visa sponsorship', 'warn', 'The parsed posting says it does not sponsor visas')
+      : f.visa_sponsorship === true ? factChip('Visa sponsorship offered', 'good', 'The parsed posting says it sponsors visas') : '',
+    j.posting_closed ? factChip('Posting closed', 'bad', `The listing check found it closed ${j.posting_closed.ago}`) : '',
+  ];
+  return `<div class="row gap6 wrap mt8" data-job-facts>${chips.join('')}</div>`;
+}
+// Ranking sub-scores (0–100) that pull the fit down but are not skill gaps, so evidence cannot close them. Display
+// only: the ranking policy, not this list, decides. Visa comes from the parsed posting, never from the model's prose.
+const FIT_RISK_SCORES = [['location_match_score', 'Location & work authorization'], ['seniority_match_score', 'Seniority'], ['domain_match_score', 'Domain']];
+const FIT_RISK_BELOW = 60;
+function fitRisks(j) {
+  const fa = j.fit_analysis || {};
+  const out = FIT_RISK_SCORES.filter(([key]) => typeof fa[key] === 'number' && fa[key] < FIT_RISK_BELOW)
+    .map(([key, text]) => ({ label: text, detail: `scored ${Math.round(fa[key])} of 100` }));
+  if (j.facts?.visa_sponsorship === false) out.push({ label: 'No visa sponsorship', detail: 'the posting says it does not sponsor' });
+  return out;
+}
+// The AI domain check (domain_classifier.kept_reason) is a different question from fit — "is this in your field?" —
+// so it sits in the Fit card, labelled, rather than as loose text that reads as if it contradicts an archive.
+function domainCheckRow(j) {
+  const m = /^AI check(?: \(([^)]*)\))?: ([\s\S]*)$/.exec(j.domain_reason || '');
+  if (!m) return '';
+  const verdict = m[1] === 'matches' ? 'In your target field' : m[1] ? 'Unclear, kept for ranking' : 'Checked';
+  return `<details class="fit-domain mt12" data-domain-check ${keepOpen(`domain:${j.id}`)}><summary class="small"><span class="muted">Domain check</span> · <b>${esc(verdict)}</b></summary><div class="xs muted mt4 pretty">${esc(m[2])}</div><div class="xs faint mt4">Separate from the fit score: it decides whether the job is in your field, not how well you fit it.</div></details>`;
+}
+const fitStat = (text, n, data) => `<div class="fit-stat" data-fit-stat="${data}"><div class="mono bb">${n}</div><div class="xs muted">${text}</div></div>`;
+// The modal's one primary action. A job held by the workflow (archived by ranking, taken out of it) gets its way back
+// first, with tailoring as the deliberate override, so the header never says "Tailor" while the banner says "archived".
+function jobPrimaryAction(j) {
+  if (['approved', 'applied'].includes(j.status)) return btn('Open apply kit', 'modal-kit', { id: j.id }, 'primary');
+  if (j.resume_id) return btn('Open packet', 'modal-tailor', { id: j.id }, 'primary');
+  if (j.needs_description) return `<span title="Ranking and tailoring need the job description">${btn('Add description', 'edit-job-description', { id: j.id }, 'primary')}</span>`;
+  if (j.pipeline?.action === 'rank') return pipelineAction(j, 'primary') + (j.fit != null
+    ? `<span title="Tailoring it, and approving the packet yourself, overrules the hold">${btn('Tailor anyway', 'modal-tailor', { id: j.id })}</span>` : '');
+  if (needsParse(j)) return parseBtn(j, 'primary');
+  if (j.fit == null) return `<span title="Tailoring works from the ranking: rank this job first">${btn(label('rank' + j.id, 'Rank first', 'Queueing…'), 'rank-job', { id: j.id }, 'primary', isBusy('rank' + j.id))}</span>`;
+  return btn('Tailor resume', 'modal-tailor', { id: j.id }, 'primary');
+}
+const headerTakesPipelineAction = j => !['approved', 'applied'].includes(j.status) && !j.resume_id && !j.needs_description && j.pipeline?.action === 'rank';
+
 function renderJobModal() {
   const j = D.jobModal;
   if (!j || j.id !== S.jobOpen) return `<div class="overlay" data-act="overlay-close"><div class="modal" style="padding:40px">${loading()}</div></div>`;
   const hereIdx = j.wizard.findIndex(w => !w.done);
+  const held = j.pipeline ? PIPELINE_HELD[j.pipeline.state] : null;
+  const risks = fitRisks(j);
+  const gapCount = new Set([...j.gaps, ...j.missing].map(g => String(g).trim().toLowerCase()).filter(Boolean)).size;
+  const confidence = Math.round((j.fit_analysis.confidence || 0) * 100);
   const actionable = ['discovered', 'shortlisted', 'maybe', 'archived', 'dismissed'].includes(j.status);
   let tab = '';
   if (S.jobTab === 'description' && (j.needs_description || S.descEdit === j.id)) tab = renderDescriptionEditor(j);
   else if (S.jobTab === 'description') tab = `<div class="desc" style="font-size:13.5px;line-height:1.7;padding:20px 22px">${recoveryStrip(j) ? `<div class="mb12">${recoveryStrip(j)}</div>` : ''}${paragraphs(j.description, [...j.matches, ...j.keywords], [...j.gaps, ...j.missing])}
-      <div class="row gap12 wrap xs faint" style="margin-top:20px;padding-top:16px;border-top:1px solid var(--line2)"><span class="row gap6"><span style="width:9px;height:9px;border-radius:3px;background:#9fe0d2"></span>matched to your evidence</span><span class="row gap6"><span style="width:9px;height:9px;border-radius:3px;background:#ffd79a"></span>gap — needs a real answer</span><span>source: ${esc(j.board)}${j.search_run_id ? ` · pulled in run #${j.search_run_id}` : ''}</span>${descBadge(j.description_state, true)}${btn('Edit description', 'edit-job-description', { id: j.id }, 'sm ghost')}</div></div>`;
+      <div class="row gap12 wrap xs faint" style="margin-top:20px;padding-top:16px;border-top:1px solid var(--line2)"><span class="row gap6"><span style="width:9px;height:9px;border-radius:3px;background:#dbd2c1"></span>matched to your evidence</span><span class="row gap6"><span style="width:9px;height:9px;border-radius:3px;background:#e4dccb"></span>gap — needs a real answer</span><span>source: ${esc(j.board)}${j.search_run_id ? ` · pulled in run #${j.search_run_id}` : ''}</span>${descBadge(j.description_state, true)}${btn('Edit description', 'edit-job-description', { id: j.id }, 'sm ghost')}</div></div>`;
   else if (S.jobTab === 'requirements') tab = `<div style="padding:20px 22px" class="col gap14">${fitSummary(j)}${j.fit_analysis.must_have_missing?.length ? `<div class="box bad"><div class="xs b mb4" style="color:var(--bad)">MUST-HAVES MISSING</div><div class="small">${esc(j.fit_analysis.must_have_missing.join(' · '))}</div></div>` : ''}<div><div class="caps mb8">KEYWORDS</div><div class="row wrap gap6">${j.keywords.map(k => pill(k, 'plain', 'lg')).join('') || '<span class="small muted">Rank this job to extract keywords.</span>'}</div></div></div>`;
   else if (S.jobTab === 'structured') tab = renderJobStructured(j);
   else if (S.jobTab === 'insights') tab = renderJobInsights(j.id);
@@ -2124,19 +2600,15 @@ function renderJobModal() {
     <div class="modal-head"><div class="row top-align gap16 wrap"><div class="avatar lg">${esc(initials(j.company))}</div>
       <div style="flex:1 1 240px;min-width:0">${S.titleEdit === j.id
         ? `<div class="job-title-edit">${inputF('jobtitle', j.id, j.title, 'aria-label="Job title" maxlength="300"')}${btn(label('titlesave' + j.id, 'Save', 'Saving…'), 'save-job-title', { id: j.id }, 'primary sm', isBusy('titlesave' + j.id))}${btn('Cancel', 'cancel-job-title', { id: j.id }, 'sm')}</div>`
-        : `<div class="job-title"><span>${esc(j.title)}</span><button type="button" class="job-title-btn" data-act="edit-job-title" data-id="${j.id}" aria-label="Edit job title" title="Edit job title">✎</button></div>`}<div class="muted mt4" style="font-size:13.5px">${esc(j.company)}${j.location ? ' · ' + esc(j.location) : ''} · ${esc(j.board)} · ${postedTxt(j) ? `<span class="ink2">${esc(postedTxt(j))}</span>` : '<span class="faint" title="The job board did not give a posting date">posting date not listed</span>'} · found ${esc(j.posted)}</div></div>
-      <div class="row gap8 wrap"><div class="scorebox sm"><div class="n">${fitTxt(j.fit)}</div><div class="l">FIT</div></div>
+        : `<div class="job-title"><span>${esc(j.title)}</span><button type="button" class="job-title-btn" data-act="edit-job-title" data-id="${j.id}" aria-label="Edit job title" title="Edit job title">✎</button></div>`}<div class="muted mt4" style="font-size:13.5px">${esc(j.company)}${j.location ? ' · ' + esc(j.location) : ''} · ${esc(j.board)} · ${postedTxt(j) ? `<span class="ink2">${esc(postedTxt(j))}</span>` : '<span class="faint" title="The job board did not give a posting date">posting date not listed</span>'} · found ${esc(j.posted)}</div>${jobFacts(j)}</div>
+      <div class="row gap8 wrap">${held ? `<span data-job-held>${pill(held, 'warn')}</span>` : ''}<div class="scorebox sm"><div class="n">${fitTxt(j.fit)}</div><div class="l">FIT</div></div>
         ${j.url ? `<a class="btn" href="${attr(j.url)}" target="_blank" rel="noopener">Open posting ↗</a>` : ''}
-        ${['approved', 'applied'].includes(j.status) ? btn('Open apply kit', 'modal-kit', { id: j.id }, 'primary')
-          : j.resume_id ? btn('Open packet', 'modal-tailor', { id: j.id }, 'primary')
-          : j.needs_description ? `<span title="Ranking and tailoring need the job description">${btn('Add description', 'edit-job-description', { id: j.id }, 'primary')}</span>`
-          : needsParse(j) ? parseBtn(j, 'primary')
-          : j.fit == null ? `<span title="Tailoring works from the ranking: rank this job first">${btn(label('rank' + j.id, 'Rank first', 'Queueing…'), 'rank-job', { id: j.id }, 'primary', isBusy('rank' + j.id))}</span>`
-          : btn('Tailor resume', 'modal-tailor', { id: j.id }, 'primary')}${btn('Close', 'close-job')}</div></div>
-      <div class="wizard">${j.wizard.map((w, i) => `<div class="${w.done ? 'done' : i === hereIdx ? 'here' : ''}"><div class="row gap6"><span class="m">${w.done ? '✓' : i + 1}</span><span class="small b" style="color:${w.done ? 'var(--ink)' : i === hereIdx ? 'var(--brand-ink)' : 'var(--faint)'}">${w.label}</span></div><div class="xs muted mt4">${esc(i === hereIdx && !w.done ? 'next step' : w.meta)}</div></div>`).join('')}</div></div>
+        ${jobPrimaryAction(j)}${btn('Close', 'close-job')}</div></div>
+      <div class="wizard">${j.wizard.map((w, i) => { const here = i === hereIdx && !w.done; return `<div class="${w.done ? 'done' : here ? (held ? 'held' : 'here') : ''}" data-step="${attr(w.label)}"><div class="row gap6"><span class="m">${w.done ? '✓' : i + 1}</span><span class="small b" style="color:${w.done ? 'var(--ink)' : here ? (held ? 'var(--warn-deep)' : 'var(--brand-ink)') : 'var(--faint)'}">${w.label}</span></div><div class="xs muted mt4">${esc(here ? (held ? `on hold · ${held.toLowerCase()}` : 'next step') : w.meta)}</div></div>`; }).join('')}</div></div>
     ${rejectionBanner(j)}
-    ${pipelineBanner(j)}
-    ${j.domain_match === 'NOT_MATCHING' ? `<div class="banner warn" style="margin:0 24px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow"><b>Hidden: not matching.</b> ${esc(j.domain_reason || 'Outside your domain')} — not ranked further.</span>${btn(label('keep' + j.id, 'Keep this job', 'Keeping…'), 'domain-keep', { id: j.id }, 'sm soft', isBusy('keep' + j.id))}</div>` : domainCheckNote(j)}
+    ${pipelineBanner(j, '0 24px', { withAction: !headerTakesPipelineAction(j) })}
+    ${j.domain_match === 'NOT_MATCHING' ? `<div class="banner warn" style="margin:0 24px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><span class="grow"><b>Hidden: not matching.</b> ${esc(j.domain_reason || 'Outside your domain')} — not ranked further.</span>${btn(label('keep' + j.id, 'Keep this job', 'Keeping…'), 'domain-keep', { id: j.id }, 'sm soft', isBusy('keep' + j.id))}</div>`
+      : (j.domain_reason || '').startsWith('AI check') || !domainCheckNote(j) ? '' : `<div style="margin:0 24px">${domainCheckNote(j)}</div>`}
     <div class="split gap16" style="padding:18px 24px 24px">
       <section class="card flush" style="flex:1 1 420px;min-width:0"><div class="tabs under">${[['description', 'Description'], ['structured', 'Structured JD'], ['requirements', 'Requirements map'], ['insights', 'Insights'], ['notes', 'Notes']].map(([id, t]) => `<button class="${S.jobTab === id ? 'on' : ''}" data-act="job-tab" data-id="${id}">${t}</button>`).join('')}</div>${tab}</section>
       <div class="col gap14" style="flex:1 1 280px;min-width:0">
@@ -2145,14 +2617,14 @@ function renderJobModal() {
           ${j.fit == null && j.needs_description ? '<div class="small muted">Not ranked: add the job description first — a score from a title alone would mean nothing.</div>'
           : j.fit == null && needsParse(j) ? `<div class="small muted mb12">Not ranked yet: ranking waits for the description to be parsed.</div>${parseBtn(j, 'soft')}`
           : j.fit == null ? `<div class="small muted mb12">Not ranked yet.</div>${btn(label('rank' + j.id, 'Rank this job', 'Queueing…'), 'rank-job', { id: j.id }, 'soft', isBusy('rank' + j.id))}` : `
-          <div class="row base gap8 mb14"><span class="mono bb" style="font-size:34px;color:var(--brand-ink);line-height:1">${fitTxt(j.fit)}</span><span class="small muted">${j.rank_pct != null ? `top ${j.rank_pct}% of your ranked jobs` : ''}</span></div>
-          <div class="col gap10"><div><div class="row between small mb4"><span class="muted">Strong matches</span><span class="mono b">${j.matches.length}</span></div>${bar(Math.min(100, j.matches.length * 15) + '%', '#5b4ae8')}</div>
-            <div><div class="row between small mb4"><span class="muted">Gaps flagged</span><span class="mono b">${j.gaps.length + j.missing.length}</span></div>${bar(Math.min(100, (j.gaps.length + j.missing.length) * 20) + '%', '#e0a136')}</div>
-            <div><div class="row between small mb4"><span class="muted">Model confidence</span><span class="mono b">${Math.round((j.fit_analysis.confidence || 0) * 100)}</span></div>${bar(Math.round((j.fit_analysis.confidence || 0) * 100) + '%', '#a79bf0')}</div></div>
-          ${j.summary ? `<div class="small ink2 mt12 pretty">${esc(j.summary)}</div>` : ''}`}</section>
+          <div class="row base gap8 mb14"><span class="mono bb" style="font-size:34px;color:var(--brand-ink);line-height:1">${fitTxt(j.fit)}</span><span class="small muted" data-fit-rank>${j.rank ? `#${j.rank.position} of ${j.rank.of} ranked jobs` : ''}</span></div>
+          <div class="fit-stats">${fitStat('Strong matches', j.matches.length, 'matches')}${fitStat('Partial', (j.fit_analysis.partial_matches || []).length, 'partial')}${fitStat('Skill gaps', gapCount, 'gaps')}</div>
+          <div class="mt12" title="How sure the ranking model is of its own score. Below your minimum confidence, ranking archives the job."><div class="row between small mb4"><span class="muted">Ranking confidence</span><span class="mono b">${confidence}%</span></div>${bar(confidence + '%', '#8c826f')}</div>
+          ${risks.length ? `<div class="box warn mt12" data-fit-risks><div class="xs b mb4" style="color:var(--warn-deep)">FIT RISKS</div>${risks.map(r => `<div class="small" style="color:var(--warn-deep)"><b>${esc(r.label)}</b> — ${esc(r.detail)}</div>`).join('')}</div>` : ''}
+          ${j.summary ? `<div class="small ink2 mt12 pretty">${esc(j.summary)}</div>` : ''}`}${domainCheckRow(j)}</section>
         <section class="card pad18"><div class="card-title sm mb12">Close the gaps</div><div class="col gap10">${j.gap_notes.length ? j.gap_notes.map(g => g.partial
           ? `<div class="box"><div class="small b">${esc(g.gap)}</div><div class="small muted mt4" style="line-height:1.5">Partial: ${esc(g.partial)}</div></div>`
-          : `<div class="box warn"><div class="small b" style="color:var(--warn-deep)">${esc(g.gap)}</div><div class="small mt4" style="color:var(--warn-deep);line-height:1.5">No verified evidence. Add a claim or leave it out — tailoring never invents experience.</div>${btn('Add evidence', 'add-evidence-for', { gap: g.gap }, 'sm mt8')}</div>`).join('') : '<div class="small muted">No gaps flagged.</div>'}</div></section>
+          : `<div class="box warn"><div class="small b" style="color:var(--warn-deep)">${esc(g.gap)}</div><div class="small mt4" style="color:var(--warn-deep);line-height:1.5">No verified evidence. Add a claim or leave it out — tailoring never invents experience.</div>${btn('Add evidence', 'add-evidence-for', { gap: g.gap }, 'sm mt8')}</div>`).join('') : `<div class="small muted">${risks.length ? 'No skill gaps. The fit risks above are not skill gaps, so evidence cannot close them.' : 'No skill gaps flagged.'}</div>`}</div></section>
         <section class="card pad18"><div class="card-title sm mb10">Move this job</div><div class="row gap6 wrap">${actionable
           ? `${btn('Shortlist', 'modal-triage', { id: j.id, action: 'shortlist' }, 'sm soft')}${btn('Maybe later', 'modal-triage', { id: j.id, action: 'maybe' }, 'sm')}${['archived', 'dismissed'].includes(j.status) ? `<span title="Back to Discovery as a new job">${btn('Restore', 'modal-triage', { id: j.id, action: 'restore' }, 'sm')}</span>` : `<span title="Put it away without dismissing it: it leaves the queue and is not ranked, and the domain filter learns nothing from it">${btn('Archive', 'modal-triage', { id: j.id, action: 'archive' }, 'sm')}</span>`}${j.status === 'dismissed' ? '' : btn('Dismiss', 'modal-triage', { id: j.id, action: 'dismiss' }, 'sm danger')}`
           : `<span class="small muted">This job is ${esc(statusText(j.status))} — manage it from ${j.status === 'applied' ? 'the Tracker' : ['tailored', 'needs_retailor'].includes(j.status) ? 'Tailor' : 'Approvals'}.</span>`}</div></section>
@@ -2167,14 +2639,14 @@ function renderPalette() {
     <div style="padding:10px 0 12px;max-height:55vh;overflow:auto">
       ${q ? `<div class="row between" style="padding:8px 18px"><span class="caps-sm faint">JOBS</span><span class="tiny faint">${S.paletteTotal ?? 0} match</span></div>${S.paletteJobs.map(j => item('↳', `${j.company} — ${j.title}`, `fit ${fitTxt(j.fit)} · ${j.location || j.board}`, 'palette-job', { id: j.id })).join('') || '<div class="small muted" style="padding:6px 18px">No jobs match.</div>'}` : ''}
       <div class="caps-sm faint" style="padding:8px 18px">JUMP TO</div>
-      ${item('O', 'Overview', 'pipeline health', 'palette-go', { screen: 'overview' })}${item('T', 'Today · run sheet', `${c.today ?? 0} actions`, 'palette-go', { screen: 'today', variant: 'run' })}${item('D', 'Discovery · triage queue', `${c.discovery ?? 0} new`, 'palette-go', { screen: 'discovery', mode: 'triage' })}${item('A', 'Approvals', `${c.approvals ?? 0} waiting`, 'palette-go', { screen: 'approvals' })}${item('R', 'Tracker', `${c.tracker ?? 0} live`, 'palette-go', { screen: 'tracker' })}
+      ${item('O', 'Overview', 'pipeline health', 'palette-go', { screen: 'overview' })}${item('T', 'Today · run sheet', `${c.today ?? 0} actions`, 'palette-go', { screen: 'today', variant: 'run' })}${item('D', 'Discovery · triage queue', `${c.discovery ?? 0} new`, 'palette-go', { screen: 'discovery', mode: 'triage' })}${item('A', 'Approvals', `${c.approvals ?? 0} to decide`, 'palette-go', { screen: 'approvals' })}${item('R', 'Tracker', `${c.tracker ?? 0} live`, 'palette-go', { screen: 'tracker' })}
       <div class="caps-sm faint" style="padding:14px 18px 8px;border-top:1px solid var(--line3);margin-top:6px">ACTIONS</div>
       ${item('N', 'Run the saved search now', 'the setup you last opened', 'palette-run')}${item('K', 'Open the apply kit for the latest approved packet', '', 'palette-kit')}${item('F', 'Work the follow-ups that are due', `${D.today?.followups?.length ?? ''}`, 'palette-go', { screen: 'today' })}${item('+', 'Add a job from a URL', 'manual', 'palette-go', { screen: 'discovery', mode: 'setup' })}
-    </div><div class="xs muted" style="padding:10px 18px;border-top:1px solid var(--line2);background:#fbfbfe">Search every job in the pipeline, jump between screens, or fire an action without leaving the keyboard.</div></div></div>`;
+    </div><div class="xs muted" style="padding:10px 18px;border-top:1px solid var(--line2);background:#fefbf5">Search every job in the pipeline, jump between screens, or fire an action without leaving the keyboard.</div></div></div>`;
 }
 
 /* ───────────── render ───────────── */
-const RENDER = { overview: renderOverview, today: renderToday, discovery: renderDiscovery, tailor: renderTailor, approvals: renderApprovals, tracker: renderTracker, orchestration: renderOrchestration, workers: renderWorkers, monitoring: renderMonitoring, knowledge: renderKnowledge, settings: renderSettings };
+const RENDER = { overview: renderOverview, today: renderToday, discovery: renderDiscovery, tailor: renderTailor, approvals: renderApprovals, tracker: renderTracker, orchestration: renderOrchestration, workers: renderWorkers, monitoring: renderMonitoring, knowledge: renderKnowledge, settings: renderSettings, outreach: () => renderOutreach() };
 // Re-rendering replaces the markup, so every scrolled box (a modal, a list, a textarea) would snap back to the top
 // on each refresh, and the field being typed in would lose its focus and caret; polls re-render every few seconds.
 // render() keeps them: each scrolled element, and the focused one, is found again by where it sits under its nearest
@@ -2218,11 +2690,11 @@ function keptView() {
     if ('defaultValue' in active && active.value !== active.defaultValue && active.type !== 'file' && !consumedFields.has(active)) field.value = [active.defaultValue, active.value];
     try { if (typeof active.selectionStart === 'number') field.range = [active.selectionStart, active.selectionEnd, active.selectionDirection]; } catch { /* not a text field */ }
   }
-  return { scrolled, field, hash: location.hash, page: [window.scrollX, window.scrollY] };
+  return { scrolled, field, hash: hashParts().path, page: [window.scrollX, window.scrollY] };
 }
 function restoreView(kept) {
   const keyed = new Map([...document.querySelectorAll('[data-scroll-key]')].map(el => [el.dataset.scrollKey, el]));
-  const sameScreen = kept.hash === location.hash;
+  const sameScreen = kept.hash === hashParts().path;
   const find = path => (path && (sameScreen || !path.loose) ? findPath(path, keyed) : null);
   const el = find(kept.field.path);
   // A button found by position may now be another job's: only an element with its own id, or a field, gets focus back.
@@ -2241,17 +2713,36 @@ function restoreView(kept) {
 }
 function render() {
   const kept = keptView();
+  setHash();
   $('#nav').innerHTML = renderNav();
   $('#side-foot').innerHTML = renderSideFoot();
   if (D.summary) $('#side-meta').textContent = `${D.summary.model || D.summary.llm_provider || ''} · ${(D.summary.application_mode || '').replace('_', ' ')}`;
   if (D.summary?.profile) $('#brand-sub').textContent = [D.summary.profile.name, D.summary.profile.headline].filter(Boolean).join(' · ') || 'Set up your profile';
   $('#top').innerHTML = renderTop();
+  $('#top').classList.toggle('compact', S.screen === 'approvals');
+  // Approvals has its own paper palette (beige, warm white, black): app.css scopes it under body.appr-theme.
+  document.body.classList.toggle('appr-theme', S.screen === 'approvals');
   $('#view').innerHTML = RENDER[S.screen]();
-  $('#overlays').innerHTML = (S.jobOpen ? renderJobModal() : '') + (S.kitJob ? renderKit() : '') + (S.paletteOpen ? renderPalette() : '') + (S.mon?.request ? renderMonRequestModal() : '')
+  $('#overlays').innerHTML = renderApprovalFocus() + (S.jobOpen ? renderJobModal() : '') + (S.kitJob ? renderKit() : '') + (S.paletteOpen ? renderPalette() : '') + (S.mon?.request ? renderMonRequestModal() : '')
     + (S.boardReview ? renderBoardReview() : '') + (S.mon?.ext?.request ? renderMonExtRequestModal() : '') + (S.mon?.logs?.entry ? renderMonLogModal() : '');
-  document.body.style.overflow = (S.jobOpen || S.kitJob || S.paletteOpen || S.mon?.request || S.boardReview) ? 'hidden' : '';
+  document.body.style.overflow = (S.jobOpen || S.kitJob || S.paletteOpen || S.mon?.request || S.boardReview || (S.apprFocus && S.screen === 'approvals')) ? 'hidden' : '';
   restoreView(kept);
+  fitApprovals();
 }
+// Approvals on a desktop: the queue and the decision fill exactly the height left under the filters, so each scrolls
+// on its own and the page itself does not (nothing to do on a phone, where they stack).
+function fitApprovals() {
+  const split = document.querySelector('.split.appr');
+  if (!split) return;
+  if (!window.matchMedia?.('(min-width: 901px)').matches) { split.style.height = ''; return; }
+  const top = split.getBoundingClientRect().top + window.scrollY;
+  let height = Math.max(480, window.innerHeight - top - 16);
+  split.style.height = `${height}px`;
+  // Whatever still scrolls the page (its own bottom padding) comes off the split too.
+  const over = document.scrollingElement.scrollHeight - window.innerHeight;
+  if (over > 0 && height - over >= 480) { height -= over; split.style.height = `${height}px`; }
+}
+window.addEventListener('resize', () => fitApprovals());
 
 /* ───────────── background tailoring ───────────── */
 let taskTimer = null;
@@ -2301,7 +2792,7 @@ function queueTailoring(ids, mode, regenerate, busyKey, onQueued, extra = {}) {
     return out;
   }, out => {
     const n = out.queued.length;
-    const verb = mode === 'skip' ? 'Skipping tailoring for' : mode === 'review' ? 'Reviewing' : extra.revise ? 'Retailoring' : 'Tailoring';
+    const verb = mode === 'skip' ? 'Skipping tailoring for' : mode === 'review' ? 'Reviewing' : extra.revise ? 'Re-tailoring' : 'Tailoring';
     if (!n) return `Nothing queued: ${out.skipped[0]?.reason || 'no eligible jobs'}`;
     return `${verb} ${n} job${n === 1 ? '' : 's'} in the background${out.skipped.length ? ` · ${out.skipped.length} skipped` : ''}`;
   });
@@ -2309,7 +2800,7 @@ function queueTailoring(ids, mode, regenerate, busyKey, onQueued, extra = {}) {
 
 /* ───────────── actions ───────────── */
 async function openJob(id) {
-  S.jobOpen = Number(id); S.jobTab = 'description'; S.titleEdit = null; render();
+  S.jobOpen = Number(id); S.jobFromHash = null; S.jobTab = 'description'; S.titleEdit = null; render();
   try {
     [D.jobModal] = await Promise.all([api(`/api/jobs/${id}`), loadResumeChoices()]);
     if (recoveryActive(D.jobModal.description_recovery)) watchRecovery(id);
@@ -2671,8 +3162,15 @@ const A = {
   'rtag-add-group': () => { const groups = S.forms.rtag?.groups || [0]; setF('rtag', 'groups', [...groups, Math.max(-1, ...groups) + 1]); render(); },
   'rtag-remove-group': el => { const i = Number(el.dataset.index); setF('rtag', 'groups', (S.forms.rtag?.groups || []).filter(g => g !== i)); render(); },
   'rtag-cancel': () => { S.tagEdit = null; delete S.forms.rtag; render(); },
-  'rtag-save': el => busy('rtagSave', async () => {
-    document.querySelectorAll('input[data-tag][data-form="rtag"]').forEach(input => { if (input.value.trim()) commitTag(input, false); });
+  'rtag-save': el => {
+    // Text still typed in a role box is added as a role (read before the busy render redraws the boxes), unless it is
+    // the unfinished start of a known role ("Sta"): that would be saved as a tag nobody meant, so it is finished or
+    // cleared first.
+    const typed = [...document.querySelectorAll('input[data-tag][data-form="rtag"]')].filter(input => input.value.trim());
+    const partial = typed.find(input => input.dataset.tag.startsWith('roles_') && rdRoleLooksPartial(input.value));
+    if (partial) { partial.focus(); return toast(`“${partial.value.trim()}” looks unfinished: finish the role or clear it, then save`, true); }
+    typed.forEach(input => commitTag(input, false));
+    return busy('rtagSave', async () => {
     const body = resumeTagBody();
     const url = el.dataset.kind === 'file' ? `/api/profile/resumes/${el.dataset.id}/tags` : `/api/resumes/${el.dataset.id}/tags`;
     const out = await api(url, { method: 'PUT', body });
@@ -2680,7 +3178,8 @@ const A = {
     D.resumeData = await api(rdResumeUrl()).catch(() => D.resumeData);  // the resume being reviewed stays open
     const plan = await api('/api/jobs/resume/rematch?dry_run=true', { method: 'POST' }).catch(() => null);
     return { ...out, changing: plan?.changing || 0 };
-  }, out => out.changing ? `Tags saved — ${out.changing} existing job${out.changing === 1 ? '' : 's'} would now use another resume: use Re-match jobs to resume tags` : 'Tags saved — new jobs are matched with them'),
+  }, out => out.changing ? `Tags saved — ${out.changing} existing job${out.changing === 1 ? '' : 's'} would now use another resume: use Re-match jobs to resume tags` : 'Tags saved — new jobs are matched with them');
+  },
   'job-rematch': el => busy('rematch' + el.dataset.id, async () => {
     const ranked = D.jobModal?.id === Number(el.dataset.id) && D.jobModal.fit != null;
     const why = [el.dataset.pinned ? 'This replaces the resume you or its search chose with the one its tags match.' : '',
@@ -2798,7 +3297,22 @@ const A = {
       return out;
     }, out => `Deleted ${out.deleted} job${out.deleted === 1 ? '' : 's'}${out.protected.length ? ` · kept ${out.protected.length} approved or applied` : ''}`);
   },
-  'pf-reset': el => { S.pf[el.dataset.kind] = pfDefaults(el.dataset.kind); load(); },
+  'pf-reset': (el, e) => { e?.preventDefault(); S.pf[el.dataset.kind] = pfDefaults(el.dataset.kind); load(); },
+  'range-cancel': () => { S.rangeEdit = null; S.rangeError = ''; render(); },
+  'range-apply': () => {
+    // 0 means "no limit" throughout the filters, so an entered "To" of 0 is refused rather than read as no limit.
+    const raw = id => (document.getElementById(id)?.value ?? '').trim();
+    const read = id => raw(id) === '' ? 0 : Number(raw(id));
+    const lo = read('range-lo'), hi = read('range-hi');
+    const bad = [lo, hi].some(v => !Number.isInteger(v) || v < 0 || v > 100);
+    S.rangeError = bad ? 'Use whole numbers from 0 to 100.'
+      : raw('range-hi') !== '' && hi === 0 ? 'Leave “To” empty for no upper limit, or use 1–100.'
+        : lo && hi && lo > hi ? '“From” must not be above “To”.' : '';
+    if (S.rangeError) { render(); return; }
+    const { scope, field } = S.rangeEdit; S.rangeError = ''; setRange(scope, field, lo, hi);
+  },
+  'pf-status': el => { S.pf[el.dataset.kind].status = el.dataset.status; load(); },
+  'pf-clear': el => { const d = pfDefaults(el.dataset.kind); el.dataset.keys.split(',').forEach(k => { S.pf[el.dataset.kind][k] = d[k]; }); load(); },
   'reset-filters': (el, e) => { e.preventDefault(); S.filters = freshFilters({ per_page: S.filters.per_page }); S.dateMode = null; load(); },
   'clear-filter': el => {
     el.dataset.keys.split(',').forEach(k => { S.filters[k] = Array.isArray(DEFAULT_FILTERS[k]) ? [] : DEFAULT_FILTERS[k]; });
@@ -3137,23 +3651,101 @@ const A = {
     delete S.forms['cover' + el.dataset.resume]; await load();
   }, 'Cover letter saved'),
   // approvals
-  'select-approval': async el => { S.approvalJob = Number(el.dataset.id); render(); insEnsure(S.approvalJob); D.approval = await api(`/api/approvals/${S.approvalJob}`).catch(() => null); render(); },
+  'select-approval': el => selectApproval(Number(el.dataset.id)),
   'approve-override-open': el => { S.overriding = Number(el.dataset.id); S.rejecting = null; delete S.forms.override; render(); },
   'approve-override-close': (el, e) => { e?.preventDefault?.(); S.overriding = null; delete S.forms.override; render(); },
-  approve: el => busy('approve', async () => {
-    const override = el.dataset.override === '1';
-    const out = await api(`/api/jobs/${el.dataset.id}/approve`, { method: 'POST',
-      body: { override, note: override ? fv('override', 'note', '') : '' } });
+  // Approving waits UNDO_MS before anything reaches the server, so Undo is a plain cancel: no approval to revoke, no
+  // automatic submission to stop. The queue moves on at once; the bar at the bottom counts down.
+  approve: el => {
+    const id = Number(el.dataset.id), override = el.dataset.override === '1';
+    commitApproval();  // a previous approval still counting down is sent now
+    const q = (D.approvals || []).find(x => x.id === id) || D.approval?.job || {};
+    S.pendingApprove = { id, override, note: override ? fv('override', 'note', '') : '', title: `${q.title || ''} · ${q.company || ''}`,
+      effect: D.approval?.job?.id === id ? D.approval.approve_effect?.kind : null, until: Date.now() + UNDO_MS };
+    S.pendingApprove.timer = setTimeout(() => commitApproval(), UNDO_MS);
     S.overriding = null; delete S.forms.override;
-    await load(); openKit(el.dataset.id); return out;
-  }, out => out.approval_override ? 'Approved below your minimum — here is your apply kit' : 'Approved — here is your apply kit'),
+    const next = nextToDecide(id);
+    if (next) selectApproval(next); else render();
+  },
+  'approve-undo': (el, e) => {
+    e?.preventDefault?.();
+    const p = S.pendingApprove; if (!p) return;
+    clearTimeout(p.timer); S.pendingApprove = null;
+    selectApproval(p.id);
+    toast('Not approved');
+  },
+  'approve-now': (el, e) => { e?.preventDefault?.(); return commitApproval(el?.dataset?.kit === '1'); },
+  // The whole gutter toggles the row (a collapsed row of duplicate postings toggles them all); shift-click picks
+  // every row between this one and the last one picked.
   'approval-check': (el, e) => {
-    e.stopPropagation();
-    const id = Number(el.dataset.id);
-    S.approvalPicked.has(id) ? S.approvalPicked.delete(id) : S.approvalPicked.add(id);
+    e?.stopPropagation?.();
+    const id = Number(el.dataset.id), ids = (el.dataset.ids || String(id)).split(',').map(Number);
+    const turnOn = !ids.every(x => S.approvalPicked.has(x));
+    const shown = [...document.querySelectorAll('.appr-row .appr-check')].map(x => Number(x.dataset.id));
+    const from = shown.indexOf(S.approvalLast), to = shown.indexOf(id);
+    const range = e?.shiftKey && from >= 0 && to >= 0
+      ? [...document.querySelectorAll('.appr-row .appr-check')].slice(Math.min(from, to), Math.max(from, to) + 1).flatMap(x => x.dataset.ids.split(',').map(Number))
+      : ids;
+    range.forEach(x => turnOn ? S.approvalPicked.add(x) : S.approvalPicked.delete(x));
+    S.approvalLast = id;
     if (!S.approvalPicked.size) S.bulkRejecting = false;
     render();
   },
+  'approval-dup-toggle': (el, e) => {
+    e?.stopPropagation?.();
+    const k = el.dataset.key, open = el.getAttribute('aria-expanded') === 'true';
+    if (open) {
+      S.dupOpen.delete(k);
+      // Folding the group away from the job on screen shows the group's first posting instead.
+      const group = (D.approvals || []).filter(q => q.duplicate_key === k);
+      if (group.some(q => q.id === S.approvalJob)) { selectApproval(group.sort((x, y) => (y.reviewer_score ?? -1) - (x.reviewer_score ?? -1))[0].id); return; }
+    } else S.dupOpen.add(k);
+    render();
+  },
+  'role-gaps-all': () => { S.roleGapsAll = !S.roleGapsAll; render(); },
+  'appr-tab': el => { S.apprTab = el.dataset.id; render(); },
+  'appr-full': () => { S.apprFull = !S.apprFull; render(); },
+  'appr-focus': () => { S.apprFocus = true; S.pfOpen = null; render(); document.querySelector('.appr-focus [data-act="appr-focus-close"]')?.focus(); },
+  'appr-focus-close': () => { S.apprFocus = false; render(); document.querySelector(`.appr-row[data-id="${S.approvalJob}"]`)?.scrollIntoView?.({ block: 'nearest' }); },
+  'appr-queue-toggle': () => { S.apprQueueHidden = !S.apprQueueHidden; storeFlag('appr-queue-hidden', S.apprQueueHidden); render(); },
+  // The previous or next job in the order the queue shows it (the rail, and ‹ › in full screen).
+  'appr-step': el => {
+    const rows = [...document.querySelectorAll('.appr-row')].map(x => Number(x.dataset.id));
+    const order = rows.length ? rows : (D.approvals || []).map(q => q.id);
+    const at = order.indexOf(S.approvalJob), next = order[Math.min(order.length - 1, Math.max(0, at + Number(el.dataset.dir)))];
+    if (next && next !== S.approvalJob) selectApproval(next);
+  },
+  'pf-open': (el, e) => { e?.stopPropagation?.(); S.pfOpen = S.pfOpen === el.dataset.kind ? null : el.dataset.kind; render(); },
+  'appr-notes': () => { S.apprNotes = S.apprNotes === S.approvalJob ? null : S.approvalJob; render(); document.getElementById('approval-notes')?.focus(); },
+  'appr-keys': (el, e) => { e?.preventDefault?.(); S.apprKeys = !S.apprKeys; render(); },
+  'appr-edit': el => busy('appr-edit', async () => {
+    await api(`/api/resumes/${el.dataset.resume}/edits/${el.dataset.index}`, { method: 'PATCH', body: { status: el.dataset.status } });
+    D.approval = await api(`/api/approvals/${el.dataset.job}`);
+  }, el.dataset.status === 'reverted' ? 'Edit reverted' : 'Edit accepted'),
+  'appr-edit-start': el => { S.apprEditing = Number(el.dataset.index); render(); document.getElementById(`appr-edit-text-${el.dataset.index}`)?.focus(); },
+  'appr-edit-cancel': () => { S.apprEditing = null; render(); },
+  // Read the typed text before busy() re-renders and replaces the textarea.
+  'appr-edit-save': el => { const text = document.getElementById(`appr-edit-text-${el.dataset.index}`).value; return busy('appr-edit', async () => {
+    await api(`/api/resumes/${el.dataset.resume}/edits/${el.dataset.index}`, { method: 'PATCH', body: { text, status: 'accepted' } });
+    S.apprEditing = null;
+    D.approval = await api(`/api/approvals/${el.dataset.job}`);
+  }, 'Edit saved'); },
+  'appr-cover-save': el => busy('cover', async () => {
+    await api(`/api/resumes/${el.dataset.resume}/cover-letter`, { method: 'PUT', body: { text: fv('cover' + el.dataset.resume, 'text', D.approval?.resume?.cover_letter || '') } });
+    delete S.forms['cover' + el.dataset.resume];
+    D.approval = await api(`/api/approvals/${el.dataset.job}`);
+  }, 'Cover letter saved'),
+  'revise-open': el => { S.revising = Number(el.dataset.id); S.rejecting = null; S.overriding = null; delete S.forms.revise; render(); document.querySelector('[data-act="revise-close"]')?.closest('.appr-sec')?.scrollIntoView?.({ block: 'nearest' }); },
+  'revise-close': (el, e) => { e?.preventDefault?.(); S.revising = null; delete S.forms.revise; render(); },
+  'revise-pick': el => {
+    const items = (D.approval?.resume?.review || []).filter(n => n.tone !== 'good');
+    const picked = new Set(fv('revise', 'picked', null) || items.filter(n => n.tone === 'bad').map(n => n.text));
+    const text = items[Number(el.dataset.i)]?.text;
+    if (text) picked.has(text) ? picked.delete(text) : picked.add(text);
+    setF('revise', 'picked', [...picked]);
+  },
+  'revise-retailor': el => setF('revise', 'retailor', el.checked),
+  'revise-notes': el => setF('revise', 'with_notes', el.checked),
   'approval-check-all': () => {
     const list = D.approvals || [];
     S.approvalPicked = list.every(q => S.approvalPicked.has(q.id)) ? new Set() : new Set(list.map(q => q.id));
@@ -3207,14 +3799,23 @@ const A = {
     const out = await api(`/api/jobs/${el.dataset.id}/reject`, { method: 'POST', body: {
       reason: fv('reject', 'reason', ''), notes: fv('reject', 'notes', '') } });
     S.rejecting = null; delete S.forms.reject;
-    S.approvalJob = null; D.approval = null;
-    await load();
+    await advanceApproval(Number(el.dataset.id));
     return out;
   }, out => `Rejected${out.rejection?.reason ? ` · ${out.rejection.label.toLowerCase()}` : ''}`),
   revise: el => busy('revise', async () => {
-    await api(`/api/jobs/${el.dataset.id}/revision`, { method: 'POST', body: { notes: fv('approvalNotes', el.dataset.id, D.approval?.job?.id === Number(el.dataset.id) ? D.approval.notes || '' : '') } });
-    await load();
-  }, 'Sent back for revision'),
+    const id = Number(el.dataset.id);
+    const items = (D.approval?.resume?.review || []).filter(n => n.tone !== 'good');
+    const picked = fv('revise', 'picked', null) || items.filter(n => n.tone === 'bad').map(n => n.text);
+    const note = String(fv('revise', 'note', '')).trim();
+    const out = await api(`/api/jobs/${id}/revision`, { method: 'POST', body: {
+      notes: fv('approvalNotes', id, D.approval?.job?.id === id ? D.approval.notes || '' : ''),
+      requests: [...picked, ...(note ? [note] : []), ...(fv('revise', 'with_notes', false) ? [String(fv('approvalNotes', id, D.approval?.notes || '')).trim()].filter(Boolean) : [])],
+      retailor: fv('revise', 'retailor', true) } });
+    S.revising = null; delete S.forms.revise;
+    await advanceApproval(id);
+    refreshTasks();
+    return out;
+  }, out => out.retailor?.queued?.length ? 'Sent back · the revision is running' : out.retailor?.skipped?.length ? `Sent back · revision not started: ${out.retailor.skipped[0].reason}` : 'Sent back for revision'),
   'open-kit': el => openKit(el.dataset.id),
   'close-kit': () => { S.kitJob = null; S.kitEmailCode = null; render(); },
   'copy-answer': el => { copyText(el.dataset.text); api(`/api/knowledge/${el.dataset.id}/used`, { method: 'POST' }).catch(() => {}); },
@@ -3236,7 +3837,7 @@ const A = {
     if (!q) return;
     if (!answer) { toast('Type or choose an answer first', true); return; }
     return busy(`kitq-${q.id}`, async () => {
-      await api(`/api/knowledge/${q.id}`, { method: 'PUT', body: { question: q.question, answer, category: q.category, answer_type: q.answer_type, verified: true, sensitive: q.sensitive } });
+      await api(`/api/knowledge/${q.id}`, { method: 'PUT', body: { question: q.question, answer, category: q.category, answer_type: q.answer_type, verified: true, sensitive: q.sensitive, ...(q.other_job ? { for_job_id: Number(S.kitJob) } : {}) } });
       if (S.forms.kitq) delete S.forms.kitq[`q${q.id}`];
       D.kit = await api(`/api/jobs/${S.kitJob}/apply-kit`);
     }, 'Saved to the Knowledge bank');
@@ -3417,6 +4018,7 @@ document.addEventListener('click', e => {
   if (knowledgeLink && S.screen === 'knowledge' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); knowledgeNavigate(knowledgeLink.hash.split('/')[1]); return; }
   const link = e.target.closest('a[href^="#settings/"]');
   if (link && S.screen === 'settings' && !e.metaKey && !e.ctrlKey) { e.preventDefault(); settingsNavigate(link.hash.split('/')[1]); return; }
+  if (S.pfOpen && !e.target.closest('.pf-pop, [data-act="pf-open"]')) { S.pfOpen = null; render(); }
   const el = e.target.closest('[data-act]');
   if (!el || el.disabled) return;
   const fn = A[el.dataset.act]; if (!fn) return;
@@ -3466,13 +4068,19 @@ document.addEventListener('change', e => {
     if (el.type === 'radio' || 'rerender' in el.dataset) render();
   }
   if (el.dataset.iv && S.ivDraft) S.ivDraft[el.dataset.iv] = el.value;
-  if (el.dataset.pf && el.dataset.pfkey !== 'q') { const k = el.dataset.pfkey; S.pf[el.dataset.pf][k] = k.startsWith('min_') ? Number(el.value) : el.value; load(); }
+  if (el.dataset.pf && el.dataset.pfkey !== 'q') { const k = el.dataset.pfkey; S.pf[el.dataset.pf][k] = el.type === 'checkbox' ? (el.checked ? 'only' : 'all') : k.startsWith('min_') ? Number(el.value) : el.value; load(); }
   if (el.dataset.rf && el.dataset.rf !== 'q') { S.rf[el.dataset.rf] = el.value; loadRanking().then(render); }
   if (el.dataset.tf && el.dataset.tf !== 'q') { S.tf[el.dataset.tf] = el.dataset.tf === 'min_fit' ? Number(el.value) : el.value; render(); }
+  if (el.dataset.rangePill) {
+    const [scope, field] = el.dataset.rangePill.split(':'), [kind, n] = el.value.split(':');
+    if (kind === 'custom') { S.rangeEdit = { scope, field }; S.rangeError = ''; S.datePop = false; render(); document.getElementById('range-lo')?.focus(); }
+    else if (kind !== 'range') setRange(scope, field, kind === 'min' ? Number(n) : 0, kind === 'max' ? Number(n) : 0);
+  }
   if (el.dataset.filter && el.dataset.filter !== 'q') { S.filters[el.dataset.filter] = el.type === 'checkbox' ? el.checked : ['per_page', 'min_fit', 'max_fit'].includes(el.dataset.filter) ? Number(el.value) : el.value; S.filters.page = 1; load(); }
   if (el.dataset.triage && el.dataset.triage !== 'min_fit') { S.triage[el.dataset.triage] = el.type === 'checkbox' ? el.checked : el.value; load(); }
   if (el.dataset.actChange) A[el.dataset.actChange](el, e);
-  if (el.id === 'resume-file' && el.files[0]) { settingsUploadResume(el.files[0]); el.value = ''; }
+  if (el.id === 'resume-file' && el.files[0]) { rdChooseUpload(el.files[0]); el.value = ''; }
+  if (el.id === 'resume-file-version' && el.files[0]) { settingsUploadResume(el.files[0], Number(el.dataset.versionOf)); el.value = ''; }
 });
 document.addEventListener('focusout', e => {
   const el = e.target;
@@ -3496,14 +4104,35 @@ function commitTag(el, redraw = true) {
   if (redraw) render();
   else { const box = el.closest('.tagbox'); if (box) { box.querySelectorAll('.chip').forEach(c => c.remove()); el.insertAdjacentHTML('beforebegin', chips(form, tag, tagFallback(form, tag))); } }
 }
+// Approvals shortcuts (APPR_KEYS). Each one clicks the same control the screen shows, so it does exactly what the
+// button does and nothing a button would not. True when the key was handled.
+function approvalKey(e) {
+  const key = e.key.toLowerCase();
+  const click = act => { const b = document.querySelector(`.appr-head [data-act="${act}"]:not([disabled])`); if (b) b.click(); return !!b; };
+  if (key === 'j' || key === 'k') A['appr-step']({ dataset: { dir: key === 'j' ? 1 : -1 } });
+  else if (key === 'a') { if (!click('approve') && !click('approve-override-open')) return false; }
+  else if (key === 'r') { if (!click('revise-open')) return false; }
+  else if (key === 'x') { if (!click('reject-open')) return false; }
+  else if (key === 's') { if (!click('approval-star')) return false; }
+  else if (key === 'f') { S.apprFocus ? A['appr-focus-close']() : A['appr-focus'](); }
+  else if (key === ' ' || key === 'spacebar') { const g = document.activeElement?.classList?.contains('appr-check') ? document.activeElement : document.querySelector(`.appr-row[data-id="${S.approvalJob}"] .appr-check`); if (!g) return false; A[g.dataset.act](g, e); }
+  else if (e.key === '?') { S.apprKeys = !S.apprKeys; render(); }
+  else return false;
+  e.preventDefault();
+  return true;
+}
 document.addEventListener('keydown', e => {
   const el = e.target;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); A.palette(); return; }
   // In the job title box, Enter saves and Escape leaves the edit, not the whole modal.
   if (el.dataset?.form === 'jobtitle' && e.key === 'Enter') { e.preventDefault(); A['save-job-title']({ dataset: { id: el.dataset.field } }); return; }
   if (el.dataset?.form === 'jobtitle' && e.key === 'Escape') { A['cancel-job-title']({ dataset: { id: el.dataset.field } }); return; }
+  if (S.rangeEdit && el.classList?.contains('range-input') && e.key === 'Enter') { e.preventDefault(); A['range-apply'](); return; }
+  if (e.key === 'Escape' && S.rangeEdit) { const { scope, field } = S.rangeEdit; S.rangeEdit = null; S.rangeError = ''; render(); document.querySelector(`[data-range-pill="${scope}:${field}"]`)?.focus(); return; }
   if (e.key === 'Escape' && S.datePop) { S.datePop = false; render(); document.getElementById('flt-date')?.focus(); return; }
   if (e.key === 'Escape' && S.moreFilters && document.getElementById('flt-more') && !S.paletteOpen && !S.jobOpen && !S.kitJob && !S.boardReview) { S.moreFilters = false; render(); document.querySelector('[data-act="toggle-more-filters"]')?.focus(); return; }
+  if (e.key === 'Escape' && S.pfOpen) { S.pfOpen = null; render(); document.querySelector('[data-act="pf-open"]')?.focus(); return; }
+  if (e.key === 'Escape' && S.apprFocus && !S.paletteOpen && !S.jobOpen && !S.kitJob) { A['appr-focus-close'](); return; }
   if (e.key === 'Escape') { if (S.boardReview && !S.paletteOpen && !S.jobOpen && !S.kitJob) { S.boardReview = null; render(); return; } if (S.paletteOpen || S.jobOpen || S.kitJob) { S.paletteOpen = false; S.jobOpen = null; S.kitJob = null; render(); } return; }
   if (el.dataset && el.dataset.tag) {
     if (e.key === 'Enter' || (e.key === ',' && el.dataset.split !== 'newline')) { e.preventDefault(); if (el.value.trim()) commitTag(el); return; }
@@ -3517,6 +4146,7 @@ document.addEventListener('keydown', e => {
   if (el.dataset && el.dataset.palette && e.key === 'Enter') { const first = S.paletteJobs[0]; if (first) { S.paletteOpen = false; openJob(first.id); } return; }
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
   if (typing || e.metaKey || e.ctrlKey || e.altKey || S.jobOpen || S.kitJob || S.paletteOpen) return;
+  if (S.screen === 'approvals' && D.approvals?.length && approvalKey(e)) return;
   if (S.screen === 'discovery' && S.discMode === 'triage' && D.queue?.items[0]) {
     const id = D.queue.items[0].id;
     const map = { x: 'skip', m: 'maybe', s: 'shortlist' };
@@ -3536,18 +4166,20 @@ document.addEventListener('dragover', e => { const col = e.target.closest?.('[da
 document.addEventListener('dragleave', e => { const col = e.target.closest?.('[data-drop-stage]'); if (col && !col.contains(e.relatedTarget)) col.classList.remove('drop'); });
 document.addEventListener('drop', e => { const col = e.target.closest?.('[data-drop-stage]'); if (!col) return; e.preventDefault(); col.classList.remove('drop'); const id = e.dataTransfer.getData('text/plain'); if (id) moveStage(id, col.dataset.dropStage); });
 window.addEventListener('hashchange', () => {
-  const [screen, section] = location.hash.slice(1).split('/');
+  const [screen, section] = hashParts().path.split('/');
   if (!settingsCanLeave(screen, settingsSection(section))) { setHash(); return; }
-  const before = S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab;
+  const shown = () => S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab + (typeof outreachState === 'function' ? outreachState().tab : '');
+  const before = shown();
   readHash(); setHash();
-  if (before !== S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab) {
+  if (S.jobFromHash) openJob(S.jobFromHash);
+  if (before !== shown()) {
     render(); load();
     if (S.screen === 'settings') document.getElementById('settings-heading')?.focus();
     if (S.screen === 'knowledge') document.getElementById('knowledge-heading')?.focus();
   }
 });
 window.addEventListener('beforeunload', e => {
-  if ((S.screen === 'settings' && settingsAnyDirty()) || screenFormDirty()) { e.preventDefault(); e.returnValue = ''; }
+  if ((S.screen === 'settings' && settingsAnyDirty()) || screenFormDirty() || S.pendingApprove) { e.preventDefault(); e.returnValue = ''; }
 });
 document.addEventListener('submit', e => {
   if (e.target.id === 'knowledge-editor-form') { e.preventDefault(); knowledgeSave(); }
@@ -3556,6 +4188,8 @@ document.addEventListener('submit', e => {
 document.addEventListener('toggle', e => {
   const id = e.target.dataset?.settingsDetails;
   if (id && e.target.isConnected) { if (e.target.open) SETTING_DETAILS.add(id); else SETTING_DETAILS.delete(id); }
+  const key = e.target.dataset?.keep;
+  if (key && e.target.isConnected) { if (e.target.open) KEEP_OPEN.add(key); else KEEP_OPEN.delete(key); }
 }, true);
 
 /* ───────────── desktop notification: a job was approved ───────────── */
@@ -3607,6 +4241,7 @@ function watchApprovals() {
 readHash();
 setHash();
 render();
+if (S.jobFromHash) openJob(S.jobFromHash);
 refreshTasks();
 watchApprovals();
 if (typeof watchFailover === 'function') watchFailover();

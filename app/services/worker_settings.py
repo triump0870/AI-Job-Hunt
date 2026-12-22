@@ -101,7 +101,11 @@ FIELDS: dict[str, tuple[Field, ...]] = {
                  Field("max_attempts", "Attempts per job", "How often research is tried when every source fails.",
                        "int", "job_insights_max_attempts", 1, 10),
                  Field("retry_seconds", "First retry wait (seconds)", "Doubles with each attempt.", "int",
-                       "job_insights_retry_seconds", 60, 86400)),
+                       "job_insights_retry_seconds", 60, 86400),
+                 Field("before_approval_min_fit", "Research before approval (minimum fit)",
+                       "0 = off: research starts when you approve a job. Set a fit score and a packet that reaches "
+                       "Approvals with at least that fit is researched then, so you see the company while deciding. "
+                       "Each one uses your AI model.", "int", 0, 0, 100)),
     "indexing": (AUTO,
                  Field("max_attempts", "Attempts per entry",
                        "How often a fact or answer is sent to the embedding model before it is marked failed.", "int",
@@ -118,12 +122,13 @@ FIELDS: dict[str, tuple[Field, ...]] = {
                        Field("ai_only", "Structure uploads with AI only",
                              "On: a new upload goes straight to the Resume Parser model (ahead of the queue, even "
                              "while paused), and its data is shown once the model is done. The quick regex parse is "
-                             "kept only as the fallback when the model cannot answer.", "bool", False),
+                             "kept only as the fallback when the model cannot answer. Follows the server "
+                             "(RESUME_UPLOAD_AI_ONLY, on) until you change it.", "bool", "resume_upload_ai_only"),
                        Field("extraction_v2", "Read PDF uploads with the new reader",
                              "Reads the text a PDF states for ligatures (\"Kafka\", not \"Kaga\"), joins words a "
                              "line break split, and checks how far the text can be trusted. Applies to new uploads; "
-                             "off, PDFs are read as before. Follows the server (RESUME_EXTRACTION_V2) until you "
-                             "change it.", "bool", "resume_extraction_v2")),
+                             "off, PDFs are read as before. Follows the server (RESUME_UPLOAD_READER_V2, on) until you "
+                             "change it.", "bool", "resume_upload_reader_v2")),
     "tailoring": (AUTO,
                   Field("max_attempts", "Attempts per packet",
                         "How often an interrupted tailoring run is restarted before it is marked failed.", "int", 2,

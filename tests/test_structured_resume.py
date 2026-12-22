@@ -213,7 +213,7 @@ def test_whole_resume_verification_requires_reviewed_required_sections(user):
     assert out["verification_status"] == "VERIFIED" and out["verified_at"] and out["progress"]["blocking"] == []
 
 
-def test_editing_a_verified_field_needs_review_and_keeps_history(user):
+def test_a_field_the_person_edits_is_confirmed_by_them_and_keeps_history(user):
     detail = upload("jane.txt", RESUME) and active(user)
     verify_all(detail["id"], sr.REQUIRED_SECTIONS)
     detail = client.post(f"/api/resumes/{detail['id']}/verify").json()
@@ -223,7 +223,8 @@ def test_editing_a_verified_field_needs_review_and_keeps_history(user):
     out = put(detail, rename).json()
     role = out["structured"]["experience"][0]
     assert role["job_title"] == "Staff Engineer" and role["id"] == "exp_zendrive_2024"
-    assert role["verification"]["status"] == "EDITED" and out["verification_status"] == "NEEDS_REVIEW"
+    # The person typed it: their own change is confirmed, and the verified resume stays verified.
+    assert role["verification"]["status"] == "VERIFIED" and out["verification_status"] == "VERIFIED"
     assert out["revision"] == detail["revision"] + 1
     change = client.get(f"/api/resumes/{detail['id']}/changes").json()["items"][0]
     assert (change["field_path"], change["old_value"], change["new_value"], change["change_type"], change["source"]) == (
@@ -232,8 +233,24 @@ def test_editing_a_verified_field_needs_review_and_keeps_history(user):
     assert client.get(f"/api/resumes/{detail['id']}/raw").json()["raw_text"] == RESUME.strip()
     # A stale editor cannot overwrite the newer data.
     assert put(detail, rename).status_code == 409
-    client.post(f"/api/resumes/{detail['id']}/verify-item", json={"item_id": "exp_zendrive_2024"})
-    assert client.post(f"/api/resumes/{detail['id']}/verify").json()["verification_status"] == "VERIFIED"
+
+
+def test_a_change_the_person_did_not_type_still_needs_their_review(user):
+    """An AI-proposed value added on the person's request (not typed in the editor) is not confirmed by the edit."""
+    detail = upload("jane.txt", RESUME) and active(user)
+    verify_all(detail["id"], sr.REQUIRED_SECTIONS)
+    detail = client.post(f"/api/resumes/{detail['id']}/verify").json()
+    with session(user) as db:
+        resume = db.get(Resume, detail["id"])
+        data = copy.deepcopy(resume.structured_data)
+        data["experience"][0]["job_title"] = "Staff Engineer"
+        data["skills"].append({"name": "Terraform", "category": "Cloud"})
+        rv.apply_edit(db, resume, sr.StructuredResumeIn.model_validate(data), resume.revision)
+        db.commit()
+        role = resume.structured_data["experience"][0]
+        terraform = next(s for s in resume.structured_data["skills"] if s["name"] == "Terraform")
+        assert (role["verification"]["status"], terraform["verification"]["status"]) == ("EDITED", "UNVERIFIED")
+        assert resume.verification_status == "NEEDS_REVIEW"
 
 
 def test_added_removed_and_reordered_items_are_recorded(user):
@@ -245,9 +262,44 @@ def test_added_removed_and_reordered_items_are_recorded(user):
         data["experience"].pop()
     out = put(detail, change).json()
     terraform = next(s for s in out["structured"]["skills"] if s["name"] == "Terraform")
-    assert terraform["verification"]["status"] == "UNVERIFIED"  # a client cannot mark its own input verified
+    # What the person adds in the editor is confirmed by them: the server decides, whatever status the client sends.
+    assert terraform["verification"]["status"] == "VERIFIED"
+    untouched = [s for s in out["structured"]["skills"] if s["name"] != "Terraform"]
+    assert untouched and all(s["verification"]["status"] == "UNVERIFIED" for s in untouched)  # reordered, not edited
     types = {c["change_type"] for c in client.get(f"/api/resumes/{detail['id']}/changes").json()["items"]}
     assert {"ADD", "REMOVE", "REORDER"} <= types
+
+
+def test_a_project_keeps_an_image_link_details_and_result_and_additional_information_a_website(user):
+    detail = upload("jane.txt", RESUME) and active(user)
+    verify_all(detail["id"], sr.REQUIRED_SECTIONS)
+    detail = active(user)
+
+    def add(data):
+        data["projects"].append({"name": "Atlas", "url": "github.com/jane/atlas", "image_url": "https://x.test/a.png",
+                                 "description": "Search over podcasts", "result": "Served 2M users",
+                                 "technologies": ["Python"], "achievements": []})
+        data["additional_information"] += [{"text": "Blog", "url": "https://jane.dev"}, {"url": "https://jane.blog"}]
+    out = put(detail, add).json()
+    project = out["structured"]["projects"][-1]
+    assert (project["url"], project["image_url"], project["description"], project["result"]) == (
+        "github.com/jane/atlas", "https://x.test/a.png", "Search over podcasts", "Served 2M users")
+    assert project["verification"]["status"] == "VERIFIED"  # the person's own addition is confirmed by them
+    extra = out["structured"]["additional_information"]
+    assert {"text": "Blog", "url": "https://jane.dev"} in [{k: e.get(k) for k in ("text", "url")} for e in extra]
+    assert any(e.get("url") == "https://jane.blog" and e["text"] == "" for e in extra), "a link alone is kept"
+    # Experience saved before these fields existed is not marked edited by a save that never touched it.
+    assert all(r["verification"]["status"] == "VERIFIED" for r in out["structured"]["experience"])
+    rendered = sr.render_document(out["structured"])
+    assert "Atlas: Search over podcasts\n- Result: Served 2M users" in rendered
+    assert "Blog | https://jane.dev" in rendered
+
+
+def test_a_parse_never_supplies_a_project_image_or_result():
+    raw = "Projects\nAtlas: Search over podcasts\n"
+    data, _ = resume_parsing.ground({"projects": [{"name": "Atlas", "description": "Search over podcasts",
+                                                   "image_url": "https://evil.test/x.png", "result": "Made up"}]}, raw)
+    assert not data["projects"][0].get("image_url") and not data["projects"][0].get("result")
 
 
 # ───────────── re-parse ─────────────
@@ -312,7 +364,7 @@ def test_only_verified_facts_become_evidence_with_provenance(user):
     assert all(e.structured_item_id == achievement for e in resume_evidence(user))
 
 
-def test_editing_verified_evidence_withdraws_it_until_reverified(user):
+def test_editing_verified_evidence_updates_it_as_the_persons_claim(user):
     detail = upload("jane.txt", RESUME) and active(user)
     verify_all(detail["id"], ("experience",))
     assert len([e for e in resume_evidence(user) if e.verified]) == 3
@@ -322,9 +374,7 @@ def test_editing_verified_evidence_withdraws_it_until_reverified(user):
         data["experience"][0]["achievements"][0]["text"] = "Reduced production incidents by 50%"
     out = put(detail, edit).json()
     edited = out["structured"]["experience"][0]["achievements"][0]
-    assert edited["verification"]["status"] == "EDITED"
-    assert not next(e for e in resume_evidence(user) if e.structured_item_id == edited["id"]).verified
-    client.post(f"/api/resumes/{detail['id']}/verify-item", json={"item_id": edited["id"]})
+    assert edited["verification"]["status"] == "VERIFIED"  # the person's own wording
     row = next(e for e in resume_evidence(user) if e.structured_item_id == edited["id"])
     assert row.verified and row.claim == "Reduced production incidents by 50%"
 
@@ -387,3 +437,65 @@ def test_parser_nulls_become_empty_values_instead_of_failing_the_parse():
     assert (edu["university"], edu["grade"], edu["field_of_study"], edu["start_date"]) == ("", "", "", None)
     role, = data["experience"]
     assert (role["job_title"], role["technologies"], role["is_current"]) == ("", [], False)
+
+
+# ───────────── resumes, their versions and archiving ─────────────
+
+def library(user_id):
+    return client.get("/api/settings/resume").json()["versions"]
+
+
+def test_an_upload_can_be_a_new_version_of_a_resume_with_its_name_and_tags(user):
+    first = upload("cv.txt", RESUME).json()
+    assert client.put(f"/api/resumes/{first['resume_id']}", json={"name": "AI Engineer resume"}).status_code == 200
+    client.put(f"/api/resumes/{first['resume_id']}/tags", json={"domains": [{"domain": "AI / ML", "roles": ["AI Engineer"]}]})
+    second = client.post("/api/profile/resume", data={"version_of": str(first["resume_id"])},
+                         files={"file": ("cv-2026.txt", io.BytesIO(RESUME.replace("Go", "Rust").encode()), "text/plain")}).json()
+    assert second["family_id"] == first["resume_id"] and second["is_active"] is False
+    rows = {v["id"]: v for v in library(user)}
+    assert rows[second["resume_id"]]["name"] == "AI Engineer resume"
+    assert rows[second["resume_id"]]["roles"] == ["AI Engineer"]
+    # Renaming or re-tagging one version renames and re-tags the resume: every version of it.
+    client.put(f"/api/resumes/{second['resume_id']}", json={"name": "AI resume"})
+    client.put(f"/api/resumes/{second['resume_id']}/tags", json={"domains": [{"domain": "AI / ML", "roles": ["ML Engineer"]}]})
+    rows = {v["id"]: v for v in library(user)}
+    assert {rows[i]["name"] for i in (first["resume_id"], second["resume_id"])} == {"AI resume"}
+    assert rows[first["resume_id"]]["roles"] == ["ML Engineer"]
+    # A plain upload is its own resume.
+    third = upload("manager.txt", RESUME.replace("Go", "Scala")).json()
+    assert third["family_id"] == third["resume_id"]
+
+
+def test_only_a_resumes_current_version_is_matched_and_archived_resumes_never(user):
+    from app.services import resume_matching
+
+    first = upload("cv.txt", RESUME).json()["resume_id"]
+    other = upload("em.txt", RESUME.replace("Go", "Scala")).json()["resume_id"]
+    newer = client.post("/api/profile/resume", data={"version_of": str(other)},
+                        files={"file": ("em2.txt", io.BytesIO(RESUME.replace("Go", "Elixir").encode()), "text/plain")}).json()["resume_id"]
+    with session(user) as db:
+        assert {r.id for r in resume_matching.tagged_resumes(db, user)} == {first, newer}
+    # The active resume cannot be archived; another one can, and comes back with Restore.
+    assert client.post(f"/api/resumes/{first}/archive", json={"archived": True}).status_code == 409
+    out = client.post(f"/api/resumes/{newer}/archive", json={"archived": True}).json()
+    assert set(out["versions"]) == {other, newer}
+    assert all(v["archived_at"] for v in library(user) if v["id"] in (other, newer))
+    with session(user) as db:
+        assert {r.id for r in resume_matching.tagged_resumes(db, user)} == {first}
+    client.post(f"/api/resumes/{other}/archive", json={"archived": False})
+    assert not any(v["archived_at"] for v in library(user))
+    # Making a version of an archived resume active restores the resume.
+    client.post(f"/api/resumes/{newer}/archive", json={"archived": True})
+    client.post(f"/api/resumes/{newer}/activate")
+    assert not any(v["archived_at"] for v in library(user))
+
+
+def test_a_version_of_another_accounts_resume_is_refused(user):
+    stranger = make_user(SessionLocal)
+    with session(stranger) as db:
+        theirs = rv.record_version(db, profile_for(db), "Someone else\nEXPERIENCE\nEngineer | Acme | 2020 - 2021")
+        db.commit()
+        theirs_id = theirs.id
+    response = client.post("/api/profile/resume", data={"version_of": str(theirs_id)},
+                           files={"file": ("cv.txt", io.BytesIO(RESUME.encode()), "text/plain")})
+    assert response.status_code == 404

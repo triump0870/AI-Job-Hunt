@@ -7,6 +7,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "Job Hunt OS"
     database_url: str = "sqlite:///./jobhunt.db"
+    # Connection pool (app.db; server databases only, SQLite keeps its own). A worker holds one connection while its
+    # model call runs and takes a second to record the answer, so size + overflow must exceed the workers running at
+    # once (the *_CONCURRENCY settings, about 30 by default) with room for web requests — and stay under the database's
+    # max_connections across every process. Too small and every thread waits DB_POOL_TIMEOUT_SECONDS for a connection.
+    db_pool_size: int = 20
+    db_pool_max_overflow: int = 20
+    db_pool_timeout_seconds: int = 30
     app_base_url: str = "http://localhost:8000"
     cron_secret: str = "change-me"
 
@@ -105,6 +112,11 @@ class Settings(BaseSettings):
     # for suggestions only, cached in-process. Off: only your gateway, your local Ollama and your own telemetry.
     model_market_enabled: bool = True
     model_market_cache_hours: float = 6
+    # Worker model suggestions (AI Orchestration → Workers) may also use how a model did across every account on this
+    # server: rates only, per underlying model, and only once enough distinct accounts have used it, so no single
+    # account's usage can be read from it. Off: suggestions come from the account's own requests and the catalogs.
+    platform_model_stats_enabled: bool = True
+    platform_model_stats_min_accounts: int = 3
     # Optional catalog keys, used only to list models (never to call one). Without a key that source is "not
     # configured" (Groq, Artificial Analysis) or tried without one (Ollama Cloud); nothing is guessed in its place.
     artificial_analysis_api_key: str | None = None
@@ -139,6 +151,16 @@ class Settings(BaseSettings):
     # When a multi-board run fails, search its boards again with their dedicated actors (once).
     apify_auto_fallback: bool = True
     apify_request_timeout_seconds: int = 30
+
+    # Recruiter outreach (app.services.outreach). Claude does every LinkedIn action in the person's own browser; Job
+    # Hunt OS never calls linkedin.com. The Apify people search is a separate opt-in: off unless enabled here AND an
+    # actor is named AND the account turns it on in Settings → Outreach.
+    outreach_enabled: bool = True
+    outreach_apify_search_enabled: bool = False
+    outreach_apify_people_actor: str = ""
+    # How long Claude holds one invite while it opens the profile and sends it; a lease that runs out with no result
+    # turns the invite `uncertain` (the click may have happened) and it is never handed out again.
+    outreach_invite_lease_minutes: int = 15
 
     # Rate-limit backoff (app.services.backoff): after a provider says 429, its calls are held off for a while
     # instead of being retried straight into another rejection. Each account can adjust this in Settings.
@@ -192,6 +214,9 @@ class Settings(BaseSettings):
     compensation_interval_minutes: int = 5
     application_interval_minutes: int = 5
     followup_interval_minutes: int = 60
+    # Recruiter outreach's scheduled check (app.services.outreach.weekly): lists acceptance checks due and drafts
+    # follow-ups for the person to approve. It never sends anything. 0 (the default) leaves it to Claude or the person.
+    outreach_weekly_check_interval_minutes: int = 0
     analytics_interval_minutes: int = 60
     cleanup_interval_minutes: int = 15
     # Automatic tailoring's safety net (app.services.auto_tailor): queues qualified jobs the ranking hook missed.
@@ -241,10 +266,14 @@ class Settings(BaseSettings):
     resume_parse_graph_mode: str = "on"
     # RESUME_EXTRACTION_V2: read uploaded PDFs and Word documents with app.services.resume_extraction (PDFium, which
     # honours the /ActualText some producers write for ligature glyphs; Word tables and list bullets; section headings
-    # and a structure-marked parse view; a quality report) instead of pypdf / paragraphs only. Off by default; off, extraction is exactly as before. The server's default: an account can choose for its
-    # own resume uploads (worker setting resume_parsing.extraction_v2, Settings → Resumes). Job description files
-    # follow this value.
+    # and a structure-marked parse view; a quality report) instead of pypdf / paragraphs only. Off by default; off, extraction is exactly as before. Job description files follow this
+    # value. An account's own resume uploads follow resume_upload_reader_v2 below.
     resume_extraction_v2: bool = False
+    # The account defaults for resume uploads (worker settings resume_parsing.ai_only / extraction_v2, no longer on the
+    # Resumes screen): on, a new upload is structured by the Resume Parser model straight away (the quick parse only a
+    # fallback) and its PDF/DOCX is read with resume extraction V2. An account that saved its own choice keeps it.
+    resume_upload_ai_only: bool = True
+    resume_upload_reader_v2: bool = True
     # OCR for resume extraction V2 (app.services.resume_extraction.ocr): only for a PDF the quality report flags, on
     # this machine (Tesseract's own binary; nothing leaves the server), bounded so an upload never waits long. Without
     # the engine installed, corrections fall back to consistent substitution rules alone.
@@ -382,6 +411,8 @@ class Settings(BaseSettings):
     # Claude Desktop MCP server (app.mcp): the most jobs one context request or bulk save may cover.
     mcp_bulk_tailor_limit: int = 10
     mcp_bulk_review_limit: int = 20
+    # The most jobs one add_jobs_bulk call may add (app.services.job_intake).
+    mcp_bulk_add_limit: int = 25
     # Applying from Claude Desktop: the most jobs one list_jobs_for_application page returns, and where
     # get_job_packet writes the approved resume files for an ATS upload (one folder per account and job).
     mcp_application_page_limit: int = 50
@@ -408,6 +439,9 @@ class Settings(BaseSettings):
     agent_langsmith_endpoint: str = "https://api.smith.langchain.com"
     agent_langsmith_project: str = "job-hunt-os"
     agent_langsmith_timeout_ms: int = 3000
+    # After LangSmith answers 429 because the plan's trace quota is spent, export stops for this long and then tries
+    # once more (a longer Retry-After wins). Graph runs continue untraced meanwhile.
+    agent_langsmith_quota_pause_minutes: int = 60
     # The qualification graph (app.agents.qualification, Phase 3). QUALIFICATION_GRAPH_MODE: off (default; jobs are
     # qualified by the services exactly as before), shadow (they still are, and a bounded number of decided jobs per
     # account a day are re-run through the graph read-only and compared — no paid call unless the paid budget below

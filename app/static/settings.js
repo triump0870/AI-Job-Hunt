@@ -13,6 +13,8 @@ const SETTINGS_SECTIONS = [
   ['applying', 'Auto submit', 'Submit applications for you, saved ATS logins and routes', '08'],
   // Server-wide (admin): the LangGraph switch and graph modes, the application worker, browser-use and tracing.
   ['automation', 'AI agents & automation', 'LangGraph, the application worker and browser-use', '09'],
+  // Recruiter outreach (outreach.js): LinkedIn limits, the invite note, countries and their visa wording.
+  ['outreach', 'Outreach', 'LinkedIn limits, invite note and target countries', '10'],
 ];
 // AI models moved to AI Orchestration → Models (ai_models.js); its direct-provider form ('ai') is still saved here.
 const SETTINGS_FORMS = ['profile', 'preferences', 'resumes', 'resume-data', 'account', 'keys', 'domain'];
@@ -171,6 +173,7 @@ function settingsCanLeave(nextScreen, nextSection) {
 function settingsNavigate(section) {
   const next = settingsSection(section);
   if (!settingsCanLeave('settings', next)) { render(); return; }
+  if (next === 'resumes' && !rdGoTo('list')) { render(); return; }  // the section's own link opens its list
   S.settingsSection = next;
   history.pushState(null, '', `#settings/${next}`);
   render(); document.getElementById('settings-heading')?.focus();
@@ -461,7 +464,7 @@ function renderAutomationSettings() {
     <div class="row gap8">${btn('Discard', 'automation-discard', {}, '', !changes.length)}${btn(label('automation', 'Save changes', 'Saving…'), 'automation-save', {}, 'primary', !changes.length || isBusy('automation'))}</div></footer>` : '';
   return `<div class="am">${summary}${presets}${main}${advanced}${footer}</div>`;
 }
-const SETTINGS_RENDERERS = { automation: renderAutomationSettings, applying: renderApplyingSettings, profile: renderProfileSettings, preferences: renderPreferenceSettings, resumes: renderResumeSettings, 'resume-data': () => renderResumeDataSettings(), account: renderAccountSettings, 'api-keys': renderKeySettings, domain: renderDomainSettings, gmail: () => renderInboxSettings() };
+const SETTINGS_RENDERERS = { automation: renderAutomationSettings, applying: renderApplyingSettings, profile: renderProfileSettings, preferences: renderPreferenceSettings, resumes: renderResumeSettings, 'resume-data': () => renderResumeDataSettings(), account: renderAccountSettings, 'api-keys': renderKeySettings, domain: renderDomainSettings, gmail: () => renderInboxSettings(), outreach: () => typeof renderOutreachSettings === 'function' ? renderOutreachSettings() : loading() };
 function renderSettings() {
   if (D.settingsLoadError) return `<div class="settings-content"><div class="settings-error" role="alert">Settings could not be loaded: ${esc(D.settingsLoadError)}</div>${btn('Try again', 'settings-retry', {}, 'mt16')}</div>`;
   if (!D.profile || !D.settings || !D.prefs) return loading();
@@ -545,18 +548,23 @@ async function saveWorkflowSettings(form = 'workers') {
 function settingsResumeGuard() {
   return !settingsDirty('resumes') || confirm('This action replaces your unsaved resume text. Continue?');
 }
-async function settingsUploadResume(file) {
+// `versionOf`: any version's id, to add the file as a new version of that resume; none, for a new resume.
+async function settingsUploadResume(file, versionOf = null) {
   if (!rdLeaveDraft()) return;  // the uploaded resume is shown next: never with another one's open draft
   let active = false;
   await settingsRun('resumes', async () => {
     const form = new FormData(); form.append('file', file);
+    if (versionOf) form.append('version_of', String(versionOf));
     const out = await api('/api/profile/resume', { method: 'POST', form });
     // An upload never changes the active resume (only your first one becomes active), so unsaved text stays.
-    active = !!out.is_active; RD.viewId = out.resume_id ?? null;
+    active = !!out.is_active; RD.pendingUpload = null;
+    RD.page = 'resume'; RD.viewId = out.resume_id ?? null; RD.tab = 'structured';  // its page, to review it
+    if (typeof setHash === 'function') setHash();
+    RD.uploaded = active ? null : { id: out.resume_id };  // asks once whether to use it instead (rdUploadPrompt)
     if (active) D.profile = await api('/api/profile');
     D.resumeData = await api(rdResumeUrl()); D.resumeChoices = null; RD.changes = null; RD.raw = null;
   }, () => active ? 'Resume uploaded and set as active. Review its data below'
-    : 'Resume uploaded. Review its data below, and make it active when you want it used');
+    : 'Uploaded. Choose above whether to use it now, then review its data below');
 }
 const SETTINGS_ACTIONS = {
   'automation-preset': el => {

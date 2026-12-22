@@ -12,11 +12,20 @@ from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from statistics import median
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from bs4 import BeautifulSoup
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import and_, desc, exists, func, or_, select, update
@@ -44,17 +53,20 @@ from app.prompts import build_evidence_extraction_prompt
 from app.scheduler_hooks import run_soon
 from app.services import (
     approval,
+    approval_review,
     ats_keywords,
+    ats_map,
     domain_match,
     evidence_tags,
     feedback_learning,
+    job_intake,
     ranker,
     resume_length,
     resume_matching,
     resume_verification,
+    review_text,
 )
 from app.services import followups as followup_service
-from app.services.approval import ApprovalRefused
 from app.services.actors import (
     ACTOR_GROUPS,
     BUILTIN,
@@ -75,6 +87,7 @@ from app.services.ai_config import is_free_model
 from app.services.ai_config import resolve as resolve_ai_config
 from app.services.application_inbox import service as inbox_service
 from app.services.application_inbox.classify import HUMAN_REPLY_TYPES
+from app.services.approval import ApprovalRefused
 from app.services.contacts import (
     MAX_RECRUITERS,
     ContactIn,
@@ -91,6 +104,7 @@ from app.services.contacts import (
 from app.services.exports import DOCX_MEDIA_TYPE, markdown_to_docx, packet_filename, packet_slug
 from app.services.external_api import external_client
 from app.services.external_monitoring import run_location
+from app.services.job_intake import PACKET_STATUSES
 from app.services.job_removal import PROTECTED_STATUSES, delete_job
 from app.services.knowledge import question_key
 from app.services.lifecycle import WorkflowState as S
@@ -597,9 +611,9 @@ def _outcomes(apps: list[Application], now: datetime, emails: dict[int, set[str]
         else:
             counts["awaiting"] += 1
     answered = sum(1 for a in apps if _answered(a, emails))
-    buckets = [("awaiting", "Awaiting reply", "#c6cad8"), ("no_response", f"No reply after {GHOSTED_DAYS} days", "#9aa1b2"),
-               ("in_process", "Replied", "#a79bf0"), ("interviewing", "Interviewing", "#0f9c86"),
-               ("offer", "Offer", "#0e7a68"), ("rejected", "Rejected", "#c22f4e"), ("closed", "Closed or on hold", "#e0a136")]
+    buckets = [("awaiting", "Awaiting reply", "#d2c9b7"), ("no_response", f"No reply after {GHOSTED_DAYS} days", "#a89f8f"),
+               ("in_process", "Replied", "#8c826f"), ("interviewing", "Interviewing", "#8f8778"),
+               ("offer", "Offer", "#726a5d"), ("rejected", "Rejected", "#70685b"), ("closed", "Closed or on hold", "#b3aa99")]
     return {"total": len(apps), "response_rate": _pct(answered, len(apps)) if apps else "—", "answered": answered,
             "buckets": [{"id": key, "label": label, "n": counts[key], "pct": _pct(counts[key], len(apps)), "color": color}
                         for key, label, color in buckets if counts[key]]}
@@ -635,12 +649,12 @@ def overview(db: Session = Depends(get_user_db)):
     applied = [j for j in jobs if j.application and j.application.applied_at]
     interviewing = [j for j in applied if (j.application.stage or "") in INTERVIEW_STAGES]
     funnel = [
-        ("Discovered", len(jobs), "", "#c6cad8", "discovery"),
-        ("Shortlisted", len(shortlisted), f"{_pct(len(shortlisted), total)} kept", "#a79bf0", "discovery"),
-        ("Tailored", len(tailored), f"{_pct(len(tailored), len(shortlisted))} of shortlist", "#7c69ee", "tailor"),
-        ("Approved", len(approved), f"{_pct(len(approved), len(tailored))} pass review", "#5b4ae8", "approvals"),
-        ("Applied", len(applied), f"{_pct(len(applied), len(approved))} submitted", "#0f9c86", "tracker"),
-        ("Interviewing", len(interviewing), f"{_pct(len(interviewing), len(applied))} of applied", "#0e7a68", "tracker"),
+        ("Discovered", len(jobs), "", "#d2c9b7", "discovery"),
+        ("Shortlisted", len(shortlisted), f"{_pct(len(shortlisted), total)} kept", "#8c826f", "discovery"),
+        ("Tailored", len(tailored), f"{_pct(len(tailored), len(shortlisted))} of shortlist", "#3d372e", "tailor"),
+        ("Approved", len(approved), f"{_pct(len(approved), len(tailored))} pass review", "#17140f", "approvals"),
+        ("Applied", len(applied), f"{_pct(len(applied), len(approved))} submitted", "#8f8778", "tracker"),
+        ("Interviewing", len(interviewing), f"{_pct(len(interviewing), len(applied))} of applied", "#726a5d", "tracker"),
     ]
 
     by_board: dict[str, dict] = defaultdict(lambda: {"found": 0, "applied": 0, "replies": 0})
@@ -988,9 +1002,9 @@ class BulkTriageIn(BaseModel):
 def apply_triage(job: Job, action: str) -> None:
     if action not in TRIAGE_ACTIONS:
         raise HTTPException(422, "Unknown triage action")
-    if job.status in ("tailored", NEEDS_RETAILOR, "approved", "applied", "pending_approval") and action != "shortlist":
+    if job.status in PACKET_STATUSES and action != "shortlist":
         raise HTTPException(409, "This job already has a tailored packet or application")
-    if job.status not in ("tailored", NEEDS_RETAILOR, "approved", "applied", "pending_approval"):
+    if job.status not in PACKET_STATUSES:
         job.status = TRIAGE_ACTIONS[action]
     job.triaged_at = None if action == "restore" else utcnow()
 
@@ -1144,21 +1158,46 @@ def listing_check_status(since: datetime, db: Session = Depends(get_user_db)):
     return {**job_removal.manual_progress(db, owner, since), "running": job_removal.manual_running(owner)}
 
 
+def fit_rank(db: Session, job: Job) -> dict[str, int] | None:
+    """Where the job's fit score stands among the account's ranked jobs: #position of `of` (ties share a position),
+    and the share of them it beats. Dismissed jobs are left out, except the job itself."""
+    if job.fit_score is None:
+        return None
+    fits = db.scalars(select(Job.fit_score).where(Job.fit_score.is_not(None), Job.id != job.id,
+                                                  Job.status != "dismissed")).all()
+    score = job.fit_score
+    return {"position": 1 + sum(f > score for f in fits), "of": len(fits) + 1,
+            "better_than_pct": round(100 * sum(f < score for f in fits) / (len(fits) + 1))}
+
+
+def job_facts(job: Job) -> dict[str, Any]:
+    """What a person weighs before spending time on a job, as the posting states it. None means not stated: never
+    an estimate. The route is ats_map's deterministic answer to who submits the application."""
+    location = (job.structured_description or {}).get("location_requirements") or {}
+    visa = location.get("visa_sponsorship")
+    where = ats_map.application_route(job)
+    route = None if where["ats"] is None else {
+        "who_applies": where["who_applies"], "label": where["label"],
+        "reason": (f"Job Hunt OS can fill and submit the {where['label']} form after you approve the packet"
+                   if where["who_applies"] == "claude"
+                   else f"{where['note'] or where['label'] + ' applications cannot be automated'}: you submit it")}
+    return {"work_mode": approval_review.work_mode(job), "salary": approval_review.salary(job),
+            "visa_sponsorship": visa if isinstance(visa, bool) else None, "route": route}
+
+
 @router.get("/api/jobs/{job_id}")
 def job_detail(job_id: int, db: Session = Depends(get_user_db)):
     job = get_job(db, job_id)
     resume = latest_resume(db, job.id)
     app = job.application
-    fits = sorted((j for j in db.scalars(select(Job.fit_score).where(Job.fit_score.is_not(None))).all()), reverse=True)
-    rank = None
-    if job.fit_score is not None and fits:
-        rank = round(100 * (fits.index(job.fit_score) + 1) / len(fits))
     steps = [
         ("Discovered", True, ago(job.discovered_at)),
         ("Ranked", job.fit_score is not None, f"fit {job.fit_score:.0f}" if job.fit_score is not None else "not yet"),
-        ("Tailored", resume is not None, f"v{resume.version} · reviewer {resume.reviewer_score:.0f}" if resume and resume.reviewer_score is not None else "not yet"),
+        ("Tailored", resume is not None, (f"v{resume.version}" + (f" · reviewer {resume.reviewer_score:.0f}"
+                                                                  if resume.reviewer_score is not None else ""))
+         if resume else "not yet"),
         ("Approved", bool(app and app.approved_at), day_label(app.approved_at) if app and app.approved_at else "not yet"),
-        ("Applied", bool(app and app.applied_at), day_label(app.applied_at) if app and app.applied_at else "your action"),
+        ("Applied", bool(app and app.applied_at), day_label(app.applied_at) if app and app.applied_at else "not yet"),
     ]
     evidence = db.scalars(select(Evidence).where(Evidence.verified.is_(True))).all()
     gap_notes = []
@@ -1181,7 +1220,7 @@ def job_detail(job_id: int, db: Session = Depends(get_user_db)):
             "description_state": job_description.description_state(job, parse_status),
             "parse_enabled": get_settings().jd_parse_enabled,
             "description_recovery": jd_recovery.status_of(db, job),
-            "rank_pct": rank, "wizard": [{"label": l, "done": d, "meta": m} for l, d, m in steps],
+            "rank": fit_rank(db, job), "facts": job_facts(job), "wizard": [{"label": l, "done": d, "meta": m} for l, d, m in steps],
             "gap_notes": gap_notes, "notes": app.notes if app else "",
             "resume_id": resume.id if resume else None, "pipeline": ranker.pipeline_status(db, job),
             # Which resume ranking and tailoring read for this job now, and the one its latest packet was made from.
@@ -1267,7 +1306,8 @@ def job_from_url(payload: JobUrlIn, db: Session = Depends(get_user_db)):
                                   "missing": missing, "extracted": data})
     ref = hashlib.sha256(payload.url.encode()).hexdigest()[:40]
     job, created = upsert_job(db, source="manual", source_ref=ref, title=data["title"], company=data["company"],
-                              location=data["location"], url=payload.url, description=data["description"])
+                              location=data["location"], url=payload.url, description=data["description"],
+                              extra=job_intake.identity(payload.url, data["title"], data["company"], data["location"]))
     return {"created": created, "job": job_card(job)}
 
 
@@ -1298,7 +1338,8 @@ def job_from_text(payload: JobTextIn, db: Session = Depends(get_user_db)):
     key = url or f"text:{company.casefold()}|{title.casefold()}|{payload.location.strip().casefold()}"
     ref = hashlib.sha256(key.encode()).hexdigest()[:40]
     job, created = upsert_job(db, source="manual", source_ref=ref, title=title, company=company,
-                              location=payload.location.strip(), url=url, description=text)
+                              location=payload.location.strip(), url=url, description=text,
+                              extra=job_intake.identity(url, title, company, payload.location.strip()))
     if created or job.description == text:
         jd_recovery.on_description_changed(db, job, by_user=True)
         db.commit()
@@ -1390,10 +1431,7 @@ class JobDescriptionIn(BaseModel):
 def save_job_description(job_id: int, payload: JobDescriptionIn, request: Request, background: BackgroundTasks,
                          db: Session = Depends(get_user_db)):
     """Set the posting text by hand (typed, pasted or fetched), then parse and rank it."""
-    from app.services import (  # local import, as app.services.sources does
-        jd_recovery,
-        job_description,
-    )
+    from app.services import job_description  # local import, as app.services.sources does
 
     job = job_description.lock_job(db, job_id)
     if job is None:
@@ -1403,15 +1441,8 @@ def save_job_description(job_id: int, payload: JobDescriptionIn, request: Reques
     if len(text) < floor:
         raise HTTPException(422, f"That is too short to rank against — paste the full description (at least {floor} "
                                  "characters)")
-    job.description = text
-    job_description.normalize_job(db, job)
-    # A person's own text: never replaced by recovery, and recovery that has not started is cancelled.
-    jd_recovery.on_description_changed(db, job, by_user=True)
-    job_description.queue_parse(db, job, reason="description_changed")
-    ranker.reopen_for_description(db, job, actor=f"user:{db.info['user_id']}")
-    # A job ranked without a description (or with a different one) is ranked again against the new text.
-    why = ranker.queue_job(db, job, policy=ranker.policy_for(db, job.user_id), actor=f"user:{db.info['user_id']}",
-                           reason="description_changed", force=True)
+    # A person's own text: never replaced by recovery, parsed again, and the job ranked again against it.
+    why = job_intake.replace_description(db, job, text, actor=f"user:{db.info['user_id']}")
     db.commit()
     run_soon(background, request.app, "ranking")
     return {"job": job_card(job), "ranking_queued": why is None, "ranking_skipped": why}
@@ -2014,51 +2045,69 @@ TAILOR_STATUS_FILTERS = {
 }
 APPROVAL_STATUS_FILTERS = {
     "waiting": lambda r: r["status"] == "tailored",
-    "sent_back": lambda r: r["status"] in ("pending_approval", "rejected"),
+    "sent_back": lambda r: r["status"] == "pending_approval",
     "approved": lambda r: r["status"] == "approved",
+    "rejected": lambda r: r["status"] == "rejected",
     "starred": lambda r: r["starred"],
 }
+# What still needs the person's decision: the same statuses the sidebar badge counts (approval_jobs). A sent-back
+# packet stays here — it can be approved as it is at any time.
+TO_DECIDE_STATUSES = ("tailored", "pending_approval")
 PACKET_SORTS = {
     "fit": lambda r: (r["fit"] is None, -(r["fit"] or 0), -r["id"]),
     "reviewer": lambda r: (r["reviewer_score"] is None, -(r["reviewer_score"] or 0), -r["id"]),
     "company": lambda r: (r["company"].lower(), -r["id"]),
     "new": lambda r: (r["discovered_at"],),  # reversed below
+    # The employer's posting date, newest first; a job whose board gave none goes last.
+    "posted": lambda r: (r.get("posted_at") is not None, r.get("posted_at") or ""),  # reversed below: undated last
 }
 
 
 def filter_packet_rows(rows: list[dict], *, q: str, min_fit: int, min_review: int, board: str, status: str,
                        sort: str, status_filters: dict, with_facets: bool, location: str = "all",
-                       easy_apply_only: bool = False):
+                       easy_apply_only: bool = False, max_fit: int = 0, max_review: int = 0,
+                       work_mode: str = "all", salary_only: bool = False):
     """Filter and sort Tailor or Approvals rows. The unfiltered order is kept for sort="" (the screen's default).
 
     Returns the plain list unless `with_facets`, which adds totals and the boards and locations present before
-    filtering.
+    filtering, and how many of the otherwise-filtered rows each status filter would show.
+    `max_fit` and `max_review` are inclusive and leave out unscored jobs, as Discovery's fit bound does.
     """
     if status not in ("all", "") and status not in status_filters:
         raise HTTPException(422, f"Unknown status filter: {status}")
     if sort not in ("", "default") and sort not in PACKET_SORTS:
         raise HTTPException(422, f"Unknown sort: {sort}")
     needle = q.lower().strip()
-    out = [r for r in rows
-           if (not needle or needle in f"{r['title']} {r['company']} {r['location']}".lower())
-           and (not min_fit or (r["fit"] or 0) >= min_fit)
-           and (not min_review or (r["reviewer_score"] or 0) >= min_review)
-           and (board in ("all", "") or r["board"] == board)
-           and (location in ("all", "") or location_key(r["location"]) == location)
-           and (not easy_apply_only or r.get("easy_apply"))
-           and (status in ("all", "") or status_filters[status](r))]
+    matching = [r for r in rows
+                if (not needle or needle in f"{r['title']} {r['company']} {r['location']}".lower())
+                and (not min_fit or (r["fit"] or 0) >= min_fit)
+                and (not max_fit or (r["fit"] is not None and r["fit"] <= max_fit))
+                and (not min_review or (r["reviewer_score"] or 0) >= min_review)
+                and (not max_review or (r["reviewer_score"] is not None and r["reviewer_score"] <= max_review))
+                and (board in ("all", "") or r["board"] == board)
+                and (location in ("all", "") or location_key(r["location"]) == location)
+                and (not easy_apply_only or r.get("easy_apply"))
+                and (work_mode in ("all", "") or (r.get("work_mode") or "not_stated") == work_mode)
+                and (not salary_only or r.get("salary"))]
+    out = [r for r in matching if status in ("all", "") or status_filters[status](r)]
     if sort in PACKET_SORTS:
-        out.sort(key=PACKET_SORTS[sort], reverse=sort == "new")
+        out.sort(key=PACKET_SORTS[sort], reverse=sort in ("new", "posted"))
     if not with_facets:
         return out
     return {"items": out, "total": len(out), "total_all": len(rows), "boards": sorted({r["board"] for r in rows}),
             "locations": location_facets([r["location"] for r in rows]),
-            "easy_apply": sum(1 for r in rows if r.get("easy_apply"))}
+            "easy_apply": sum(1 for r in rows if r.get("easy_apply")),
+            **({"work_modes": dict(Counter(r.get("work_mode") or "not_stated" for r in rows)),
+                "with_salary": sum(1 for r in rows if r.get("salary"))}
+               if rows and "work_mode" in rows[0] else {}),
+            "status_counts": {"all": len(matching), **{k: sum(1 for r in matching if test(r))
+                                                       for k, test in status_filters.items()}}}
 
 
 @router.get("/api/tailor/queue")
-def tailor_queue(q: str = "", min_fit: int = 0, min_review: int = 0, board: str = "all", location: str = "all",
-                 status: str = "all", sort: str = "fit", with_facets: bool = False, db: Session = Depends(get_user_db)):
+def tailor_queue(q: str = "", min_fit: int = 0, max_fit: int = 0, min_review: int = 0, max_review: int = 0,
+                 board: str = "all", location: str = "all", status: str = "all", sort: str = "fit",
+                 with_facets: bool = False, db: Session = Depends(get_user_db)):
     # AI-ranked jobs only reach Tailor once you have confirmed the shortlist in triage.
     jobs = db.scalars(select(Job).where(or_(and_(Job.status.in_(AWAITING_TAILORING_STATUSES),
                                                  Job.triaged_at.is_not(None)),
@@ -2084,7 +2133,7 @@ def tailor_queue(q: str = "", min_fit: int = 0, min_review: int = 0, board: str 
                      "review_reasons": ((resume.reviewer_notes or {}).get("decision_reasons") or [])[:3] if resume else []})
     return filter_packet_rows(rows, q=q, min_fit=min_fit, min_review=min_review, board=board, status=status, sort=sort,
                               status_filters=TAILOR_STATUS_FILTERS, with_facets=with_facets,
-                              location=location)
+                              location=location, max_fit=max_fit, max_review=max_review)
 
 
 def packet(db: Session, job: Job) -> dict:
@@ -2096,10 +2145,10 @@ def packet(db: Session, job: Job) -> dict:
         return base
     edits = resume_edits(db, resume)
     coverage = keyword_coverage(job, resume)
-    notes = resume.reviewer_notes or {}
-    review = ([{"tone": "good", "text": s} for s in notes.get("strengths") or []]
-              + [{"tone": "warn", "text": s} for s in notes.get("improvements") or []]
-              + [{"tone": "bad", "text": s} for s in notes.get("reject_reasons") or []])
+    review = approval_review.review_notes(resume.reviewer_notes or {})
+    # A reviewer may cite "req_024" or "evidence IDs (127, 129)": show what they stand for.
+    for item, text in zip(review, review_text.readable_lines(db, job, [r["text"] for r in review]), strict=True):
+        item["text"] = text
     return {**base, "resume": {
         "id": resume.id, "version": resume.version, "created_at": resume.created_at.isoformat(),
         "generated": ago(resume.created_at), "reviewer_score": resume.reviewer_score, "markdown": resume.markdown,
@@ -2164,11 +2213,16 @@ APPROVAL_QUEUE_STATUSES = ("tailored", "pending_approval", "approved", "rejected
 
 
 @router.get("/api/approvals")
-def approvals(q: str = "", min_fit: int = 0, min_review: int = 0, board: str = "all", location: str = "all",
-              status: str = "all", sort: str = "default", easy_apply_filter: str = Query("all", alias="easy_apply"),
-              with_facets: bool = False, db: Session = Depends(get_user_db)):
+def approvals(q: str = "", min_fit: int = 0, max_fit: int = 0, min_review: int = 0, max_review: int = 0,
+              board: str = "all", location: str = "all", status: str = "all", sort: str = "default",
+              easy_apply_filter: str = Query("all", alias="easy_apply"), work_mode: str = "all",
+              salary: str = "all", with_facets: bool = False, db: Session = Depends(get_user_db)):
     if easy_apply_filter not in ("all", "", "only"):
         raise HTTPException(422, f"Unknown easy_apply filter: {easy_apply_filter}")
+    if work_mode not in ("all", "", "remote", "hybrid", "onsite", "not_stated"):
+        raise HTTPException(422, "work_mode must be remote, hybrid, onsite or not_stated")
+    if salary not in ("all", "", "only"):
+        raise HTTPException(422, f"Unknown salary filter: {salary}")
     jobs = db.scalars(select(Job).where(Job.status.in_(APPROVAL_QUEUE_STATUSES), reviewed_or_approved())
                       .order_by(desc(Job.id))).all()
     inputs = run_inputs(db, jobs)
@@ -2177,16 +2231,36 @@ def approvals(q: str = "", min_fit: int = 0, min_review: int = 0, board: str = "
         resume = latest_resume(db, job.id)
         app = job.application
         age = (f"approved {day_label(app.approved_at)}" if job.status == "approved" and app and app.approved_at
-               else "sent back" if job.status in ("pending_approval", "rejected") else f"tailored {ago(resume.created_at) if resume else ''}")
+               else "sent back" if job.status == "pending_approval" else "rejected" if job.status == "rejected"
+               else f"tailored {ago(resume.created_at) if resume else ''}")
+        pay = approval_review.salary(job)
         rows.append({**job_card(job), "reviewer_score": resume.reviewer_score if resume else None, "age": age,
-                     "waiting": job.status == "tailored",
+                     "work_mode": approval_review.work_mode(job), "salary": pay["text"] if pay else None,
+                     "duplicate_key": approval_review.duplicate_key(job),
+                     "waiting": job.status == "tailored", "to_decide": job.status in TO_DECIDE_STATUSES,
                      "easy_apply": easy_apply(job, inputs.get(job.search_run_id)),
                      "approval_override": bool(app.approval_override) if app else False})
-    # Starred jobs lead the queue, then the ones waiting for a decision.
-    rows.sort(key=lambda r: (not r["starred"], not r["waiting"], r["status"] == "approved"))
-    return filter_packet_rows(rows, q=q, min_fit=min_fit, min_review=min_review, board=board, status=status, sort=sort,
-                              status_filters=APPROVAL_STATUS_FILTERS, with_facets=with_facets,
-                              location=location, easy_apply_only=easy_apply_filter == "only")
+    # Starred jobs lead the queue, then new packets, then sent-back ones; decided jobs last.
+    rows.sort(key=lambda r: (not r["starred"], not r["waiting"], not r["to_decide"], r["status"] == "rejected"))
+    # A rejected job is out of the queue: only the Rejected filter brings it back.
+    rejected = [r for r in rows if r["status"] == "rejected"]
+    if status != "rejected":
+        rows = [r for r in rows if r["status"] != "rejected"]
+    out = filter_packet_rows(rows, q=q, min_fit=min_fit, min_review=min_review, board=board, status=status, sort=sort,
+                             status_filters=APPROVAL_STATUS_FILTERS, with_facets=with_facets,
+                             location=location, easy_apply_only=easy_apply_filter == "only",
+                             max_fit=max_fit, max_review=max_review, work_mode=work_mode,
+                             salary_only=salary == "only")
+    if with_facets:
+        out["min_review_score"] = settings_for(db).min_review_score
+        out["preferred_locations"] = list(get_profile(db).preferred_locations or [])
+        # The Rejected tab counts what the other filters would show, though rejected rows are out of "All".
+        out["status_counts"]["rejected"] = len(filter_packet_rows(
+            rejected, q=q, min_fit=min_fit, min_review=min_review, board=board, status="all", sort="",
+            status_filters=APPROVAL_STATUS_FILTERS, with_facets=False, location=location,
+            easy_apply_only=easy_apply_filter == "only", max_fit=max_fit, max_review=max_review, work_mode=work_mode,
+                             salary_only=salary == "only"))
+    return out
 
 
 @router.get("/api/approvals/{job_id}")
@@ -2196,30 +2270,19 @@ def approval_detail(job_id: int, db: Session = Depends(get_user_db)):
     resume = data["resume"]
     profile = get_profile(db)
     answers = answers_for(db)
-    checklist = []
-    if resume:
-        edits = [e for e in resume["edits"] if e["status"] != "reverted"]
-        cited = sum(1 for e in edits if e["evidence"])
-        rejects = (latest_resume(db, job.id).reviewer_notes or {}).get("reject_reasons") or []
-        body = resume["markdown"].split("## Source Resume")[0]
-        comp = [a for a in answers if a.category == "compensation"]
-        score = resume["reviewer_score"] or 0
-        checklist = [
-            {"label": "Every claim cites evidence", "detail": f"{cited} of {len(edits)} edits traced", "state": "ok" if cited == len(edits) else "warn"},
-            {"label": "No invented experience", "detail": rejects[0] if rejects else "Reviewer raised no unsupported claims", "state": "warn" if rejects else "ok"},
-            {"label": "Contact details present", "detail": "Email and phone on profile" if profile.email and profile.phone else "Add email and phone in Settings", "state": "ok" if profile.email and profile.phone else "warn"},
-            {"label": "One page, ATS-safe", "detail": f"{len(body.split())} words · plain text sections", "state": "ok" if len(body.split()) <= 650 else "warn"},
-            {"label": "Compensation answer", "detail": "Verified answer on file" if any(a.verified for a in comp) else "No verified compensation answer yet", "state": "ok" if any(a.verified for a in comp) else "warn"},
-            {"label": "Reviewer threshold", "detail": f"{score:.0f} vs minimum {data['min_review_score']}", "state": "ok" if score >= data["min_review_score"] else "warn"},
-        ]
+    questions = approval_review.job_answers(db, job)
+    variant = latest_resume(db, job.id)
+    checklist = approval_review.checklist(job, data, variant, profile, answers, questions) if resume else []
     app = job.application
     return {**data, "checklist": checklist, "pipeline": ranker.pipeline_status(db, job),
             "notes": app.notes if app else "", "application_id": app.id if app else None,
             "approval": {"override": bool(app.approval_override), "note": app.approval_note or ""} if app else None,
             "rejection_reasons": [{"id": key, "label": label} for key, label in REJECTION_REASONS.items()],
             "profile": {"name": profile.name, "headline": profile.headline, "location": profile.location},
-            "answers": [{"id": a.id, "question": a.question, "answer": a.answer, "verified": a.verified,
-                         "sensitive": a.sensitive, "category": a.category} for a in answers[:6]]}
+            "answers": questions, "facts": approval_review.facts(db, job, profile),
+            "approve_effect": approval_review.approve_effect(db, job), "role_gaps": approval_review.role_gaps(job),
+            "score_why": approval_review.score_why(variant, data["min_review_score"]),
+            "stale": approval_review.stale(job)}
 
 
 class NotesIn(BaseModel):
@@ -2333,12 +2396,39 @@ def send_back_one(db: Session, job: Job, notes: str | None) -> None:
     preparation.on_decision(db, job, "revise")  # a waiting preparation graph run tailors again (bounded)
 
 
+class RevisionIn(BaseModel):
+    notes: str | None = None  # the notes for yourself; None keeps the ones on file
+    # What the revision should change: the reviewer's findings the person ticked, and their own words.
+    requests: list[str] = Field(default_factory=list, max_length=20)
+    retailor: bool = True  # queue the revision pass now
+
+
+def retailor_sent_back(db: Session, jobs: list[Job], requests: list[str] | None = None) -> dict[str, Any]:
+    """Queue a revision pass for packets just sent back, so "Needs revision" is never a dead end. A job whose
+    preparation graph run is waiting for the decision is left to that run (preparation.on_decision tailors it
+    again), so it is never tailored twice. Returns tailor_tasks.enqueue's {queued, skipped}."""
+    from app.services import preparation, tailor_tasks
+
+    ids, skipped = [], []
+    for job in jobs:
+        if preparation.active_task(db, job.id) is not None:
+            skipped.append({"id": job.id, "reason": "the preparation run revises it"})
+        else:
+            ids.append(job.id)
+    requests = tailor_tasks.person_requests(requests)
+    out = (tailor_tasks.enqueue(db, ids, "tailor", True, revise=True,
+                                options={"person_requests": requests} if requests else None)
+           if ids else {"queued": [], "skipped": []})
+    return {"queued": out["queued"], "skipped": out["skipped"] + skipped}
+
+
 @router.post("/api/jobs/{job_id}/revision")
-def send_back(job_id: int, payload: NotesIn, db: Session = Depends(get_user_db)):
+def send_back(job_id: int, payload: RevisionIn, db: Session = Depends(get_user_db)):
     job = get_job(db, job_id)
     send_back_one(db, job, payload.notes)
     db.commit()
-    return {"ok": True, "status": job.status}
+    retailor = retailor_sent_back(db, [job], payload.requests) if payload.retailor else None
+    return {"ok": True, "status": job.status, "retailor": retailor}
 
 
 # What the approval queue can do to several jobs at once. Approving in bulk only approves packets that cleared
@@ -2395,7 +2485,10 @@ def bulk_approval(payload: BulkApprovalIn, db: Session = Depends(get_user_db)):
     if done and payload.action in ("reject", "approve"):
         feedback_learning.after_feedback(db, db.info["user_id"])
         db.commit()
-    return {"ok": True, "action": payload.action, "done": done, "skipped": skipped}
+    retailor = None
+    if done and payload.action == "revise":
+        retailor = retailor_sent_back(db, list(db.scalars(select(Job).where(Job.id.in_(done))).all()))
+    return {"ok": True, "action": payload.action, "done": done, "skipped": skipped, "retailor": retailor}
 
 
 @router.put("/api/jobs/{job_id}/notes")
@@ -3001,6 +3094,8 @@ class KnowledgeUpdateIn(BaseModel):
     answer_type: str = "text"
     verified: bool = False
     sensitive: bool = False
+    # Answered for one job (the Apply kit): a job-specific answer ("Why this role?") then belongs to that job.
+    for_job_id: int | None = None
 
 
 @router.put("/api/knowledge/{item_id}")
@@ -3008,11 +3103,14 @@ def knowledge_put(item_id: int, payload: KnowledgeUpdateIn, db: Session = Depend
     item = db.get(KnowledgeAnswer, item_id)
     if not item:
         raise HTTPException(404, "Knowledge answer not found")
+    if payload.for_job_id is not None:
+        get_job(db, payload.for_job_id)  # the account's own job, or 404
+        item.source_job_id = payload.for_job_id
     key = question_key(payload.question)
     clash = db.scalar(select(KnowledgeAnswer).where(KnowledgeAnswer.question_key == key, KnowledgeAnswer.id != item.id))
     if clash:
         raise HTTPException(409, "Another saved answer already covers this question")
-    for field, value in payload.model_dump().items():
+    for field, value in payload.model_dump(exclude={"for_job_id"}).items():
         setattr(item, field, value)
     item.question_key = key
     if item.verified and (item.answer or "").strip():

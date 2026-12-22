@@ -19,7 +19,7 @@ The dashboard is a single-page workspace served from `app/static/app.js`; every 
 | Running workers | Every background queue of your account in one place, a tab each: JD parsing, JD recovery, Ranking (the ranking tracker that used to be in Discovery: filtering, queue position and ETA, retry waits, finished rankings, Queue unranked jobs, Remove), Tailoring (the background task list that used to be on the Tailor screen) and Indexing (the retrieval indexer's embedding queue, one row per fact or saved answer), each with a 24-hour activity chart; every task shows its model and route (the model in use, the one its next request goes to, or for a finished task the one its last request used, or "No model call") and, beside it, what moved it off its model (failover, a backup while its model rests, LiteLLM fallback, quality escalation, or a model changed since its last request); plus a Settings tab for processing limits and rate-limit backoff. Kill stops a task and requeues it fresh; Run now puts one first in line past its retry wait, the ranking cadence and any rate-limit backoff; the rate-limit backoff can be reset | `GET /api/workers`, `GET /api/workers/{kind}`, `GET /api/workers/{kind}/activity`, `POST /api/workers/{kind}/tasks/{id}/kill`, `POST /api/workers/{kind}/tasks/{id}/run-now`, `POST /api/workers/{kind}/kill-all`, `POST /api/workers/kill-all`, `POST /api/workers/cooldowns/reset` |
 | Discovery · setup | Saved search setups (named roles × locations × boards, each with its own schedule), run history with what each run searched and pulled, add a job from a URL, an uploaded PDF/DOCX/TXT description or pasted text | `GET/POST /api/search/setups`, `PUT/DELETE /api/search/setups/{id}`, `POST /api/search/setups/{id}/run`, `POST /api/search/setups/{id}/duplicate`, `GET /api/search/apify/runs/{id}/detail`, `POST /api/jobs/from-url`, `POST /api/jobs/read-file`, `POST /api/jobs/from-text` |
 | Tailor | Before → after edits with the evidence each one cites; edit, accept or revert; cover letter; keyword coverage; PDF/DOCX/TXT exports. "Skip tailoring" sends the master resume unchanged (still reviewed) for postings that need no tailoring. The "Bulk tailor" view tailors or skips tailoring for many queued jobs one at a time, with progress and stop | `GET /api/tailor/{job_id}`, `PATCH /api/resumes/{id}/edits/{n}`, `POST /api/jobs/{id}/tailor`, `POST /api/jobs/{id}/skip-tailoring`, `POST /api/jobs/bulk-tailor` |
-| Approvals | Pre-submit checklist, reviewer notes, resume preview, reusable answers, notes; approve opens the apply kit, send a packet back for another tailoring pass, or reject the job outright with an optional reason | `GET /api/approvals/{job_id}`, `POST /api/jobs/{id}/revision`, `POST /api/jobs/{id}/reject` |
+| Approvals | Queue of packets to decide (new and sent back; rejected jobs only under the Rejected filter). Each row shows its reviewer and fit scores plus location, work mode, posted salary and posting date. Postings of one role (same company and title) collapse into one row, and picking that row picks them all. Shift-click picks a range. Filter by work mode; your preferred locations are listed first. The bulk bar spans the page and hides actions that apply to none of the picked jobs. Detail: the role's facts (location, flagged when outside your preferred locations; work mode; posted salary; seniority; apply route) and a decision bar that stays on screen. Pre-submit checks are split into blockers (red), nudges (amber) and passed checks, each with a fix link; the pay check follows this job's own form questions. Then the reviewer's findings, how you meet each assessed requirement (met / partial / missing), and the packet in tabs: full resume, edits you can accept or revert here, and cover letter. Then this job's own application questions (never other jobs' saved answers; a motivation answer written for another job is flagged), and company research. Notes sit beside the decision buttons, and Send back can pass them to the revision. Rows can be filtered to jobs with a posted salary and sorted by posting date; an old or closed posting gets a banner, and "Why 74?" opens the reviewer's own summary, recommendation and reasons. Edits and the cover letter can be changed in place. Approve waits five seconds with Undo before anything reaches the server. The Approve button names what it will do: Approve & auto-apply when guarded auto-submit applies to this job, otherwise Approve → apply kit. Send back asks what to fix and starts the revision pass with those requests. Reject turns the job down with an optional reason. After each decision the next job that needs one opens. Filters fit on one row (search, status, a Filters popover with every other filter, sort); the queue can collapse to a thin strip so the detail takes the width, and a wide detail splits into two columns (what to judge, then the packet). ⤢ or F opens the job full screen, with Previous / Next and decisions that move on inside it. Shortcuts: J/K, F, A, R, X, S, Space and ? | `GET /api/approvals/{job_id}`, `POST /api/jobs/{id}/revision`, `POST /api/jobs/{id}/reject` |
 | Apply kit | Files to upload, answers to paste, link to the posting, confirm "mark applied" | `GET /api/jobs/{id}/apply-kit` |
 | Tracker | Kanban by post-submission stage (drag or "move to"), optional extra stages, timeline, recruiter, interview scheduling, AI follow-up draft | `GET /api/tracker`, `POST /api/applications/{id}/stage`, `POST /api/applications/{id}/events` |
 | AI Orchestration | The pipeline as an interactive graph: every stage, what kind of work it is (AI, deterministic, external, human gate, browser, async), the model each AI worker is assigned and the one that actually answered, live packets, one job's path and trace, model history per worker. The graph is observational; its **Models & routing** workspace is where models are managed (moved from Settings): the route (LiteLLM or direct), each worker's model, the model catalog, tiers and the auto router, the LiteLLM connection and version history, all through draft → preview → apply → version | `GET /api/orchestration/graph`, `GET /api/orchestration/live`, `GET /api/orchestration/jobs/{id}`, `GET /api/orchestration/jobs/{id}/trace`, `GET /api/orchestration/nodes/{id}`, `GET /api/orchestration/nodes/{id}/history`, `GET /api/orchestration/edges/{from}/{to}` |
@@ -178,7 +178,7 @@ With a local Postgres (for example `brew install postgresql@16 && brew services 
 scripts/setup_local_postgres.sh          # creates jobhunt and jobhunt_test for $USER
 ```
 
-Then set `DATABASE_URL=postgresql+psycopg://<your-user>@localhost:5432/jobhunt` in `.env` and start the app; tables are created and migrated on startup. To run the tests on Postgres instead of throwaway SQLite files:
+Then set `DATABASE_URL=postgresql+psycopg://<your-user>@localhost:5432/jobhunt` in `.env` and start the app; tables are created and migrated on startup. The connection pool is `DB_POOL_SIZE` + `DB_POOL_MAX_OVERFLOW` (20 + 20 by default, waiting up to `DB_POOL_TIMEOUT_SECONDS`, 30). A worker holds one connection while its model call runs and takes a second to record the answer, so the total must exceed the workers running at once (the `*_CONCURRENCY` settings) and stay under PostgreSQL's `max_connections`; if you raise worker concurrency, raise the pool with it. A pool that is too small shows up as the whole server pausing with `QueuePool limit ... reached`. To run the tests on Postgres instead of throwaway SQLite files:
 
 ```bash
 TEST_DATABASE_URL=postgresql+psycopg://<your-user>@localhost:5432/jobhunt_test pytest
@@ -758,9 +758,23 @@ version, models resting):
 | Tab | What you do there |
 |---|---|
 | Workers | Pick each worker's model from its row (a tier, a model, or the auto router). **Edit** opens the worker: model, backups (tried in order when the model is rate limited or failing) and on/off; generation settings and quality escalation are folded away. |
-| Models | The catalog from LiteLLM (sync, add a local Ollama model, test, enable), the tiers, and the auto router (folded away). |
+| Models | The catalog from LiteLLM or OpenRouter (sync, add a local Ollama model, test, enable), the tiers, and the auto router (folded away). |
 | Reliability | Automatic failover: on/off, routing algorithm, browser alerts, model health; thresholds folded away. |
 | Settings | The route (LiteLLM gateway or a direct provider), the LiteLLM connection and synchronization, the direct provider's models, version history with roll back, and the audit trail. |
+
+**Sync from OpenRouter** (Models tab; the main button on the direct OpenRouter route) reads OpenRouter's public model
+list (`/api/v1/models`, cached for `MODEL_MARKET_CACHE_HOURS`, no key needed) and shows the top models for what you
+choose: rank by cheapest, largest context, newest or (with `ARTIFICIAL_ANALYSIS_API_KEY`) benchmark quality; must-haves
+free only, JSON output, tools, reasoning, vision, a minimum context and a maximum price; and how many (10 by default,
+up to 50). Only what OpenRouter states counts: a model that does not say it supports something does not pass that
+filter. You tick the ones to add; they join the catalog as `openrouter/<id>` with OpenRouter's context and
+capabilities, unassigned. A later sync refreshes them, keeps a model you removed removed, and never deletes one that
+OpenRouter stopped listing. `GET /api/settings/ai/openrouter/models`, `POST /api/settings/ai/models/sync-openrouter`.
+
+**On the direct OpenRouter route**, a worker whose model (fixed or through its tier) is one you added from OpenRouter
+calls it, with its OpenRouter backups sent as OpenRouter's own fallbacks (then `OPENROUTER_FALLBACK_MODELS`); the
+free-only guard checks every one of them. A worker with nothing assigned, or assigned a LiteLLM model, uses the
+models in Settings exactly as before. Escalation, failover resting and token pacing stay LiteLLM-route features.
 
 ### Saving applies at once
 
@@ -1738,8 +1752,9 @@ Three decisions are open on every packet in **Approvals**:
 | Decision | What happens |
 | --- | --- |
 | **Approve → apply kit** | The packet is approved and the apply kit opens. Submitting stays your action. |
+| **Approve & auto-apply** | Shown instead when your account turned on Auto submit, the server allows it and the job's ATS route supports it: approving queues the guarded submission (`application_execution.on_approved`), which pauses for anything only you can answer. |
 | **Approve anyway** | The same, for a packet the reviewer scored below your minimum. It asks first, shows what is still flagged and takes an optional note. |
-| **Needs revision** | The *packet* goes back for another tailoring pass with your notes. The job stays in the pipeline. |
+| **Send back** | The *packet* goes back for revision. You tick which of the reviewer's findings to fix and can add a note; the revision pass is queued at once (`tailor_tasks` with `revise_from` and `person_requests`; untick *Start the revision now* to only send it back). A job whose preparation run is waiting on your decision is revised by that run instead, never twice. The job stays in the pipeline. |
 | **Reject** | The *job* is turned down: it leaves the approval queue and the pipeline (state `SKIPPED`, status `dismissed`). |
 
 Rejecting asks for a reason — pay, location, seniority, role, company, technology, posting closed, already
@@ -1986,7 +2001,11 @@ Monitoring rows are exactly the same as for any other call.
 Thread ids become keyed pseudonyms. Inputs, prompts, responses and error messages are left out; an error is reduced
 to its class name. Every request body is checked before it is sent, and one that looks like it holds a credential is
 not sent at all. No debug or capture setting changes this. A LangSmith outage is a failed row in Monitoring →
-External APIs (provider `LANGSMITH`) and changes nothing else. These are our own setting names: the SDK's
+External APIs (provider `LANGSMITH`) and changes nothing else. A 429 pauses export in that process: five minutes for
+an ordinary rate limit, `AGENT_LANGSMITH_QUOTA_PAUSE_MINUTES` (60) when the plan's trace quota is spent, or the
+provider's `Retry-After` when that is longer. During a pause graph runs continue untraced and nothing is sent or
+recorded; the pause and its end are in the server log, and the 429 that started it is the one row in Monitoring.
+Restart the server to end a pause early (after upgrading the plan, say). These are our own setting names: the SDK's
 `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` variables have no effect on graph runs.
 
 **Rollback.** Set `AGENT_GRAPHS_ENABLED=false` (and `AGENT_LANGSMITH_EXPORT_ENABLED=false`). Migration 0044 is
@@ -2496,6 +2515,7 @@ Optional limits, in `.env`:
 ```env
 MCP_BULK_TAILOR_LIMIT=10
 MCP_BULK_REVIEW_LIMIT=20
+MCP_BULK_ADD_LIMIT=25             # most jobs one add_jobs_bulk call adds
 MCP_APPLICATION_PAGE_LIMIT=50     # most jobs one list_jobs_for_application page returns
 MCP_PACKET_DIR=./data/packets     # where get_job_packet writes resume files for upload
 ```
@@ -2547,11 +2567,37 @@ In a new Claude Desktop chat, the tools menu should list **job-hunt-os**. Ask:
 Show me the available Job Hunt OS tools.
 ```
 
-You should see `list_jobs_for_tailoring`, `get_tailoring_context`, `save_tailored_resume`, `save_bulk_tailored_resumes`, `list_jobs_for_review`, `get_review_context`, `save_review`, `save_bulk_reviews`, `get_bulk_operation_status`, `list_jobs_for_application`, `get_job_packet`, `find_jobs`, `get_job_documents`, `search_application_knowledge`, `request_human_answer`, `begin_application_submission`, `release_application_claim`, `record_application_result`, `list_followups_due`, `save_followup_draft`, `record_followup_sent`, `skip_followup`, `list_model_sources`, `search_models`, `suggest_models` and `get_model_details`, plus the prompts `tailor_jobs`, `review_applications`, `apply_to_jobs` and `follow_up`. Then ask:
+You should see `list_jobs_for_tailoring`, `get_tailoring_context`, `save_tailored_resume`, `save_bulk_tailored_resumes`, `list_jobs_for_review`, `get_review_context`, `save_review`, `save_bulk_reviews`, `get_bulk_operation_status`, `list_jobs_for_application`, `get_job_packet`, `find_jobs`, `get_job_documents`, `search_application_knowledge`, `request_human_answer`, `begin_application_submission`, `release_application_claim`, `record_application_result`, `list_followups_due`, `save_followup_draft`, `record_followup_sent`, `skip_followup`, `add_job`, `add_jobs_bulk`, `update_job`, `archive_job`, `list_model_sources`, `search_models`, `suggest_models` and `get_model_details`, plus the prompts `tailor_jobs`, `review_applications`, `apply_to_jobs` and `follow_up`. Then ask:
 
 ```text
 Show me the top 5 jobs waiting for tailoring.
 ```
+
+### Adding jobs found elsewhere
+
+Jobs normally arrive through your saved searches. Claude can also add jobs it finds anywhere else — Built In, a company's careers page, Workable, Greenhouse, Lever, Ashby — and they go exactly where a job you add in Discovery goes:
+
+```text
+Add this job: https://builtin.com/job/forward-deployed-engineer-india/12152054 — Forward Deployed Engineer - India at Cursor.
+```
+
+```text
+add_job / add_jobs_bulk   → status discovered, state DISCOVERED, kept by the domain filter (you chose it)
+                          → description recovery (when it has none), parsing and ranking run in the background
+find_jobs                 → the fit score once the ranker has scored it
+update_job                → correct or enrich it; a new description is parsed and ranked again
+archive_job               → put it away (never deleted; restore it in Discovery)
+```
+
+| Tool | Returns / does |
+| --- | --- |
+| `add_job` | `apply_url`, `title` and `company` are required (http/https only; title ≤ 300, company ≤ 200, description ≤ 50,000 characters); `location`, `workplace_type` (`onsite`, `hybrid`, `remote`), `description` (plain text or HTML, reduced to text), `source` (default from the URL: `builtin`, `workable`, `greenhouse`, `lever`, `ashby`, … or `company_site`), `posted_at` (ISO date), `salary` (free text), `notes` and `fetch_description` (default true) are optional. The URL loses its tracking parameters (`utm_*`, `trackingId`, `refId`, `gh_src`, `lever-source`) and `#fragment`. Without a description, the posting is read once over plain HTTP — its JobPosting (JSON-LD) data first, then the site's own API or containers, then the page's main content — with every redirect checked against private addresses; a login wall, challenge, refusal or unreadable page is reported in `warnings` and the job is still saved. No browser and no model are used. Returns `job_id`, `duplicate`, `status`, `state`, `fit_score` (null until the ranker scores it in the background), `ats`, `who_applies`, `apply_url`, `description_chars` and `warnings`. |
+| Duplicates | A posting already saved — the same URL in any form (canonical URL, the stored posting or apply URL), or the same company + title + city (company suffixes such as Inc. ignored) — is never added again: `duplicate: true` with the saved job's `job_id`, `status`, `state` and `matched_by` (`url` or `dedupe_key`), and nothing changes. Use `update_job` to correct it. |
+| `add_jobs_bulk` | `jobs`: a list of `add_job` objects, at most `MCP_BULK_ADD_LIMIT` (default 25). Each item is validated and saved on its own; an invalid one is rejected with its `error` and the others are saved. Per item: `index`, `ok`, `job_id`, `duplicate`, `status` (the job's status, or `REJECTED` / `ERROR`) and `error`; overall `saved`, `created`, `duplicates`, `rejected` and an `operation_id` that `get_bulk_operation_status` reports. |
+| `update_job` | Changes only the fields passed: `title`, `company`, `location`, `workplace_type`, `description`, `apply_url`, `notes`, `posted_at`, `salary`. A new description is treated as your own text (recovery never replaces it), parsed again and the job queued for ranking again (`rescoring: queued`, or `not_queued` with `rescoring_reason`). A job already applied to only takes `notes`; a URL another saved job already has is refused. |
+| `archive_job` | `job_id` and `reason`. The same as Discovery's *Archive*: status `archived`, out of the queue and of ranking, kept for the record — never deleted, and it teaches the domain filter nothing. Refused for a job with a tailored packet or an application; archiving twice returns `already_archived: true`. |
+
+Notes, salary text and the archive reason are kept on the job under `raw.intake`. Posting pages are untrusted data: their text is stored, never followed. These tools never tailor, apply or send anything.
 
 ### Bulk tailoring workflow
 
@@ -2727,6 +2773,45 @@ account. Rows from different sources are joined only on exact ids, and each row 
 The tools never change a worker's model: apply a suggestion in AI Orchestration → Models (draft → preview → apply).
 `MODEL_MARKET_ENABLED=false` stops the web fetches; your gateway, local Ollama and telemetry still answer.
 
+**Worker insights** (AI Orchestration → Models & routing → Workers, `app/services/worker_insights.py`,
+`GET /api/settings/ai/insights`). Each worker's row shows the average prompt its requests sent against its model's
+context window, and opens to:
+
+- **Best so far**: up to three models with at least 20 of that worker's own requests in the last 30 days, ordered by
+  the score Reliability uses (failures first, then schema failures and speed). A LiteLLM fallback's answer counts
+  against the model that was asked.
+- **Worth trying**: models the worker has not tried enough to rank. Evidence, strongest first: how the model did in
+  the account's other workers; how it did across every account on this server; the model market's catalog ranking,
+  read from its cache only so the tab never waits on the web. A model is suggested only when every gate holds, and
+  "unknown" never passes one on its own:
+  1. *Capacity*: the worker's typical request (p90 prompt + p90 answer, never under its registry minimum) fits a
+     known context window, or the model has already answered a request that large for this account. A model that
+     refused a request of that size as too large for its per-minute limit is out.
+  2. *Structured output*, where the worker parses JSON: known to be supported, or 20 of the model's own answers
+     were judged and at least 90% were valid.
+  3. *Quality floor*: at least 90% of the requests behind the evidence succeeded, whatever the model in use does.
+  4. *Comparable evidence*: another worker's requests count only when they were at least half the size of this
+     worker's average prompt.
+  5. *Better than the model in use*, by a margin on the same score. Evidence from another worker or from other
+     accounts is compared on reliability and output quality only, on both sides: speed measured on other prompts
+     never makes a model "better". With too few requests here, the model in use is judged on all its requests.
+
+  The typical request counts prompts the provider did not report at Job Hunt OS's own estimate. An answer a LiteLLM
+  fallback gave is a failure of the model that was asked and never proof of its capacity or JSON support.
+
+  The panel says how many models fell at which gate, so an empty list explains itself.
+- **Switch**: one tap sends the model and its backups in one change. The model it used becomes the first backup, the
+  other backups keep their order, and nothing appears twice. It goes through the normal validate → apply path, so
+  it is one version you can roll back in Settings → History, and an invalid switch is refused like any other save.
+
+No model is asked anything: the ranking is deterministic, and a suggestion never applies itself.
+
+The across-accounts figures are the one read that crosses accounts, and are kept narrow: keyed by the provider's own
+model (never an account's gateway name), rates only (success, schema validity, average latency), and shown only once
+at least `PLATFORM_MODEL_STATS_MIN_ACCOUNTS` (default 3) distinct accounts and 50 requests stand behind a model, so
+no single account's usage can be read from them. `PLATFORM_MODEL_STATS_ENABLED=false` turns them off; on a
+single-account server they are simply empty.
+
 ### 10a. Pre-submit claims and the application worker (Phase 5)
 
 **One submission per posting.** Before anything is submitted — by Claude Desktop, by you from the Apply kit, or (from
@@ -2753,7 +2838,10 @@ PostgreSQL) prepares an approved job's form. It never submits.
 
 Answers come only from your profile's contact fields, the approved packet (resume file, cover letter) and verified
 Knowledge bank answers to the same question. A sensitive answer (work authorization, demographics…) is used only once
-you confirm it for that application (Apply kit → Confirm). A required question nothing answers is saved to the
+you confirm it for that application (Apply kit → Confirm). A "why this role / this company" answer written for another
+job is never sent: the run waits on that question, the Apply kit offers this job's own draft (Job insights drafts one
+instead of copying the other job's), and saving it makes the saved answer this job's (`knowledge.fits_job`).
+A required question nothing answers is saved to the
 Knowledge bank and the run waits until you answer it; optional ones and voluntary self-identification stay empty.
 A login page, a verification code or a CAPTCHA stops the run for you (recorded as the application's blocker); it is
 never worked around. The packet's approval digest is checked when the run is queued and again right before the form
@@ -2851,7 +2939,7 @@ The tools cover jobs **waiting for tailoring**, **waiting for review** and **app
 - **Failed reviews:** `Show me applications rejected during review because of unsupported claims.` (uses `get_bulk_operation_status` decisions and reasons)
 - **Status:** `Show me the status of my latest bulk tailoring operation.`
 
-The built-in MCP prompts **tailor_jobs**, **review_applications** and **apply_to_jobs** (in Claude Desktop's prompt/attachment menu) start each workflow with the rules included.
+The built-in MCP prompts **tailor_jobs**, **review_applications**, **apply_to_jobs** and **outreach_round** (in Claude Desktop's prompt/attachment menu) start each workflow with the rules included.
 
 ### Claude Desktop vs backend mode
 
@@ -2889,7 +2977,8 @@ JOBHUNT_MCP_TOKEN=jhos_mcp_... PYTHONPATH=$PWD .venv/bin/python -m app.mcp
 | No active resume | Add a master resume in Settings → Resumes |
 | No jobs waiting for tailoring | Jobs must be ranked and shortlisted (Discovery → triage). Check the ranking tracker for jobs still ranking |
 | Invalid evidence IDs | Use only IDs from `relevant_evidence` / `verified_evidence`. Unverified evidence must be verified in the Knowledge bank first |
-| Batch limit exceeded | Split the request, or raise `MCP_BULK_TAILOR_LIMIT` / `MCP_BULK_REVIEW_LIMIT` in `.env` |
+| Batch limit exceeded | Split the request, or raise `MCP_BULK_TAILOR_LIMIT` / `MCP_BULK_REVIEW_LIMIT` / `MCP_BULK_ADD_LIMIT` in `.env` |
+| New tools (e.g. `add_job`) missing in Claude Desktop | The server's tool list is read when Claude Desktop starts it. Quit Claude Desktop completely (⌘Q on macOS, not just the window) and reopen it; in Claude Code run `/mcp` and reconnect `job-hunt-os`. Check the tool list with *Show me the available Job Hunt OS tools* |
 | Save rejected by deterministic validation | Read the item's `errors` (code, location, message), fix only what is flagged, and save that item again. Don't add facts to get past validation. |
 
 ### Safety and data rules
@@ -2932,6 +3021,57 @@ Rank / Tailor / Review
       ↓
 Configured Model API
 ```
+
+### 10c. Recruiter outreach (LinkedIn, run by Claude)
+
+Recruiter outreach for jobs abroad that come with visa sponsorship. Job Hunt OS plans and remembers; Claude, in your
+own browser, does every LinkedIn step and records the result through the `outreach_*` tools. **Job Hunt OS never logs
+in to, scrapes or sends anything on LinkedIn**, and it stores no LinkedIn password, cookie or session.
+
+| Step | Job Hunt OS | Claude in your browser |
+| --- | --- | --- |
+| Companies | Holds companies, visa-sponsor evidence (always with its source URL) and a local copy of the IND register (NL) | Researches companies with no register entry and saves the evidence |
+| Search | Plans 1–3 LinkedIn people searches with the country's geo filter; counts searches against the month's budget | Runs the search and submits each results page |
+| Selection | Scores recruiters (hard filters + 0–100 score, tunable in Settings → Outreach) and removes duplicates | Confirms borderline picks |
+| Invites | Builds the queue within the caps; drafts notes of 200 characters or fewer; hands out one invite at a time under a lease | Checks the name in the dialog, sends, records the result |
+| Follow-ups | Lists acceptance checks; offers up to 2 matching open jobs from your pipeline; validates and stores drafts | Writes the message, sends it after your approval, records it |
+
+**Nothing is sent without your approval.** Claude shows you a round's queue and calls `outreach_approve_invite_queue`
+only after your yes (or you press **Approve** in Invite queue on the Outreach screen). Follow-up drafts are approved the
+same way. Before every send Claude calls `outreach_confirm_invite_target` with the name the dialog shows; Job Hunt OS
+answers `go` or records the skip itself (wrong name, LinkedIn asks for the recipient's email, already pending).
+If a lease runs out with no result the invite becomes **uncertain** and is never sent again automatically; settle it
+on the Outreach screen after checking LinkedIn's sent invitations.
+
+Default caps (Settings → Outreach; they fit a free account and reset in your time zone, IST by default):
+
+| Budget | Cap | Resets |
+| --- | --- | --- |
+| Connection invites | 30 a day, 90 a week | Midnight / Monday 00:00 |
+| Invites with a note | 3 a month | The 1st |
+| People searches | 60 a month | The 1st |
+| Follow-up messages | 25 a day | Midnight |
+
+Usage is counted from what really happened (sent invites, counted searches, sent messages), so retries never
+double-count. When LinkedIn shows a limit, Claude records `limit_hit` and **every** queue pauses until the next
+weekly reset; resume early from the Outreach screen.
+
+**Start:** set your invite pitch in Settings → Outreach (one-line pitch, roles, where you are based, sign-off; an empty
+field means no note is drafted, nothing is invented). Then import your tracker — Outreach → Import / export, or ask
+Claude `Import ~/Downloads/Recruiter_Outreach_Tracker.xlsx as a dry run` — so everyone already contacted is in the skip
+list. People are matched by LinkedIn slug; rows without a profile link are matched on name + company and flagged as
+needing a link. Visa-evidence text in the sheet has no source URL, so it is kept as a note, not as evidence.
+Re-importing, or importing an export, changes nothing. Then use the **outreach_round** MCP prompt:
+`Run an outreach round for 5 companies in NL`.
+
+Export (Outreach → Download .xlsx, or `outreach_export_tracker`) writes the tracker's own tabs, header style and status
+dropdowns, a tab per round and a Summary of COUNTIF formulas; it never deletes a tab it did not create.
+
+Optional: `OUTREACH_APIFY_SEARCH_ENABLED=true` plus `OUTREACH_APIFY_PEOPLE_ACTOR` lets an account opt in (Settings →
+Outreach) to running the people search through Apify instead of the browser. Off by default.
+`OUTREACH_WEEKLY_CHECK_INTERVAL_MINUTES` (default 0, off) schedules the weekly check, which only drafts.
+Out of scope: any LinkedIn automation by Job Hunt OS itself, LinkedIn Premium, finding or storing recruiters' email
+addresses, and visa or legal advice (the module records evidence only).
 
 ## 11. Resume Data & Verification
 
@@ -3696,6 +3836,11 @@ no remaining resume supports.
 Every approved job gets a research package: what it pays, what the company says about itself, how it interviews,
 which questions candidates report, preparation written for you, and the questions worth asking each interviewer.
 Every researched fact carries its source, and every item says what kind of statement it is:
+
+Research normally starts when you approve. To see it while you decide, set **Research before approval (minimum
+fit)** in Running workers → Settings → Job insights: a reviewed packet that reaches Approvals with at least that fit is
+researched then (task reason `BEFORE_APPROVAL`, migration `0071`). It is 0 (off) by default, because each such
+packet uses your AI model.
 
 | Kind | Meaning | Example |
 | --- | --- | --- |

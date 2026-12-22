@@ -14,18 +14,18 @@ const RD_FIELDS = {
   summary: [['text', 'Summary', 'textarea']],
   skills: [['name', 'Skill'], ['category', 'Category']],
   experience: [['job_title', 'Job title'], ['company', 'Company'], ['location', 'Location'], ['employment_type', 'Employment type'], ['start_date', 'Start (YYYY-MM)', 'month'], ['end_date', 'End (YYYY-MM)', 'month'], ['is_current', 'Current role', 'bool'], ['technologies', 'Technologies', 'list']],
-  projects: [['name', 'Name'], ['url', 'URL'], ['description', 'Description', 'textarea'], ['technologies', 'Technologies', 'list']],
+  projects: [['name', 'Name'], ['url', 'Link (optional)'], ['image_url', 'Image link (optional)'], ['description', 'Details', 'textarea'], ['result', 'Result', 'textarea'], ['technologies', 'Technologies', 'list']],
   education: [['degree', 'Degree'], ['field_of_study', 'Field of study'], ['institution', 'Institution'], ['university', 'University'], ['location', 'Location'], ['start_date', 'Start (YYYY-MM)', 'month'], ['end_date', 'End (YYYY-MM)', 'month'], ['grade', 'Grade (GPA / %)']],
   certifications: [['name', 'Name'], ['issuer', 'Issuer'], ['issue_date', 'Issued'], ['expiration_date', 'Expires'], ['credential_id', 'Credential ID'], ['url', 'URL']],
   awards: [['title', 'Title'], ['issuer', 'Issuer'], ['date', 'Date'], ['description', 'Description', 'textarea']],
   languages: [['name', 'Language'], ['proficiency', 'Proficiency']],
-  additional_information: [['text', 'Detail', 'textarea']],
+  additional_information: [['text', 'Detail', 'textarea'], ['url', 'Website link (optional)']],
 };
 const RD_BULLETS = { experience: [['achievements', 'Achievements'], ['responsibilities', 'Responsibilities']], projects: [['achievements', 'Achievements']] };
 const RD_STATUS = { VERIFIED: ['✓', 'Verified', 'good'], REJECTED: ['✕', 'Rejected', 'bad'], EDITED: ['!', 'Edited · needs review', 'warn'], UNVERIFIED: ['?', 'Unverified', 'muted'] };
 const RD_STATE = { VERIFIED: ['✓', 'good'], NEEDS_REVIEW: ['!', 'warn'], PARTIAL: ['…', 'brand'], UNVERIFIED: ['?', 'muted'], EMPTY: ['–', 'muted'] };
 const RD_RESUME = { VERIFIED: ['Resume verified', 'good'], NEEDS_REVIEW: ['Needs review', 'warn'], PARTIALLY_VERIFIED: ['Partially verified', 'brand'], UNVERIFIED: ['Unverified', 'muted'] };
-const RD = { tab: 'structured', renaming: null, editing: null, draft: null, decisions: {}, blocking: null, changes: null, raw: null, loading: false, viewId: null };
+const RD = { page: 'list', pendingUpload: null, fetchedFor: null, tab: 'structured', uploaded: null, renaming: null, editing: null, draft: null, decisions: {}, blocking: null, changes: null, raw: null, loading: false, viewId: null };
 
 // The version shown and edited here. Viewing or editing a version never makes it active: only "Make active" does.
 const rdActive = () => D.resumeData?.current || D.resumeData?.active || null;
@@ -60,6 +60,11 @@ function rdApply(detail) {
 async function rdRun(action, success) {
   await settingsRun('resume-data', async () => { await action(); }, success);
 }
+// A version read before the new reader (no extraction record) whose PDF/DOCX is still stored can be read again.
+function rdCanReread(active, version) {
+  return !!(D.resumeData?.extraction_v2 && !active.extraction && version.has_original && /\.(pdf|docx)$/i.test(version.source_filename || ''));
+}
+
 function rdPost(path, body, success) {
   const active = rdActive();
   return rdRun(async () => { rdApply(await api(`/api/resumes/${active.id}/${path}`, { method: 'POST', body })); }, success);
@@ -90,7 +95,7 @@ async function resumeDataSave() {
   await settingsRun('resume-data', async () => {
     try { rdApply(await api(`/api/resumes/${active.id}/structured`, { method: 'PUT', body: { revision: active.revision, data: RD.draft } })); }
     catch (err) {
-      if (err.status === 409) { await resumeDataLoad(); throw new Error(`${err.message} Your edits were not saved.`); }
+      if (err.status === 409) { await resumeDataLoad(); throw new Error(`${err.message} Your edits are still open: check them against the latest data below, then save again.`); }
       throw err;
     }
     rdReset();
@@ -101,8 +106,42 @@ async function resumeDataSave() {
 // A unit's status as a small icon (the word is in its tooltip and for screen readers); for a fact still waiting, how
 // far the reader trusts it when that is less than high (resume extraction V2), with the reasons in its tooltip.
 const RD_CONF = { medium: ['Check', 'warn'], low: ['Low', 'bad'] };
+/* ───────────── read check ───────────── */
+// Signs that the file was read into the wrong places. Deterministic and shown only: nothing is changed or verified.
+// A line that starts mid-sentence ("resulting in …") or a project "name" that is a sentence end ("Chroma.") was split
+// from the line above it; a role without its title or company, or an education entry with only its degree or only its
+// school, lost its other half; a required section with nothing in it was read into another section.
+const RD_MIDSENTENCE = /^[a-z]{2}/;  // "and Chroma", not "iOS" or "eBay"
+function rdReadProblems(data, progress) {
+  const out = [], labels = Object.fromEntries(RD_SECTIONS), blank = v => !String(v || '').trim();
+  const short = text => (text = String(text || '').trim()).length > 90 ? `${text.slice(0, 90).replace(/\s+\S*$/, '')}…` : text;
+  const add = (section, id, label, why) => out.push({ section, id, label: short(label), why });
+  const fragments = (section, bullets) => (bullets || []).forEach(b => { if (RD_MIDSENTENCE.test((b?.text || '').trim())) add(section, b.id, b.text, 'starts mid-sentence: it was split from the line before'); });
+  for (const s of progress?.sections || []) if (s.required && !rdHas(data, s.section)) add(s.section, null, labels[s.section] || s.section, 'is empty: its lines were probably read into another section');
+  for (const role of data.experience || []) {
+    if (blank(role.job_title) || blank(role.company)) add('experience', role.id, rdTitle('experience', role) || rdDates(role) || 'A role', `has no ${blank(role.job_title) ? 'job title' : 'company'}`);
+    for (const [key] of RD_BULLETS.experience) fragments('experience', role[key]);
+  }
+  for (const project of data.projects || []) {
+    const name = String(project.name || '').trim();
+    if (name && (/[.,;:]$/.test(name) || RD_MIDSENTENCE.test(name) || name.split(/\s+/).length > 12)) add('projects', project.id, name, 'reads like part of a sentence, not a project name');
+    else if (/^details\b/i.test(String(project.description || '').trim())) add('projects', project.id, name || 'A project', 'its details start with the heading “Details”');
+    fragments('projects', project.achievements);
+  }
+  for (const entry of data.education || []) {
+    const school = entry.institution || entry.university;
+    if (blank(entry.degree) !== blank(school)) add('education', entry.id, rdTitle('education', entry) || 'An entry', `has no ${blank(entry.degree) ? 'degree' : 'school'}: it may be half of another entry`);
+  }
+  return out;
+}
+let rdSuspect = new Map();  // item id → { section, why } for a line that looks misread, on the resume on screen
 function rdBadge(node) {
   const [icon, label, tone] = RD_STATUS[rdStatus(node)] || RD_STATUS.UNVERIFIED;
+  const why = node?.id && rdSuspect.get(node.id)?.why;
+  const misread = why ? `<span class="pill bad rd-misread" data-rd-misread title="${attr(`Looks misread: ${why}`)}">Misread?<span class="sr-only">: ${esc(why)}</span></span>` : '';
+  return rdStatusBadge(node, icon, label, tone) + misread;
+}
+function rdStatusBadge(node, icon, label, tone) {
   const conf = rdStatus(node) === 'UNVERIFIED' ? rdActive()?.confidence?.[node.id] : null;
   const [clabel, ctone] = (conf && RD_CONF[conf.level]) || [];
   const confidence = clabel ? `<span class="pill ${ctone} rd-conf" data-rd-conf="${conf.level}" title="${attr(`${conf.level === 'low' ? 'Low' : 'Medium'} confidence: ${conf.reasons.join('; ')}`)}">${clabel}<span class="sr-only">: ${esc(conf.reasons.join('; '))}</span></span>` : '';
@@ -155,11 +194,29 @@ function rdTitle(section, item) {
   if (section === 'skills') return item.category ? `${item.name} (${item.category})` : item.name;
   return item.name || item.title || item.text || '';
 }
+// An http(s) URL for a link or image the person typed ("github.com/x" reads as https); anything else (javascript:,
+// data:) is never made clickable or loaded.
+function rdHttpUrl(value) {
+  const text = String(value || '').trim();
+  if (!text || /[\s<>"'`\\]/.test(text)) return '';
+  const href = /^https?:\/\//i.test(text) ? text : /^[a-z][a-z0-9+.-]*:/i.test(text) ? '' : `https://${text.replace(/^\/+/, '')}`;
+  return /^https?:\/\/[^/?#]+\.[^/?#]+/i.test(href) ? href : '';
+}
+function rdLink(value, text) {
+  const href = rdHttpUrl(value);
+  return href ? `<a href="${attr(href)}" target="_blank" rel="noopener noreferrer">${esc(text || value)} ↗</a>` : esc(value || '');
+}
 function rdViewItem(section, item) {
   const meta = [section === 'experience' || section === 'education' ? rdDates(item) : '', item.university, item.location, item.grade, item.issuer, item.issue_date || item.date,
-    (item.technologies || []).join(', '), item.description].filter(Boolean);
+    (item.technologies || []).join(', '), section === 'projects' ? '' : item.description].filter(Boolean);
+  const image = section === 'projects' && rdHttpUrl(item.image_url) ? `<img class="rd-project-image" src="${attr(rdHttpUrl(item.image_url))}" alt="${attr(item.name ? `${item.name} image` : 'Project image')}" loading="lazy" referrerpolicy="no-referrer">` : '';
+  const extra = [
+    section === 'projects' && item.description ? `<p class="rd-text"><span class="caps-sm">Details</span> ${esc(item.description)}</p>` : '',
+    section === 'projects' && item.result ? `<p class="rd-text"><span class="caps-sm">Result</span> ${esc(item.result)}</p>` : '',
+    (section === 'projects' || section === 'additional_information') && item.url ? `<p class="small">${rdLink(item.url, section === 'projects' ? 'Project link' : item.url)}</p>` : '',
+  ].join('');
   const bullets = (RD_BULLETS[section] || []).map(([key, label]) => (item[key] || []).length ? `<div class="rd-bullets"><div class="caps-sm">${label}</div>${item[key].map(b => `<div class="rd-bullet" data-rd-item="${attr(b.id)}">${rdBadge(b)}<span class="grow">${esc(b.text)}</span>${rdItemActions(b)}</div>`).join('')}</div>` : '').join('');
-  return `<article class="rd-item" data-rd-item="${attr(item.id)}"><div class="rd-item-head">${rdBadge(item)}<div class="grow"><strong>${esc(rdTitle(section, item) || 'Untitled')}</strong>${meta.length ? `<p>${esc(meta.join(' · '))}</p>` : ''}</div>${rdItemActions(item)}</div>${bullets}</article>`;
+  return `<article class="rd-item" data-rd-item="${attr(item.id)}"><div class="rd-item-head">${rdBadge(item)}${image}<div class="grow"><strong>${esc(rdTitle(section, item) || (section === 'additional_information' && item.url ? 'Website link' : 'Untitled'))}</strong>${meta.length ? `<p>${esc(meta.join(' · '))}</p>` : ''}${extra}</div>${rdItemActions(item)}</div>${bullets}</article>`;
 }
 function rdInput(path, label, kind, value) {
   const id = `rd-${path.replace(/\./g, '-')}`;
@@ -203,8 +260,13 @@ function rdSectionCard(section, label, data, progress) {
   }
   const locked = isBusy('settings-resume-data') || (RD.editing && !editing);
   const pending = (state.counts?.UNVERIFIED || 0) + (state.counts?.EDITED || 0);
+  // A section with a line that looks misread is not verified wholesale: fix (Edit) or reject those lines first.
+  const misread = [...rdSuspect.values()].some(p => p.section === section);
+  const verifyAll = !pending ? '' : misread
+    ? `<span class="xs muted" data-rd-verify-held title="Verify the other lines one by one, or fix the flagged ones with Edit">Fix the lines marked Misread? first</span>`
+    : btn(`Verify all ${pending}`, 'rd-verify-section', { section }, 'sm', locked);
   const buttons = editing ? `${btn('Cancel', 'rd-cancel', {}, 'sm')}${btn('Save section', 'settings-save', { form: 'resume-data' }, 'sm primary', !resumeDataDirty())}`
-    : `${pending ? btn(`Verify all ${pending}`, 'rd-verify-section', { section }, 'sm', locked) : ''}${btn('Edit', 'rd-edit', { section }, 'sm', locked)}`;
+    : `${verifyAll}${btn('Edit', 'rd-edit', { section }, 'sm', locked)}`;
   const count = list && !editing && value.length ? `<span class="faint small">${value.length}</span>` : '';
   return `<section class="settings-group rd-section" id="rd-section-${section}" data-rd-section="${section}"><div class="row between gap10 wrap mb12"><div class="row gap8"><span class="pill ${tone}" aria-label="${attr(state.state)}">${icon}</span><h3>${esc(label)}</h3>${count}${state.required ? '<span class="xs muted">required</span>' : ''}</div><div class="row gap6 wrap">${buttons}</div></div>${body}</section>`;
 }
@@ -265,27 +327,72 @@ const RD_POLICY_SOURCES = [
   ['structured', 'Structured data', 'The resume is built from its data: your corrections are used everywhere (titles, employers, dates, education). Rejected facts are left out; unverified facts are claimed only as allowed below.'],
   ['master_text', 'Resume text as written', 'The resume’s own text: its role headings and bullets, used as-is. Corrections to its data are not applied.'],
 ];
+// The roles a resume is tagged with, across its domains, as written.
+const rdRolesOf = v => [...new Set([...(v?.domains || []).flatMap(g => g?.roles || []), ...(v?.roles || [])])];
+// Every role name the screen knows: the tag catalog's suggestions and every resume's tags.
+const rdKnownRoles = () => [...(typeof D !== 'undefined' && D.resumeCatalog || []).flatMap(c => c.roles || []), ...((typeof D !== 'undefined' && D.resumeData?.versions) || []).flatMap(rdRolesOf)];
+// A role typed but not finished: its last word is a short start of a longer known role ("Sta" of "Staff Engineer",
+// "Lead Eng" of "Lead Engineer"). A complete role that another one extends ("AI Engineer", "AI Engineering Manager")
+// is not partial.
+function rdRoleLooksPartial(text, known = rdKnownRoles()) {
+  const t = String(text || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!t || t.split(' ').pop().length > 3) return false;
+  return known.map(k => String(k).trim().toLowerCase().replace(/\s+/g, ' ')).some(k => k !== t && k.startsWith(t) && /[a-z0-9]/.test(k[t.length]));
+}
+// What to fix in a resume's tags: an unfinished role, and roles another resume targets too (a job with that title
+// then fits both about equally, and the active resume is used). `others`: the other resumes' current versions.
+function rdTagWarnings(v, others) {
+  const roles = rdRolesOf(v), out = [];
+  const partial = roles.filter(r => rdRoleLooksPartial(r));
+  if (partial.length) out.push(`<div class="xs rd-tag-warn" data-rd-tag-partial>⚠ ${partial.map(r => `“${esc(r)}”`).join(', ')} look${partial.length === 1 ? 's' : ''} unfinished: use Edit tags to complete or remove ${partial.length === 1 ? 'it' : 'them'}.</div>`);
+  for (const other of others) {
+    if (other.id === v.id) continue;
+    const theirs = new Set(rdRolesOf(other).map(r => r.toLowerCase()));
+    const shared = roles.filter(r => theirs.has(r.toLowerCase()));
+    if (shared.length) out.push(`<div class="xs muted rd-tag-warn" data-rd-tag-shared="${other.id}">Also targeted by <b>${esc(other.name || 'another resume')}</b>: ${esc(shared.join(', '))}. A job with one of these titles fits both, so the active resume is used unless the job’s domain words clearly favour one.</div>`);
+  }
+  return out.join('');
+}
 function rdLocked() { return isBusy('settings-resume-data') || !!RD.editing; }
-// One resume in the library: name, how far its data is reviewed, its target roles; one button to open it, and the
-// rest (rename, make active, download, delete) in its menu.
-function rdResumeCard(v, current) {
-  const locked = rdLocked(), viewing = current && v.id === current.id;
-  const kind = v.file ? esc((v.file.filename.split('.').pop() || 'file').toUpperCase().slice(0, 4)) : 'TXT';
-  const source = v.file ? `${esc(v.file.filename)} · ${Math.max(1, Math.round(v.file.size / 1024))} KB` : 'Created from text';
+
+/* ───────────── resumes and their versions ───────────── */
+// A resume ("AI Engineer resume") is one or more versions: rows that share family_id (the server's
+// resume_verification.family_of). Its current version, the one the list shows and jobs are matched to, is its active
+// one, else its newest.
+const rdFamilyKey = v => v.family_id || v.id;
+function rdFamilies(versions = D.resumeData?.versions || []) {
+  const groups = new Map();
+  for (const v of versions) groups.set(rdFamilyKey(v), [...(groups.get(rdFamilyKey(v)) || []), v]);
+  return [...groups].map(([key, rows]) => {
+    rows.sort((a, b) => b.version - a.version);
+    const current = rows.find(r => r.is_active) || rows[0];
+    return { key, rows, current, name: current.name || 'Resume', active: rows.some(r => r.is_active), archived: rows.every(r => r.archived_at) };
+  }).sort((a, b) => (b.active - a.active) || (b.current.version - a.current.version));
+}
+const rdFamilyOf = id => rdFamilies().find(f => f.rows.some(r => r.id === Number(id))) || null;
+// "Version 2": numbered within its resume, first upload 1 (the server's version is a number across all resumes).
+const rdVersionNo = (family, v) => family.rows.length - family.rows.indexOf(family.rows.find(r => r.id === v.id) || v);
+const rdKind = v => v.file ? esc((v.file.filename.split('.').pop() || 'file').toUpperCase().slice(0, 4)) : 'TXT';
+const rdSource = v => v.file ? `${esc(v.file.filename)} · ${Math.max(1, Math.round(v.file.size / 1024))} KB` : 'Created from text';
+const rdShortDate = iso => iso ? new Date(iso + (iso.endsWith('Z') ? '' : 'Z')).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+// One resume in the list: name, how far its current version is reviewed, its target roles; Open goes to its page.
+function rdResumeCard(family, others) {
+  const locked = rdLocked(), v = family.current, n = family.rows.length;
   const status = (RD_RESUME[v.verification_status] || RD_RESUME.UNVERIFIED)[0], percent = v.reviewed_percent ?? 0;
-  const menu = `<details class="rd-menu"><summary class="btn sm ghost" aria-label="More actions for ${attr(v.name || 'resume')}">⋯</summary><div class="rd-menu-list">${btn('Rename', 'rd-rename', { id: v.id, name: v.name || '' }, 'sm', locked)}${v.is_active ? '' : btn('Make active', 'rd-activate', { id: v.id }, 'sm', locked)}${v.has_original ? `<a class="btn sm" href="/api/resumes/${v.id}/original">Download original</a>` : ''}${v.is_active ? '' : btn('Delete', 'rd-delete-version', { id: v.id, name: `${v.name || 'Resume'} · v${v.version}` }, 'sm danger', locked)}</div></details>`;
-  return `<article class="rd-lib-row${viewing ? ' is-viewing' : ''}" data-rd-resume="${v.id}"${viewing ? ' aria-current="true"' : ''}>
-    <div class="settings-file-icon" aria-hidden="true">${kind}</div>
-    <div class="grow">${RD.renaming === v.id ? rdRenameEditor(v) : `<div class="row gap8 wrap" style="align-items:center"><strong>${esc(v.name || 'Resume')} · v${v.version}</strong>${v.is_active ? pill('Active', 'good') : ''}</div>`}
-      <div class="rd-lib-meta"><span class="rd-mini-progress" aria-hidden="true"><span style="width:${percent}%"></span></span><span>${percent}% reviewed · ${esc(status)}</span><span class="faint">${source}${v.setups?.length ? ` · used by ${esc(v.setups.map(x => x.name).join(', '))}` : ''}</span></div>
-      <div class="rd-roles" title="Jobs whose title names one of these roles are ranked and tailored with this resume">${resumeTags('version', v.id, v.domain, v.roles || [], v.domains)}</div>
+  const setups = [...new Map(family.rows.flatMap(r => r.setups || []).map(x => [x.id, x])).values()];
+  const menu = `<details class="rd-menu"><summary class="btn sm ghost" aria-label="More actions for ${attr(family.name)}">⋯</summary><div class="rd-menu-list">${btn('Rename', 'rd-rename', { id: v.id, name: family.name }, 'sm', locked)}${family.archived ? btn('Restore', 'rd-archive', { id: v.id, archived: 0 }, 'sm', locked) : `${family.active ? '' : btn('Make active', 'rd-activate', { id: v.id }, 'sm', locked)}${family.active ? '' : btn('Archive', 'rd-archive', { id: v.id, archived: 1 }, 'sm', locked)}`}</div></details>`;
+  return `<article class="rd-lib-row" data-rd-family="${family.key}" data-rd-resume="${v.id}">
+    <div class="settings-file-icon" aria-hidden="true">${rdKind(v)}</div>
+    <div class="grow">${RD.renaming === v.id ? rdRenameEditor(v) : `<div class="row gap8 wrap" style="align-items:center"><strong>${esc(family.name)}</strong>${family.active ? pill('Active', 'good') : ''}${n > 1 ? `<span class="xs muted">${n} versions</span>` : ''}</div>`}
+      <div class="rd-lib-meta"><span class="rd-mini-progress" aria-hidden="true"><span style="width:${percent}%"></span></span><span>${percent}% reviewed · ${esc(status)}</span><span class="faint">${rdSource(v)}${setups.length ? ` · used by ${esc(setups.map(x => x.name).join(', '))}` : ''}</span></div>
+      ${family.archived ? '' : `<div class="rd-roles" title="Jobs whose title names one of these roles are ranked and tailored with this resume">${resumeTags('version', v.id, v.domain, v.roles || [], v.domains)}</div>${rdTagWarnings(v, others)}`}
     </div>
-    <div class="row gap6 rd-lib-actions">${viewing ? pill('Open', 'brand') : btn('Review', 'rd-view', { id: v.id }, 'sm', locked)}${menu}</div>
+    <div class="row gap6 rd-lib-actions">${btn('Open', 'rd-open', { id: v.id }, 'sm', locked)}${menu}</div>
   </article>`;
 }
-// Renaming changes only the label: the file, data, tags, verification and the active resume stay as they are.
+// Renaming changes only the label (every version's): files, data, tags, verification and the active resume stay.
 function rdRenameEditor(v) {
-  return `<div class="row gap8 wrap" style="align-items:center" data-rd-rename="${v.id}">${inputF('rdname', 'name', v.name || '', `maxlength="300" aria-label="Resume name" style="margin:0;flex:0 1 320px;min-width:0" data-enter="rd-rename-save" data-id="${v.id}"`)}<span class="small muted">· v${v.version}</span>${btn(label('rdRename', 'Save name', 'Saving…'), 'rd-rename-save', { id: v.id }, 'sm primary', isBusy('rdRename'))}${btn('Cancel', 'rd-rename-cancel', {}, 'sm')}</div>`;
+  return `<div class="row gap8 wrap" style="align-items:center" data-rd-rename="${v.id}">${inputF('rdname', 'name', v.name || '', `maxlength="300" aria-label="Resume name" style="margin:0;flex:0 1 320px;min-width:0" data-enter="rd-rename-save" data-id="${v.id}"`)}${btn(label('rdRename', 'Save name', 'Saving…'), 'rd-rename-save', { id: v.id }, 'sm primary', isBusy('rdRename'))}${btn('Cancel', 'rd-rename-cancel', {}, 'sm')}</div>`;
 }
 // Re-matching jobs to the resume tags (POST /api/jobs/resume/rematch): above the list, so it is found right after
 // tagging. The person narrows the jobs (stage, when found, search, board); a dry run counts them as the filters change,
@@ -335,25 +442,69 @@ function rdRematchBar(versions) {
     <div class="row gap8 wrap mt10" style="align-items:center">${btn(label('resumeRematch', `Re-match ${n} job${n === 1 ? '' : 's'}`, 'Re-matching…'), 'rm-run', {}, 'sm primary', isBusy('resumeRematch') || !n || R.loading)}${btn('Close', 'rm-close', {}, 'sm')}<span class="settings-help">Jobs that switch are ranked again; tailored ones are re-tailored when automatic tailoring is on. Approved, applied and pinned jobs never move.</span></div>
   </div>`;
 }
-function rdResumeList(current) {
-  const versions = D.resumeData.versions || [];
+// Right after an upload that did not become active: the person most likely meant to replace their resume, so ask once
+// rather than leave the old one in use without a word. Keeping both is just as valid (a resume for other roles).
+function rdUploadPrompt(versions) {
+  const up = RD.uploaded, fresh = up && versions.find(v => v.id === up.id), active = versions.find(v => v.is_active);
+  if (!fresh || fresh.is_active || !active) return '';
+  const locked = rdLocked(), tagged = rdRolesOf(fresh).length || fresh.domain;
+  const sameResume = rdFamilyKey(fresh) === rdFamilyKey(active);
+  const what = sameResume ? 'this new version' : `“${esc(fresh.name || 'your new resume')}”`;
+  return `<div class="settings-notice mb12" data-rd-upload-prompt="${fresh.id}"><strong>${sameResume ? 'The new version is uploaded, but the previous one is still the one used' : `“${esc(fresh.name || 'Your new resume')}” is uploaded, but “${esc(active.name || 'your active resume')}” is still the one used`}</strong><p>Use ${what} for ranking, tailoring and review from now on, or keep ${sameResume ? 'using the previous one' : 'both'}${tagged || sameResume ? '' : ' and tag the new one’s target roles so jobs with those titles use it'}.</p><div class="row gap8 wrap mt8">${btn(sameResume ? 'Use the new version' : `Use “${esc(fresh.name || 'new resume')}” instead`, 'rd-activate', { id: fresh.id }, 'sm primary', locked)}${btn(sameResume ? 'Not now' : 'Keep both', 'rd-upload-keep', {}, 'sm', locked)}</div></div>`;
+}
+// A file picked in the list: a new resume, or a new version of one (preselected when a resume has that file name).
+function rdUploadChooser(families) {
+  const up = RD.pendingUpload;
+  if (!up) return '';
+  const locked = isBusy('settings-resumes'), target = String(up.target);
+  const options = families.map(f => `<option value="${f.key}" ${target === String(f.key) ? 'selected' : ''}>${esc(f.name)}${f.archived ? ' (archived)' : ''}</option>`).join('');
+  const radio = (value, text, extra = '') => `<label class="settings-check" style="align-items:center"><input type="radio" name="rd-upload-as" data-act-change="rd-upload-as" value="${value}" ${(value === 'new') === (target === 'new') ? 'checked' : ''}> ${text}${extra}</label>`;
+  return `<div class="settings-notice mb12" data-rd-upload-chooser><strong>Add “${esc(up.file.name)}” as…</strong>
+    <div class="col gap8 mt8">${radio('version', 'A new version of', ` <select class="select" style="margin:0;width:auto;padding:6px 8px" data-act-change="rd-upload-target" aria-label="Resume this is a version of">${options}</select>`)}${radio('new', 'A new resume, for other roles')}</div>
+    <p class="settings-help mt8">A new version keeps its resume’s name and target roles. Neither choice changes which resume is used until you say so.</p>
+    <div class="row gap8 wrap mt8">${btn(label('settings-resumes', 'Upload', 'Uploading…'), 'rd-upload-go', {}, 'sm primary', locked)}${btn('Cancel', 'rd-upload-cancel', {}, 'sm', locked)}</div></div>`;
+}
+function rdResumeList() {
+  const versions = D.resumeData.versions || [], families = rdFamilies(versions);
+  const shown = families.filter(f => !f.archived), archived = families.filter(f => f.archived);
+  const others = shown.map(f => f.current);
   const accept = 'accept=".txt,.pdf,.docx" aria-label="Upload resume"';
   const upload = versions.length ? `<label class="btn sm primary rd-upload" for="resume-file" title="PDF, DOCX or TXT · up to ${BOOT.max_upload_mb} MB">＋ Upload resume<input type="file" id="resume-file" ${accept}></label>` : '';
-  const rows = versions.map(v => rdResumeCard(v, current)).join('')
-    || `<div class="settings-empty"><strong>Your experience starts here</strong><p>Upload a resume to make your applications more personal. It is read into data you review and verify here.</p></div><label class="settings-upload" for="resume-file"><strong>＋ Upload your resume</strong><span>PDF, DOCX or TXT · up to ${BOOT.max_upload_mb} MB</span><input type="file" id="resume-file" ${accept}></label>`;
+  const rows = shown.map(f => rdResumeCard(f, others)).join('')
+    || (versions.length ? '<p class="settings-help">Every resume is archived. Restore one below, or upload a new one.</p>' : `<div class="settings-empty"><strong>Your experience starts here</strong><p>Upload a resume to make your applications more personal. It is read into data you review and verify here.</p></div><label class="settings-upload" for="resume-file"><strong>＋ Upload your resume</strong><span>PDF, DOCX or TXT · up to ${BOOT.max_upload_mb} MB</span><input type="file" id="resume-file" ${accept}></label>`);
+  const shelf = archived.length ? settingsDetails('resume-archived', `Archived · ${archived.length}`, `<p class="settings-help mb8">Archived resumes are never matched to new jobs. Jobs that already use one keep it.</p><div class="rd-library-list">${archived.map(f => rdResumeCard(f, [])).join('')}</div>`) : '';
   return `<section class="settings-group rd-library"><div class="row between gap10 wrap mb12"><div class="settings-group-title" style="margin:0"><h3>Your resumes</h3><p>The active resume is used for ranking, tailoring and review, unless a job’s title matches another resume’s target roles. Uploading never changes which one is active.</p></div>${upload}</div>
-    ${rdRematchBar(versions)}<div class="rd-library-list">${rows}</div></section>`;
+    ${rdUploadChooser(families)}${rdUploadPrompt(versions)}${rdRematchBar(versions.filter(v => !v.archived_at))}<div class="rd-library-list">${rows}</div>${shelf}</section>`;
 }
-// Everything that changes how resumes are read and used, in one place, folded away by default.
-function rdOptions() {
+// How AI uses every resume: on the list, not folded away, because it decides what tailoring and ranking may claim.
+function rdAiUse() {
   const policy = D.resumeData.policy || {};
-  return settingsDetails('resume-options', 'Reading, AI and policy options', `
-    <div class="caps-sm mb8">Reading new uploads</div>
-    <label class="settings-check" for="rd-extraction-v2"><input type="checkbox" id="rd-extraction-v2" data-act-change="rd-extraction-v2" ${D.resumeData.extraction_v2 ? 'checked' : ''}> Read PDF uploads with the new reader</label><p class="settings-help rd-option-help">Reads the text a PDF states for ligatures (“Kafka”, not “Kaga”) and joins words a line break split.</p>
-    <label class="settings-check mt8" for="rd-ai-only"><input type="checkbox" id="rd-ai-only" data-act-change="rd-ai-only" ${D.resumeData.ai_only ? 'checked' : ''}> Structure uploads with AI only</label><p class="settings-help rd-option-help">The Resume Parser model reads a new upload right away; the quick parse is kept only as a fallback.</p>
-    <div class="caps-sm mt16 mb8">What AI works from (every resume)</div>
-    <fieldset class="settings-options" style="border:0;padding:0;margin:0 0 10px"><legend class="sr-only">Resume source for AI</legend>${RD_POLICY_SOURCES.map(([value, title, help]) => `<label class="settings-check" style="align-items:flex-start"><input type="radio" name="rd-resume-source" data-act-change="rd-policy-source" value="${value}" ${(policy.resume_source || 'structured') === value ? 'checked' : ''}><span><b>${title}</b><br><span class="settings-help">${help}</span></span></label>`).join('')}</fieldset>
+  return settingsGroup('How AI uses your resumes', 'For every resume. Saved as soon as you change it.', `
+    <fieldset class="settings-options" style="border:0;padding:0;margin:0 0 10px" data-rd-ai-use><legend class="sr-only">What AI works from</legend>${RD_POLICY_SOURCES.map(([value, title, help]) => `<label class="settings-check" style="align-items:flex-start"><input type="radio" name="rd-resume-source" data-act-change="rd-policy-source" value="${value}" ${(policy.resume_source || 'structured') === value ? 'checked' : ''}><span><b>${title}</b><br><span class="settings-help">${help}</span></span></label>`).join('')}</fieldset>
     <div class="settings-checks" style="margin-top:6px"><label class="settings-check" for="rd-policy-allow"><input type="checkbox" id="rd-policy-allow" data-act-change="rd-policy" data-key="allow_unverified_resume_facts" ${policy.allow_unverified_resume_facts ? 'checked' : ''}> Allow unverified facts in tailored resumes and follow-ups</label><label class="settings-check" for="rd-policy-rank"><input type="checkbox" id="rd-policy-rank" data-act-change="rd-policy" data-key="ranking_uses_unverified" ${policy.ranking_uses_unverified ? 'checked' : ''}> Let ranking read unverified facts as lower-confidence context</label></div>`);
+}
+// The resume's page, above the review of the version on screen: its name, its versions and its target roles.
+function rdResumePage(current) {
+  const family = rdFamilyOf(current.id) || { key: current.id, rows: [current], current, name: current.name || 'Resume', active: current.is_active, archived: !!current.archived_at };
+  const locked = rdLocked(), others = rdFamilies().filter(f => !f.archived && f.key !== family.key).map(f => f.current);
+  const head = family.current;
+  const versions = family.rows.map(v => {
+    const viewing = v.id === current.id, status = (RD_RESUME[v.verification_status] || RD_RESUME.UNVERIFIED)[0];
+    const actions = [viewing ? pill('Viewing', 'brand') : btn('View', 'rd-view', { id: v.id }, 'sm', locked),
+      v.is_active ? '' : btn('Make active', 'rd-activate', { id: v.id }, 'sm ghost', locked),
+      v.has_original ? `<a class="btn sm ghost" href="/api/resumes/${v.id}/original">Download</a>` : '',
+      v.is_active ? '' : btn('Delete', 'rd-delete-version', { id: v.id, name: `${family.name} · version ${rdVersionNo(family, v)}` }, 'sm ghost', locked)].join('');
+    return `<div class="rd-version-row${viewing ? ' is-viewing' : ''}" data-rd-resume="${v.id}"${viewing ? ' aria-current="true"' : ''}><div class="grow"><div class="row gap8 wrap" style="align-items:center"><strong>Version ${rdVersionNo(family, v)}</strong>${v.is_active ? pill('Active', 'good') : ''}<span class="xs muted">${esc(rdShortDate(v.created_at))}</span></div><div class="xs muted">${rdSource(v)} · ${v.reviewed_percent ?? 0}% reviewed · ${esc(status)}</div></div><div class="row gap6 wrap">${actions}</div></div>`;
+  }).join('');
+  const title = RD.renaming === head.id ? rdRenameEditor(head) : `<div class="row gap8 wrap" style="align-items:center"><h3 class="rd-page-title">${esc(family.name)}</h3>${family.active ? pill('Active', 'good') : ''}${btn('Rename', 'rd-rename', { id: head.id, name: family.name }, 'sm ghost', locked)}</div>`;
+  const archived = family.archived ? `<div class="settings-notice mb12" data-rd-archived-notice><strong>This resume is archived</strong><p>It is never matched to new jobs. Restore it to use it again.</p><div class="mt8">${btn('Restore', 'rd-archive', { id: head.id, archived: 0 }, 'sm primary', locked)}</div></div>` : '';
+  const accept = 'accept=".txt,.pdf,.docx"';
+  return `<nav class="rd-crumbs mb12">${btn('← All resumes', 'rd-back', {}, 'sm ghost')}</nav>
+    <section class="settings-group rd-page" data-rd-page="${family.key}">${archived}${rdUploadPrompt(D.resumeData.versions || [])}
+      <div class="row between gap10 wrap" style="align-items:flex-start"><div class="grow">${title}</div><div class="row gap6 wrap"><label class="btn sm rd-upload" for="resume-file-version" title="PDF, DOCX or TXT · up to ${BOOT.max_upload_mb} MB">＋ Upload a new version<input type="file" id="resume-file-version" data-version-of="${head.id}" ${accept} aria-label="Upload a new version of ${attr(family.name)}"></label>${family.active || family.archived ? '' : btn('Archive', 'rd-archive', { id: head.id, archived: 1 }, 'sm ghost', locked)}</div></div>
+      ${family.archived ? '' : `<div class="rd-roles mt8" title="Jobs whose title names one of these roles are ranked and tailored with this resume"><div class="caps-sm">Target roles</div>${resumeTags('version', head.id, head.domain, head.roles || [], head.domains)}</div>${rdTagWarnings(head, others)}`}
+      <div class="caps-sm mt16 mb8">${family.rows.length === 1 ? 'Version' : `Versions · ${family.rows.length}`}</div><div class="rd-versions">${versions}</div>
+    </section>`;
 }
 // The AI structuring of this version (resume_parsing on the server): running, or how it ended. While it runs the
 // screen re-reads the resume every few seconds, so the filled data or the comparison shows up without a reload.
@@ -389,6 +540,8 @@ function rdHeader() {
   const active = rdActive(), p = active.progress, [statusLabel, tone] = RD_RESUME[active.verification_status] || RD_RESUME.UNVERIFIED;
   const blocking = RD.blocking || p.blocking;
   const locked = rdLocked();
+  const problems = rdReadProblems(active.structured || {}, p);
+  rdSuspect = new Map(problems.filter(x => x.id).map(x => [x.id, { section: x.section, why: x.why }]));
   // Already verified: nothing to verify until a change (an edit, a re-parse choice) sends it back to review.
   const verified = active.verification_status === 'VERIFIED';
   const left = p.needs_review || 0;
@@ -399,16 +552,29 @@ function rdHeader() {
   const verify = verified ? btn('✓ Resume verified', 'rd-verify-resume', {}, 'good', true)
     : btn('Verify resume', 'rd-verify-resume', {}, next || unplaced ? '' : 'primary', locked || blocking.length > 0 || unplaced > 0);
   const version = (D.resumeData.versions || []).find(v => v.id === active.id) || active;
-  const menu = `<details class="rd-menu"><summary class="btn">More ▾</summary><div class="rd-menu-list">${btn('Re-parse (quick)', 'rd-reparse', { ai: 0 }, 'sm', locked)}${btn('Re-parse with AI', 'rd-reparse', { ai: 1 }, 'sm', locked || !!active.ai_parse?.active)}${version.has_original ? `<a class="btn sm" href="/api/resumes/${active.id}/original">Download original</a>` : ''}</div></details>`;
+  const menu = `<details class="rd-menu"><summary class="btn">More ▾</summary><div class="rd-menu-list">${btn('Re-parse (quick)', 'rd-reparse', { ai: 0 }, 'sm', locked)}${btn('Re-parse with AI', 'rd-reparse', { ai: 1 }, 'sm', locked || !!active.ai_parse?.active)}${rdCanReread(active, version) ? btn('Re-read file with the new reader', 'rd-reread', { id: active.id }, 'sm', locked) : ''}${version.has_original ? `<a class="btn sm" href="/api/resumes/${active.id}/original">Download original</a>` : ''}</div></details>`;
   const counts = [`${p.counts.VERIFIED} verified`, `${left} require review`, p.counts.EDITED ? `${p.counts.EDITED} edited` : '', p.counts.REJECTED ? `${p.counts.REJECTED} rejected` : ''].filter(Boolean).join(' · ');
   return `<section class="settings-group rd-header" id="rd-detail">
-    <div class="row between gap10 wrap" style="align-items:flex-start"><div class="grow"><span class="settings-eyebrow">REVIEWING</span><div class="row gap8 wrap" style="align-items:center"><strong class="rd-title">${esc(active.name || 'Resume')} · v${active.version}</strong>${active.is_active ? pill('Active', 'good') : `${pill('Not active', 'muted')}${btn('Make active', 'rd-activate', { id: active.id }, 'sm ghost', locked)}`}${pill(statusLabel, tone)}</div></div><span class="settings-complete" data-rd-percent>${p.percent}% reviewed</span></div>
+    <div class="row between gap10 wrap" style="align-items:flex-start"><div class="grow"><span class="settings-eyebrow">REVIEWING</span><div class="row gap8 wrap" style="align-items:center"><strong class="rd-title">${esc(rdReviewTitle(active))}</strong>${active.is_active ? pill('Active', 'good') : `${pill('Not active', 'muted')}${btn('Make active', 'rd-activate', { id: active.id }, 'sm ghost', locked)}`}${pill(statusLabel, tone)}</div></div><span class="settings-complete" data-rd-percent>${p.percent}% reviewed</span></div>
     <div class="rd-progress" role="progressbar" aria-label="Facts reviewed" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p.percent}"><span style="width:${p.percent}%"></span></div>
     <p class="settings-help">${counts}. Only verified facts are used in tailored applications.${active.verified_at ? ` Last verified ${esc(rdDate(active.verified_at))}.` : ''}</p>
     ${active.is_active ? '' : '<p class="settings-help"><b>This resume is not active.</b> Reviewing it does not change which resume is used: it is used for jobs that match its target roles, or that you or a search setup chose it for.</p>'}
+    ${rdMisreadNotice(problems, active, locked)}
     ${RD.blocking?.length ? `<div class="settings-notice"><strong>${blocking.length} required item${blocking.length === 1 ? '' : 's'} still need review</strong><p>${blocking.slice(0, 5).map(b => esc(b.label)).join(' · ')}${blocking.length > 5 ? ' …' : ''}</p></div>` : ''}
     <div class="rd-head-actions">${next}${accept}${verify}${menu}</div>${confident ? `<p class="settings-help mt8">High-confidence facts are in the file’s text word for word, with nothing corrected. Facts marked Check or Low say why in their tooltip.</p>` : ''}${rdAiParse(active.ai_parse)}</section>` +
     rdComparison(active.pending_reparse);
+}
+function rdReviewTitle(v) {
+  const family = rdFamilyOf(v.id);
+  return family && family.rows.length > 1 ? `Version ${rdVersionNo(family, v)} of ${family.rows.length}` : 'Its data';
+}
+// What looks misread, and the way out: fix it in Edit, reject it, or read the file again with AI.
+function rdMisreadNotice(problems, active, locked) {
+  if (!problems.length) return '';
+  const n = problems.length, s = n === 1 ? '' : 's', labels = Object.fromEntries(RD_SECTIONS);
+  const head = active.verification_status === 'VERIFIED' ? `Verified, but ${n} line${s} look${n === 1 ? 's' : ''} misread` : `${n} thing${s} look${n === 1 ? 's' : ''} misread`;
+  const rows = problems.slice(0, 5).map(x => `<li>${btn(esc(labels[x.section] || x.section), 'rd-jump', { section: x.section }, 'sm ghost')} <span>${x.id ? `“${esc(x.label)}” ` : ''}${esc(x.why)}</span></li>`).join('');
+  return `<div class="settings-notice rd-misread-notice" data-rd-misread-notice><strong>${head}</strong><p>The file’s lines may have been put in the wrong places. A misread line you verify is used as written, so fix these first: edit the section, reject the line, or read the file again with AI.</p><ul class="rd-misread-list">${rows}</ul>${n > 5 ? `<p class="xs muted">and ${n - 5} more, marked Misread? below</p>` : ''}<div class="row gap8 wrap mt8">${btn('Read again with AI', 'rd-reparse', { ai: 1 }, 'sm primary', locked || !!active.ai_parse?.active)}</div></div>`;
 }
 function rdTabs() {
   const tabs = [['structured', 'Review'], ['raw', 'Text'], ['history', 'History']];
@@ -442,17 +608,37 @@ async function rdFetch(kind) {
   } catch (err) { SETTING_ERRORS['resume-data'] = err.message; if (kind === 'raw') RD.raw = ''; else RD.changes = { total: 0, items: [] }; }
   finally { RD.loading = false; render(); }
 }
-// Settings → Resumes: the library, then the resume being reviewed (its next step, its sections), then the options
-// and the text tools, folded away.
+// Settings → Resumes has two pages. The list (#settings/resumes): every resume, how AI uses them, and the text tools.
+// A resume's page (#settings/resumes/<version id>): its versions and target roles, then the review of one version.
 function renderResumesScreen() {
+  // The old Resume Data section (#settings/resume-data) opens the active resume's page; from then on it is Resumes.
+  if (S.settingsSection === 'resume-data') { S.settingsSection = 'resumes'; RD.page = 'resume'; }
   if (D.resumeData === undefined || D.resumeData === null) { if (!RD.loading) resumeDataLoad(); return loading(); }
   if (D.resumeData.error) return `<div class="settings-group"><div class="settings-error" role="alert">Your resumes could not be loaded: ${esc(D.resumeData.error)}</div>${btn('Try again', 'rd-reload', {}, 'mt16')}</div>`;
-  const current = rdActive(), data = current?.structured || {};
-  const detail = current ? rdHeader() + rdTabs() + rdTabBody(data) + (RD.editing ? settingsFooter('resume-data', 'Save section') : '') : '';
-  return rdResumeList(current) + detail + rdOptions() + resumeTextTools();
+  const current = rdActive();
+  if (RD.page !== 'resume' || !current) return rdResumeList() + rdAiUse() + resumeTextTools();
+  // A link to a version the loaded data does not show yet (a reload, a shared link): read it once.
+  if (RD.viewId && current.id !== RD.viewId && RD.fetchedFor !== RD.viewId && !RD.loading) { RD.fetchedFor = RD.viewId; resumeDataLoad(); }
+  const data = current.structured || {};
+  return rdResumePage(current) + rdHeader() + rdTabs() + rdTabBody(data) + (RD.editing ? settingsFooter('resume-data', 'Save section') : '');
 }
-const renderResumeDataSettings = renderResumesScreen;
-
+function renderResumeDataSettings() { RD.page = 'resume'; return renderResumesScreen(); }
+// A file picked in the list: straight up when there is no resume yet, else the chooser asks new resume or new version
+// (a resume with the same file name is preselected).
+function rdChooseUpload(file) {
+  const families = rdFamilies().filter(f => !f.archived);
+  if (!families.length) return settingsUploadResume(file);
+  const same = families.find(f => f.rows.some(r => (r.file?.filename || r.source_filename) === file.name));
+  RD.pendingUpload = { file, target: same ? same.key : 'new', lastFamily: same ? same.key : families[0].key };
+  render();
+}
+// Opens a resume's page (a version of it) or goes back to the list; the hash follows (#settings/resumes/<id>).
+function rdGoTo(page, id = null) {
+  if (!rdLeaveDraft()) return false;
+  RD.page = page; RD.viewId = page === 'resume' ? id : null; RD.tab = 'structured'; RD.renaming = null;
+  if (typeof setHash === 'function') setHash();
+  return true;
+}
 // The screen's menus (<details class="rd-menu">) close on a click outside them and on Escape.
 if (typeof document !== 'undefined') {
   document.addEventListener('click', e => document.querySelectorAll('.rd-menu[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; }));
@@ -478,6 +664,21 @@ const RESUME_DATA_ACTIONS = {
     return out;
   }, out => out.cancelled ? '' : out.skipped ? 'Every selected job already has its best-matching resume' : `${out.changing} job${out.changing === 1 ? '' : 's'} re-matched · ${out.reranked} queued for ranking`),
   'rd-reload': () => resumeDataLoad(),
+  'rd-upload-keep': () => { RD.uploaded = null; render(); },
+  'rd-open': el => { if (!rdGoTo('resume', Number(el.dataset.id))) return; return rdRun(async () => { D.resumeData = await api(rdResumeUrl()); RD.changes = null; RD.raw = null; }).then(() => window.scrollTo?.(0, 0)); },
+  'rd-back': () => { if (rdGoTo('list')) { render(); window.scrollTo?.(0, 0); } },
+  'rd-archive': el => {
+    const archived = el.dataset.archived === '1', family = rdFamilyOf(el.dataset.id);
+    return rdRun(async () => {
+      await api(`/api/resumes/${el.dataset.id}/archive`, { method: 'POST', body: { archived } });
+      D.resumeData = await api(rdResumeUrl()); D.resumeChoices = null;
+    }, archived ? `${family?.name || 'Resume'} archived: it is no longer matched to new jobs` : `${family?.name || 'Resume'} restored`);
+  },
+  // The upload chooser (rdUploadChooser): a new resume, or a new version of the one picked.
+  'rd-upload-as': el => { const up = RD.pendingUpload; if (!up) return; up.target = el.value === 'new' ? 'new' : (up.lastFamily ?? rdFamilies()[0]?.key ?? 'new'); render(); },
+  'rd-upload-target': el => { const up = RD.pendingUpload; if (!up) return; up.target = up.lastFamily = Number(el.value); render(); },
+  'rd-upload-cancel': () => { RD.pendingUpload = null; render(); },
+  'rd-upload-go': () => { const up = RD.pendingUpload; if (!up) return; return settingsUploadResume(up.file, up.target === 'new' ? null : up.target); },
   'rd-tab': el => { if (RD.editing && resumeDataDirty() && !confirm('Discard unsaved resume data edits?')) return; rdReset(); RD.tab = el.dataset.tab; render(); },
   'rd-jump': (el, e) => { e?.preventDefault?.(); RD.tab = 'structured'; render(); document.getElementById(`rd-section-${el.dataset.section}`)?.scrollIntoView?.({ block: 'start' }); },
   // The next fact that still needs a decision, in reading order: scrolled to, highlighted and focused.
@@ -522,13 +723,18 @@ const RESUME_DATA_ACTIONS = {
   }, 'Resume verified'),
   // The AI parse runs in the background: it fills the data while nothing is reviewed, else it arrives as a comparison.
   'rd-reparse': el => { RD.decisions = {}; const ai = el.dataset.ai === '1'; return rdPost('reparse', { use_ai: ai }, ai ? 'Structuring with AI…' : 'Re-parse ready to compare'); },
+  // A new version from the same file; the one read before (and which resume is active) stays as it is.
+  'rd-reread': el => rdLeaveDraft() && rdRun(async () => {
+    const out = await api(`/api/resumes/${el.dataset.id}/reread`, { method: 'POST' });
+    RD.viewId = out.id; D.resumeData = await api(rdResumeUrl()); D.resumeChoices = null; RD.changes = null; RD.raw = null;
+  }, 'File read again with the new reader: review it'),
   'rd-decide': el => { RD.decisions[el.dataset.change] = el.dataset.choice; render(); },
   'rd-resolve': el => {
     const decisions = el.dataset.all ? {} : { ...RD.decisions };
     RD.decisions = {};
     return rdPost('reparse/resolve', { decisions }, 'Re-parse choices applied');
   },
-  'rd-activate': el => settingsResumeGuard() && rdLeaveDraft() && rdRun(async () => { await api(`/api/resumes/${el.dataset.id}/activate`, { method: 'POST' }); RD.viewId = null; D.resumeData = await api(rdResumeUrl()); D.profile = await api('/api/profile'); delete S.forms.resumes; D.resumeChoices = null; RD.changes = null; RD.raw = null; }, 'Active resume changed: ranking, tailoring and review now use it'),
+  'rd-activate': el => settingsResumeGuard() && rdLeaveDraft() && rdRun(async () => { await api(`/api/resumes/${el.dataset.id}/activate`, { method: 'POST' }); RD.viewId = RD.page === 'resume' ? Number(el.dataset.id) : null; RD.uploaded = null; D.resumeData = await api(rdResumeUrl()); D.profile = await api('/api/profile'); delete S.forms.resumes; D.resumeChoices = null; RD.changes = null; RD.raw = null; }, 'Active resume changed: ranking, tailoring and review now use it'),
   'rd-rename': el => { RD.renaming = Number(el.dataset.id); S.forms.rdname = { name: el.dataset.name || '' }; render(); document.getElementById('rdname-name')?.focus(); },
   'rd-rename-cancel': () => { RD.renaming = null; delete S.forms.rdname; render(); },
   'rd-rename-save': el => {
@@ -536,15 +742,15 @@ const RESUME_DATA_ACTIONS = {
     if (!name) return toast('A resume needs a name', true);
     return busy('rdRename', async () => {
       const out = await api(`/api/resumes/${el.dataset.id}`, { method: 'PUT', body: { name } });
-      const rename = r => r && r.id === out.id ? { ...r, name: out.name } : r;
+      const family = rdFamilyOf(out.id), ids = new Set((family?.rows || [{ id: out.id }]).map(r => r.id));
+      const rename = r => r && ids.has(r.id) ? { ...r, name: out.name } : r;
       D.resumeData = { ...D.resumeData, versions: (D.resumeData.versions || []).map(rename), active: rename(D.resumeData.active), current: rename(D.resumeData.current) };
       RD.renaming = null; delete S.forms.rdname; D.resumeChoices = null;
       return out;
     }, 'Resume renamed');
   },
   'rd-view': el => {
-    if (!rdLeaveDraft()) return;
-    RD.viewId = Number(el.dataset.id); RD.tab = 'structured';
+    if (!rdGoTo('resume', Number(el.dataset.id))) return;
     return rdRun(async () => { D.resumeData = await api(rdResumeUrl()); RD.changes = null; RD.raw = null; })
       .then(() => document.getElementById('rd-detail')?.scrollIntoView?.({ block: 'start' }));
   },
@@ -553,10 +759,14 @@ const RESUME_DATA_ACTIONS = {
     if (!confirm(`Delete ${el.dataset.name}? Its file, data and verification are removed. Jobs or searches that used it go back to matching by target roles (else the active resume), and facts only it verified stop being used.`)) return;
     if (RD.viewId === Number(el.dataset.id) && !rdLeaveDraft()) return;
     return rdRun(async () => {
-      const out = await api(`/api/resumes/${el.dataset.id}`, { method: 'DELETE' });
-      if (RD.viewId === Number(el.dataset.id)) RD.viewId = null;
+      const gone = Number(el.dataset.id), rest = (rdFamilyOf(gone)?.rows || []).filter(r => r.id !== gone);
+      const out = await api(`/api/resumes/${gone}`, { method: 'DELETE' });
+      // The deleted version was on screen: its resume's next version takes its place, else back to the list.
+      if (RD.viewId === gone || (RD.page === 'resume' && rdActive()?.id === gone)) {
+        if (rest.length) RD.viewId = (rest.find(r => r.is_active) || rest[0]).id; else rdGoTo('list');
+        if (typeof setHash === 'function') setHash();
+      }
       D.resumeData = await api(rdResumeUrl()); D.resumeChoices = null; RD.changes = null; RD.raw = null;
-     
       toast(`Resume deleted${out.jobs ? ` · ${out.jobs} job${out.jobs === 1 ? '' : 's'} now matched by tags` : ''}${out.evidence_retired ? ` · ${out.evidence_retired} fact${out.evidence_retired === 1 ? '' : 's'} no longer verified` : ''}`);
     });
   },
@@ -587,13 +797,5 @@ const RESUME_DATA_ACTIONS = {
       rdApply(await api(`/api/resumes/${active.id}/sections`, { method: 'POST', body: { line: Number(el.dataset.line), kind: el.value } }));
     }, () => (rdActive()?.pending_reparse ? 'Read again with that section: compare the changes below' : 'Read again with that section'));
   },
-  'rd-ai-only': el => rdRun(async () => {
-    await api('/api/workers/settings', { method: 'PUT', body: { workers: { resume_parsing: { ai_only: el.checked } } } });
-    D.resumeData = { ...D.resumeData, ai_only: el.checked };
-  }, el.checked ? 'New uploads are structured with AI only' : 'New uploads show the quick parse first, then the AI refines it'),
-  'rd-extraction-v2': el => rdRun(async () => {
-    await api('/api/workers/settings', { method: 'PUT', body: { workers: { resume_parsing: { extraction_v2: el.checked } } } });
-    D.resumeData = { ...D.resumeData, extraction_v2: el.checked };
-  }, el.checked ? 'New PDF uploads are read with the new reader' : 'New PDF uploads are read as before'),
   'rd-policy': el => rdRun(async () => { D.resumeData = { ...D.resumeData, policy: await api('/api/settings/resume/policy', { method: 'PUT', body: { [el.dataset.key]: el.checked } }) }; }, 'Candidate policy saved'),
 };

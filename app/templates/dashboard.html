@@ -17,7 +17,7 @@
     </div>
     <nav id="nav">
       <div class="nav-group"><div class="nav-caps">WORKSPACE</div>
-        {% for id, label in [('overview','Overview'),('today','Today'),('discovery','Discovery'),('tailor','Tailor'),('approvals','Approvals'),('tracker','Tracker')] %}
+        {% for id, label in [('overview','Overview'),('today','Today'),('discovery','Discovery'),('tailor','Tailor'),('approvals','Approvals'),('tracker','Tracker'),('outreach','Outreach')] %}
         <a class="nav-btn" href="#{{ id }}"><span>{{ label }}</span></a>
         {% endfor %}
       </div>
@@ -46,6 +46,7 @@
 <script type="application/json" id="boot">{{ {"max_upload_mb": max_upload_mb, "version": version, "user": user}|tojson }}</script>
 <script src="/static/settings.js?v={{ version }}"></script>
 <script src="/static/ai_models.js?v={{ version }}"></script>
+<script src="/static/model_picker.js?v={{ version }}"></script>
 <script src="/static/failover.js?v={{ version }}"></script>
 <script src="/static/resume_data.js?v={{ version }}"></script>
 <script src="/static/job_data.js?v={{ version }}"></script>
@@ -56,6 +57,7 @@
 <script src="/static/inbox.js?v={{ version }}"></script>
 <script src="/static/guide.js?v={{ version }}"></script>
 <script src="/static/job_insights.js?v={{ version }}"></script>
+<script src="/static/outreach.js?v={{ version }}"></script>
 <script src="/static/app.js?v={{ version }}"></script>
 </body>
 </html>
