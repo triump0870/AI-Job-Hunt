@@ -184,32 +184,48 @@ def record_limit(user_id: int | None, provider: str, *, retry_after: datetime | 
     moment = now or utcnow()
     name = provider.upper()
     try:
-        from sqlalchemy import select
+        from sqlalchemy.exc import IntegrityError
 
-        from app.models import ProviderCooldown
-
-        with _session_factory()() as db:
-            rule = policy if policy is not None else policy_for(db, user_id)
-            if not rule.enabled:
-                return None
-            row = db.scalar(select(ProviderCooldown).where(ProviderCooldown.user_id == user_id,
-                                                           ProviderCooldown.provider == name))
-            if row is None:
-                row = ProviderCooldown(user_id=user_id, provider=name, consecutive=0, calls_skipped=0)
-                db.add(row)
-            # Still inside the previous cooldown means a call slipped through; that is not a new rung.
-            row.consecutive = row.consecutive + 1 if not row.until or row.until <= moment else max(1, row.consecutive)
-            until = moment + rule.delay(row.consecutive)
-            limit = get_settings().rate_limit_retry_after_max_seconds
-            if retry_after is not None and moment < retry_after <= moment + timedelta(seconds=limit):
-                until = max(until, retry_after)  # the provider knows better than the ladder does
-            row.until, row.last_limited_at, row.updated_at = until, moment, moment
-            db.commit()
-        reset_cache()
+        try:
+            until = _save_limit(user_id, name, moment, retry_after, policy)
+        except IntegrityError:
+            # Another worker was rate limited at the same moment and saved the first row: extend that one.
+            until = _save_limit(user_id, name, moment, retry_after, policy)
+        if until is not None:
+            reset_cache()
         return until
     except Exception:  # noqa: BLE001  backoff bookkeeping must not break the call that triggered it
         log.warning("could not record the %s cooldown", provider, exc_info=True)
         return None
+
+
+def _save_limit(user_id: int, name: str, moment: datetime, retry_after: datetime | None,
+                policy: RateLimitPolicy | None) -> datetime | None:
+    from sqlalchemy import select
+
+    from app.models import ProviderCooldown
+
+    with _session_factory()() as db:
+        rule = policy if policy is not None else policy_for(db, user_id)
+        if not rule.enabled:
+            return None
+        row = db.scalar(select(ProviderCooldown).where(ProviderCooldown.user_id == user_id,
+                                                       ProviderCooldown.provider == name))
+        if row is None:
+            row = ProviderCooldown(user_id=user_id, provider=name, consecutive=0, calls_skipped=0)
+            db.add(row)
+        # Still inside the previous cooldown means a call slipped through; that is not a new rung.
+        running = row.until if row.until and row.until > moment else None
+        row.consecutive = max(1, row.consecutive) if running else row.consecutive + 1
+        until = moment + rule.delay(row.consecutive)
+        limit = get_settings().rate_limit_retry_after_max_seconds
+        if retry_after is not None and moment < retry_after <= moment + timedelta(seconds=limit):
+            until = max(until, retry_after)  # the provider knows better than the ladder does
+        if running:
+            until = max(until, running)  # a second limit never shortens a wait the provider already asked for
+        row.until, row.last_limited_at, row.updated_at = until, moment, moment
+        db.commit()
+    return until
 
 
 def note_success(user_id: int | None, provider: str) -> None:
