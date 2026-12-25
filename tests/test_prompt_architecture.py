@@ -21,6 +21,7 @@ from app.prompts.review import REVIEW_PROMPT_VERSION
 from app.services import context_builder as cb
 from app.services import model_resolution
 from app.services.llm import LLMClient
+from app.services.llm.providers import mock
 from app.services.redaction import is_secret_field, redact_text, redact_value
 from app.services.tailoring_results import TailoringRejected, apply_tailoring_patch
 from app.services.user_settings import profile_for
@@ -168,12 +169,12 @@ def test_a_tailor_answering_like_the_ranker_is_corrected_once(user, monkeypatch)
     verify("experience", "skills")
     job_id = add_job(user)
     answers = []
-    real = LLMClient._mock_tailoring
+    real = mock.tailoring
 
     def tailor(user_text):
         answers.append(user_text)
         return RANKER_SHAPED if len(answers) == 1 else real(user_text)
-    monkeypatch.setattr(LLMClient, "_mock_tailoring", staticmethod(tailor))
+    monkeypatch.setattr(mock, "tailoring", tailor)
     assert client.post(f"/api/jobs/{job_id}/tailor").status_code == 200
     assert "SCHEMA CORRECTION" not in answers[0] and "SCHEMA CORRECTION" in answers[1]
     assert "candidate_fit_score" in answers[1].split("SCHEMA CORRECTION", 1)[1]  # it says what was wrong
@@ -188,7 +189,7 @@ def test_a_tailor_answering_like_the_ranker_is_corrected_once(user, monkeypatch)
 def test_a_second_wrong_answer_fails_and_nothing_is_stored(user, monkeypatch):
     verify("experience", "skills")
     job_id = add_job(user)
-    monkeypatch.setattr(LLMClient, "_mock_tailoring", staticmethod(lambda user_text: RANKER_SHAPED))
+    monkeypatch.setattr(mock, "tailoring", lambda user_text: RANKER_SHAPED)
     response = client.post(f"/api/jobs/{job_id}/tailor")
     assert response.status_code == 400 and "POSSIBLE_CROSS_WORKER_OUTPUT" in response.json()["detail"]
     assert "looks like RANKER output" in response.json()["detail"]

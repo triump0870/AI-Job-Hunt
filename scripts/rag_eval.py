@@ -38,7 +38,8 @@ def main() -> int:
     from app.db_migrations import run_migrations
     from app.models import Job, User
     from app.services import rag_eval, rag_index, rag_retrieval
-    from app.services.embeddings import EmbeddingModel, EmbeddingService, LiteLLMBackend
+    from app.services.embeddings import EmbeddingModel, EmbeddingService, ProviderBackend
+    from app.services.llm.providers import LiteLLM
     from app.settings import get_settings
     from tests import rag_support as rs
 
@@ -86,7 +87,7 @@ def main() -> int:
             parser.error("--model needs --litellm-url and --dimensions")
         key = os.environ.get("LITELLM_API_KEY")
         model = EmbeddingModel("litellm", args.model, None, args.dimensions)
-        real = EmbeddingService(model, LiteLLMBackend(args.litellm_url, key, None), None)
+        real = EmbeddingService(model, ProviderBackend(LiteLLM(args.litellm_url, key, None)), None)
         EmbeddingService.for_version = classmethod(lambda cls, db, uid, version: real)
         summary = rag_index.run_account(SessionLocal, user_id, service=real)
         if summary.get("status") != "SERVING":

@@ -90,9 +90,9 @@ def on_model_error(callback_context: Any, llm_request: Any, error: Exception) ->
     if started is None:
         return None
     began, attempt = started
-    from app.services.llm import _provider_error, error_type
+    from app.services.llm.errors import error_type, provider_error
 
-    typed = _provider_error("Gemini (ADK)", attempt.requested_model or "", error)
+    typed = provider_error("Gemini (ADK)", attempt.requested_model or "", error)
     llm_telemetry.record(attempt, latency_ms=int((time.monotonic() - began) * 1000), error=error,
                          error_type=error_type(typed))
     return None

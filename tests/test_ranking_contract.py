@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from app.prompts.contracts import RankingResult
 from app.services import ranker
-from app.services.llm import unwrap
+from app.services.llm.output import unwrap
 
 SCORES = {name: 60 for name in ("overall_fit_score", "candidate_fit_score", "resume_fit_score", "seniority_match_score",
                                 "skills_match_score", "leadership_match_score", "domain_match_score",
@@ -80,16 +80,17 @@ def test_an_invalid_recommendation_is_still_rejected():
 def test_the_gateway_hands_the_unwrapped_answer_to_the_ranker(monkeypatch):
     from app.db import SessionLocal
     from app.services.llm import LLMCall, LLMClient
+    from app.services.llm.providers import mock
     from tests.conftest import make_user
     from tests.test_monitoring import ranking_prompt
 
     user_id = make_user(SessionLocal)
-    real = LLMClient._mock
+    real = mock.answer
 
-    def wrapped(self, task, user_text):
-        out = real(self, task, user_text)
+    def wrapped(task, user_text):
+        out = real(task, user_text)
         return {"fit_analysis": out} if "FIT_ANALYSIS" in user_text.split("\n", 1)[0] else out
-    monkeypatch.setattr(LLMClient, "_mock", wrapped)
+    monkeypatch.setattr(mock, "answer", wrapped)
     client = LLMClient(overrides={"llm_provider": "mock"}, keys={}, user_id=user_id)
     result = client.generate_prompt(ranking_prompt(7), LLMCall(validate=lambda data: ranker.validate_output(data, 7, set())))
     output, _ = result.validated

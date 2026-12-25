@@ -28,7 +28,9 @@ from app.services import scheduled_jobs as sj
 from app.services.lifecycle import ErrorCategory
 from app.services.lifecycle import WorkflowState as S
 from app.services.llm import (LLMClient, LLMConfigError, LLMRateLimitError, LLMResponseError, LLMResult,
-                              LLMTimeoutError, _extract_json, _provider_error)
+                              LLMTimeoutError)
+from app.services.llm.errors import provider_error
+from app.services.llm.output import extract_json
 from app.services.user_settings import set_user_keys, settings_for
 from app.settings import get_settings
 from tests.conftest import make_user
@@ -883,12 +885,12 @@ def test_provider_errors_are_typed():
     class RateLimitError(Exception):
         status_code = 429
 
-    assert isinstance(_provider_error("OpenAI", "m", APITimeoutError("slow")), LLMTimeoutError)
-    assert isinstance(_provider_error("OpenAI", "m", RateLimitError("busy")), LLMRateLimitError)
-    assert type(_provider_error("OpenAI", "m", ConnectionError("down"))).__name__ == "LLMError"
+    assert isinstance(provider_error("OpenAI", "m", APITimeoutError("slow")), LLMTimeoutError)
+    assert isinstance(provider_error("OpenAI", "m", RateLimitError("busy")), LLMRateLimitError)
+    assert type(provider_error("OpenAI", "m", ConnectionError("down"))).__name__ == "LLMError"
     for text in ("no json here", '{"broken": ', "[1, 2]"):
         with pytest.raises(LLMResponseError):
-            _extract_json(text)
+            extract_json(text)
     with pytest.raises(LLMConfigError, match="REQUIRE_FREE"):
         LLMClient(overrides={"llm_provider": "openrouter", "model": "vendor/paid"}, keys={"openrouter": "k"}) \
             .generate_json("s", "FIT_ANALYSIS\n")
