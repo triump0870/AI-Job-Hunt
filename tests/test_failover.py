@@ -270,12 +270,12 @@ def test_a_rate_limited_primary_fails_over_to_a_secondary_model_and_back(gateway
     assert model_resolution.get(uid, "RANKER").chain() == ["tier-1-fast", "tier-3-review"]
 
     litellm.rate_limited.add(primary)
-    with pytest.raises(LLMRateLimitError):
-        run(gateway, ranking_prompt())  # the 429 itself still fails this one request ...
+    assert run(gateway, ranking_prompt()).routing["requested_model"] == "tier-1-fast"  # the backup answers this one ...
     assert model_health.resting(uid, primary, "RANKER")
 
-    result = run(gateway, ranking_prompt())  # ... and the next one goes to the secondary model
-    assert result.routing["requested_model"] == "tier-1-fast"
+    litellm.chat_bodies.clear()
+    result = run(gateway, ranking_prompt())  # ... and is asked first from now on
+    assert result.routing["requested_model"] == "tier-1-fast" and len(litellm.chat_bodies) == 1
     with SessionLocal() as db:
         last = db.scalars(select(LLMRequestLog).where(LLMRequestLog.user_id == uid)
                           .order_by(LLMRequestLog.id.desc())).first()
@@ -361,8 +361,6 @@ def test_a_request_too_large_for_the_rate_limit_does_not_rest_the_model(owner):
 
 
 def test_a_usage_capped_model_through_the_gateway_rests_until_the_usage_rest(gateway, litellm):  # noqa: F811
-    gateway.worker("RANKER", fallback_model="tier-1-fast")
-    gateway.apply()
     uid = gateway.user_id
     primary = model_resolution.get(uid, "RANKER").model
     litellm.rate_limited.add(primary)
@@ -370,9 +368,7 @@ def test_a_usage_capped_model_through_the_gateway_rests_until_the_usage_rest(gat
     with pytest.raises(LLMRateLimitError) as raised:
         run(gateway, ranking_prompt())
     assert raised.value.rate_limit.kind == rate_limits.USAGE_CAP
-    with SessionLocal() as db:
-        row = db.scalar(select(ModelRouteState).where(ModelRouteState.user_id == uid, ModelRouteState.model == primary))
-    assert row.cooling_until - model_health.utcnow() > timedelta(hours=4)
+    assert model_health.limited_until(uid, primary) - model_health.utcnow() > timedelta(hours=4)
 
 
 def test_a_rate_limited_model_test_rests_that_model_not_the_gateways_admin_calls():
@@ -429,11 +425,10 @@ def providers(monkeypatch):
     monkeypatch.setattr(model_resolution, "active_snapshot", lambda uid: (1, PROVIDERS))
 
 
-def limit(owner, model, message, *, worker="RANKER", fallbacks_sent=False):
+def limit(owner, model, message, *, worker="RANKER"):
     model_health.record_outcome({"user_id": owner, "provider": "litellm", "requested_model": model,
                                  "status": "FAILED", "error_type": "RATE_LIMIT", "worker_type": worker,
-                                 "error_message": message}, rate_limit=rate_limits.classify(message),
-                                fallbacks_sent=fallbacks_sent)
+                                 "error_message": message}, rate_limit=rate_limits.classify(message))
 
 
 def test_the_provider_named_in_a_429_is_read_from_litellms_error():
@@ -469,9 +464,9 @@ def test_a_short_paid_rest_never_inherits_the_free_quota_deadline(owner, provide
         cfg = failover_settings.for_user(db, owner)
         now = model_health.utcnow()
         midnight = now + timedelta(hours=10)
-        model_health._rest_provider(db, owner, "or-free", "openrouter", "free quota", midnight, cfg, now, True, False)
+        model_health._rest_provider(db, owner, "or-free", "openrouter", "free quota", midnight, cfg, now, True)
         model_health._rest_provider(db, owner, "or-paid", "openrouter", "rpm", now + timedelta(seconds=30), cfg, now,
-                                    False, False)
+                                    False)
         db.commit()
     model_health.reset_cache()
     later = model_health.utcnow() + timedelta(hours=1)
@@ -481,10 +476,7 @@ def test_a_short_paid_rest_never_inherits_the_free_quota_deadline(owner, provide
     assert paid.cooling_until < midnight and paid.stats["free_only"] is False
 
 
-def test_a_router_alias_joins_its_provider_only_from_a_429_without_fallbacks(owner, providers):
-    limit(owner, "Router X", OPENROUTER_RPM, fallbacks_sent=True)  # LiteLLM reports the last provider it tried
-    assert route(owner, "provider:openrouter").stats["members"] == []
-    assert route(owner, "Router X").state == "COOLING"  # the alias itself still rests, as before
+def test_a_router_alias_joins_its_provider_from_a_429(owner, providers):
     limit(owner, "Router B4", OPENROUTER_RPM)
     assert route(owner, "provider:openrouter").stats["members"] == ["Router B4"]
     assert route(owner, "Router B4") is None  # covered by the provider's rest
@@ -656,12 +648,27 @@ def test_every_model_rate_limited_sends_nothing_and_gives_the_wait(gateway, lite
     assert len(logs_of(uid)) == before  # a held request is not a provider call
 
 
-def test_rate_limited_backups_are_not_sent_as_litellm_fallbacks(gateway, litellm):  # noqa: F811
+def test_a_rate_limited_backup_is_not_asked(gateway, litellm):  # noqa: F811
     gateway.worker("RANKER", fallback_model="tier-1-fast", secondary_models=["tier-3-review"])
     gateway.apply()
     rest(gateway.user_id, "tier-1-fast")
+    litellm.rate_limited.add("tier-2-reasoning")
     run(gateway, ranking_prompt())
-    assert litellm.chat_bodies[-1]["fallbacks"] == ["tier-3-review"]
+    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning", "tier-3-review"]
+
+
+def test_with_failover_off_a_resting_model_is_waited_for_not_replaced(gateway, litellm):  # noqa: F811
+    gateway.worker("RANKER", fallback_model="tier-1-fast")
+    gateway.apply()
+    with SessionLocal() as db:
+        failover_settings.update(db, gateway.user_id, {"enabled": False})
+        db.commit()
+    failover.reset_cache()
+    litellm.rate_limited.add("tier-2-reasoning")
+    run(gateway, ranking_prompt())  # an error still reaches the backup
+    with pytest.raises(LLMRateLimitError):  # but now the model's own cooldown is running
+        run(gateway, ranking_prompt())
+    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning", "tier-1-fast"]
 
 
 def logs_of(uid):

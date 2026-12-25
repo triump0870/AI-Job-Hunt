@@ -11,9 +11,8 @@ the version it ran under.
 Routing policy lives here and nowhere else:
 * FIXED       → the worker's primary model.
 * TIER        → the model mapped to the worker's tier.
-* Infrastructure fallback (timeouts, 429, outages) is LiteLLM's job: the worker's fallback model is sent with the
-  request as a client-side fallback.
-* Quality escalation (low confidence, schema failure, ambiguity) is Job Hunt OS's job: `escalation_reason` decides,
+* Infrastructure fallback (timeouts, 429, outages): app.services.llm.client asks the worker's backups in order.
+* Quality escalation (low confidence, schema failure, ambiguity): `escalation_reason` decides,
   after an answer arrived, whether a stronger model should answer instead. The two never substitute for each other:
   a rate-limited escalation model is replaced only by its own configured fallbacks, never by the worker's backups.
 """
@@ -82,7 +81,7 @@ class ResolvedWorker:
     model_fallbacks: tuple[str, ...] = ()
 
     def chain(self) -> list[str]:
-        """The models behind the primary, in the order they are tried (LiteLLM client-side fallbacks): the worker's
+        """The models behind the primary, in the order they are asked: the worker's
         backups first, then the primary model's own fallbacks."""
         seen = {self.model}
         return [m for m in (self.fallback_model, *self.secondary_models, *self.model_fallbacks)

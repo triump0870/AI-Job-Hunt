@@ -672,11 +672,11 @@ Evidence Extraction. Selecting one opens its settings:
 | Setting | What it does |
 |---|---|
 | Model mode / model / tier | See *Model modes* below |
-| Fallback model | Infrastructure fallback: LiteLLM uses it on timeouts, rate limits and outages (sent with each request) |
+| Fallback model | Infrastructure fallback: asked when the model times out, is rate limited, is down, is missing, or cannot take a request this large |
 | Temperature, max output tokens | Sent only when set; otherwise the model's defaults |
 | Context window | The worker's context budget; a prompt estimated above it is refused before it is sent |
 | Reasoning effort | Offered, and sent, only for a model known to support reasoning |
-| Timeout, retries | LiteLLM's per-request timeout and retries |
+| Timeout, retries | How long one model gets to answer, and how often it is asked again after a timeout or an outage (never after a 429) |
 | Maximum concurrency | Requests of this worker in flight at once (per process) |
 | Structured output | JSON mode; workers marked **Structured Output Required** parse typed JSON |
 | Quality escalation | See *Quality escalation* below |
@@ -716,8 +716,11 @@ answer's confidence. It never carries content.
 
 These are kept separate on purpose:
 
-- **Infrastructure fallback** — timeouts, 429s, a provider down. LiteLLM retries the request on the worker's
-  fallback model. Monitoring marks the request *fallback*.
+- **Infrastructure fallback** — timeouts, 429s, a provider down. Job Hunt OS asks the worker's backups in order, each
+  as its own request: Monitoring shows the one that failed and, marked `FALLBACK`, the one that answered. LiteLLM is
+  sent no `fallbacks` and `num_retries: 0`; fallbacks configured in LiteLLM itself still work. Retries and backups
+  share one time limit (timeout × (retries + 1), doubled when there are backups, at most an hour). A refused key or an
+  unreachable gateway asks no backup: every model behind it would fail the same way.
 - **Quality escalation** — the answer arrived but is not good enough: confidence below the threshold, structured
   output failed validation, the model flagged ambiguity or an uncertain fatal requirement, or escalation was asked
   for explicitly. Job Hunt OS asks the worker's escalation model (a model or a tier) once, and records both
@@ -830,7 +833,7 @@ clears it in the process that applied it immediately; other processes see the ne
 
 ### Automatic model failover
 
-Give a worker backups (Workers → Edit → *Backup 1–4*; the first is its LiteLLM fallback model, the rest its
+Give a worker backups (Workers → Edit → *Backup 1–4*; the first is its fallback model, the rest its
 secondary models) and turn on **Automatic failover** (Reliability). When the worker's primary model is rate limited (a 429) or fails past your
 thresholds, requests move to the best healthy model in its chain, chosen by the routing algorithm you pick:
 
@@ -851,13 +854,13 @@ versions, and Route health lists every resting model with a *Put back in service
 
 **Rate limits are shared across workers and models.**
 - **Whole provider.** A 429 that names its provider (LiteLLM's `OpenrouterException - …`) rests that whole provider for every worker, until the time the provider named, or else for your rest setting. Route health shows it as *openrouter — whole provider*.
-- **Which models it covers.** The rest covers every model the configuration says that provider serves. It also covers each gateway alias (such as a LiteLLM complexity router) seen refusing with that provider's 429 on a request sent without fallbacks.
+- **Which models it covers.** The rest covers every model the configuration says that provider serves. It also covers each gateway alias (such as a LiteLLM complexity router) seen refusing with that provider's 429.
 - **Free quota.** OpenRouter's shared free-model quota (`free-models-per-day`) rests only its free models; paid OpenRouter models stay in use.
 - **Ollama.** Usage caps on Ollama's hosted (cloud) models never rest local Ollama models.
 - **No provider named.** A 429 that names no provider rests just that model, as before.
 
 **While a model is rate limited:**
-- It is not sent as a LiteLLM fallback, and it is not called while another model can answer.
+- It is not called while another model can answer.
 - A model resting for errors, not a rate limit, stays a last resort.
 - When every model a worker can use is rate limited, nothing is sent. The task waits for the first reset without using an attempt.
 - *Run now* still sends.

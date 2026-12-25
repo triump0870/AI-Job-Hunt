@@ -67,7 +67,14 @@ from app.models import (
     TailorTask,
     WorkflowTransition,
 )
-from app.services import external_monitoring, model_performance, model_resolution, redaction, worker_settings
+from app.services import (
+    external_monitoring,
+    llm_telemetry,
+    model_performance,
+    model_resolution,
+    redaction,
+    worker_settings,
+)
 from app.services import orchestration_topology as topo
 from app.services.ai_workers import WORKERS, worker_for_prompt
 from app.services.ai_workers import label as worker_label
@@ -328,7 +335,7 @@ def llm_metrics(items: list[Any]) -> dict[str, Any]:
     failed = sum(r.status == "FAILED" for r in items)
     latencies = [r.latency_ms for r in items if r.latency_ms is not None]
     checked = [r for r in items if r.structured_output_valid is not None]
-    routed = [r for r in items if r.fallback_used is not None]
+    routed = [r for r in items if llm_telemetry.by_backup(r) is not None]
     first = [r for r in items if not r.escalated]
     costs = [float(r.estimated_cost) for r in items if r.estimated_cost is not None]
     inputs = [r.input_tokens for r in items if r.input_tokens is not None]
@@ -355,8 +362,8 @@ def llm_metrics(items: list[Any]) -> dict[str, Any]:
         "schema_failures": sum(r.structured_output_valid is False for r in checked),
         "schema_failure_rate": _rate(sum(r.structured_output_valid is False for r in checked), len(checked)),
         "schema_pass_rate": _rate(sum(r.structured_output_valid is True for r in checked), len(checked)),
-        "fallbacks": sum(r.fallback_used is True for r in routed),
-        "fallback_rate": _rate(sum(r.fallback_used is True for r in routed), len(routed)),
+        "fallbacks": sum(llm_telemetry.by_backup(r) is True for r in routed),
+        "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) is True for r in routed), len(routed)),
         "escalations": sum(bool(r.escalated) for r in items),
         "escalation_rate": _rate(sum(bool(r.escalated) for r in items), len(first)),
         "failovers": perf["reliability"]["failover_requests"], "failover_rate": perf["reliability"]["failover_rate"],
@@ -897,7 +904,7 @@ def routing_detail(rows: list[Any], worker_assignments: list[dict[str, Any]]) ->
     `tiers_recorded` is false and the UI says so instead of guessing."""
     auto = [r for r in rows if r.model_mode == "AUTO_ROUTER" and r.configured_model == "AUTO_ROUTER"]
     tiers = Counter(r.routing_tier for r in auto if r.routing_tier)
-    primary = [r for r in rows if r.fallback_used is False]
+    primary = [r for r in rows if llm_telemetry.by_backup(r) is False]
     return {
         "modes": dict(Counter(r.model_mode or "UNRECORDED" for r in rows)),
         "configured": dict(Counter(r.configured_model for r in rows if r.configured_model).most_common(8)),
@@ -907,8 +914,8 @@ def routing_detail(rows: list[Any], worker_assignments: list[dict[str, Any]]) ->
         "auto_router_requests": len(auto), "tiers_recorded": bool(tiers),
         "tiers": [{"tier": t, "requests": n, "share": _rate(n, sum(tiers.values()))} for t, n in tiers.most_common()],
         "routing_causes": dict(Counter(r.routing_cause for r in rows if r.routing_cause).most_common(8)),
-        "primary_requests": len(primary), "fallback_requests": sum(r.fallback_used is True for r in rows),
-        "fallback_unknown": sum(r.fallback_used is None for r in rows),
+        "primary_requests": len(primary), "fallback_requests": sum(llm_telemetry.by_backup(r) is True for r in rows),
+        "fallback_unknown": sum(llm_telemetry.by_backup(r) is None for r in rows),
         "escalations": sum(bool(r.escalated) for r in rows),
         "escalation_reasons": dict(Counter(r.escalation_reason for r in rows if r.escalated and r.escalation_reason)),
         "config_versions": sorted({r.config_version for r in rows if r.config_version is not None}, reverse=True)[:10],
@@ -1292,7 +1299,7 @@ def _llm_summary(rows: list[Any]) -> dict[str, Any] | None:
     return {"calls": len(rows), "failed": sum(r.status == "FAILED" for r in rows),
             "retries": sum((r.retry_count or 0) > 0 or bool(r.structured_output_retry_count) for r in rows),
             "escalations": sum(bool(r.escalated) for r in rows),
-            "fallbacks": sum(r.fallback_used is True for r in rows), "latest": llm_card(latest)}
+            "fallbacks": sum(llm_telemetry.by_backup(r) is True for r in rows), "latest": llm_card(latest)}
 
 
 def _step(node_id: str, status: str, *, at: datetime | None = None, done_at: datetime | None = None,

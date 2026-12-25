@@ -25,6 +25,7 @@ TIMEOUT = "TIMEOUT"
 TOO_LARGE = "TOO_LARGE"  # larger than the model's context window
 MODEL_MISSING = "MODEL_MISSING"  # the provider does not serve this model, or not on this route
 REJECTED = "REJECTED"
+UNREACHABLE = "UNREACHABLE"  # no connection to it at all: nothing else behind the same address answers either
 FAILED = "FAILED"  # an outage, or anything the provider did not explain
 
 CONTEXT_OVERFLOW = re.compile(r"context[_ ]length|context window|maximum context|prompt is too long|too many tokens", re.IGNORECASE)

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -16,12 +18,16 @@ from app.services.llm import providers
 from app.services.llm.errors import (
     LLMConfigError,
     LLMContextOverflowError,
+    LLMError,
     LLMRateLimitError,
     LLMResponseError,
     LLMSchemaError,
     error_type,
     from_provider,
     rate_limited,
+    standing_failure,
+    try_a_backup,
+    try_again,
     unavailable,
 )
 from app.services.llm.output import (
@@ -41,6 +47,9 @@ if TYPE_CHECKING:
     from app.prompts.common import Prompt
 
 log = logging.getLogger("jobhunt.llm")
+
+MAX_REQUEST_SECONDS = 3600  # one logical request, every retry and backup included
+MIN_ATTEMPT_SECONDS = 5  # with less than this left, another attempt could not finish
 
 
 @dataclass(frozen=True)
@@ -326,8 +335,8 @@ class LLMClient:
 
     def _gateway(self, system: str, user: str, task: str, prompt_name: str | None, prompt_version: str | None,
                  call: LLMCall) -> LLMResult:
-        """One logical request: the worker's model, then — only when its escalation policy says so — one
-        escalated request to a stronger model. Each is recorded as its own telemetry row."""
+        """One logical request: the worker's model, its backups while a model does not answer, then — only when its
+        escalation policy says so — one escalated request to a stronger model. Each is its own telemetry row."""
         worker_type = call.worker_type or worker_for_prompt(prompt_name) or STAGE_WORKERS.get(task)
         resolved = call.resolved or model_resolution.get(self.user_id, worker_type)
         # What the request will take off a per-minute token window (app.services.token_pacing): a model whose window
@@ -343,7 +352,8 @@ class LLMClient:
                                       f"every model {worker_label(resolved.worker_type)} can use is rate limited; "
                                       f"nothing was sent, trying again in {held}s", paced=True)
         try:
-            first = self._gateway_attempt(system, user, resolved.model, resolved, call, prompt_name, prompt_version)
+            first = self._ask([resolved.model, *resolved.chain()], system, user, resolved, call, prompt_name,
+                              prompt_version)
         except Exception as exc:
             schema_failed = isinstance(exc, LLMResponseError) or getattr(exc, "_jobhunt_validation", False)
             reason = (model_resolution.escalation_reason(resolved, schema_failed=schema_failed)
@@ -355,8 +365,8 @@ class LLMClient:
                 self._escalation_skipped(resolved, call, reason, "RATE_LIMITED")
                 raise
             try:
-                return self._gateway_attempt(system, user, target, resolved, call, prompt_name,
-                                             prompt_version, escalation=reason)
+                return self._ask([target], system, user, resolved, call, prompt_name, prompt_version,
+                                 escalation=reason)
             except Exception as escalated:
                 if unavailable(escalated):  # the stronger model never answered: the original failure stands
                     self._escalation_skipped(resolved, call, reason, error_type(escalated), target)
@@ -374,9 +384,9 @@ class LLMClient:
         if target is None and reason != "MANUAL":
             return self._keep_first(first, resolved, call, reason, "RATE_LIMITED")
         try:
-            return self._gateway_attempt(system, user, target or resolved.escalation.model, resolved, call,
-                                         prompt_name, prompt_version, escalation=reason,
-                                         previous_confidence=model_resolution.confidence_of(first.data))
+            return self._ask([target or resolved.escalation.model], system, user, resolved, call, prompt_name,
+                             prompt_version, escalation=reason,
+                             previous_confidence=model_resolution.confidence_of(first.data))
         except Exception as escalated:
             # A valid first answer is kept when the second opinion could not be had (invariant 9: preserve good
             # results). A person's MANUAL escalation, or our own configuration error, is reported instead.
@@ -406,23 +416,62 @@ class LLMClient:
             details={"worker_type": resolved.worker_type, "escalation_reason": reason, "model": target,
                      "fallbacks": list(resolved.escalation.fallbacks) if resolved.escalation else []})
 
+    def _ask(self, models: Sequence[str | None], system: str, user: str, resolved: Any, call: LLMCall,
+             prompt_name: str | None, prompt_version: str | None, *, escalation: str | None = None,
+             previous_confidence: float | None = None) -> LLMResult:
+        """Ask the models in order until one answers. The same model is asked again (the worker's retries) only after a
+        timeout or an outage. An answer that arrived but is bad ends it: a backup is no second opinion.
+
+        Everything shares one time limit, so a worker's lease covers it: each model's timeout and retries, doubled when
+        there are backups. An escalated request comes with one model: it has already been judged, so it gets no silent
+        fallback to a weaker one."""
+        timeout = resolved.timeout_seconds or self._timeout()
+        retries = resolved.retry_count if resolved.retry_count is not None else self._retries()
+        deadline = time.monotonic() + min(MAX_REQUEST_SECONDS,
+                                          timeout * (retries + 1) * (2 if len(models) > 1 else 1))
+        failures: list[Exception] = []
+        for position, model in enumerate(models):
+            for attempt in range(retries + 1):
+                left = deadline - time.monotonic()
+                if failures and left < MIN_ATTEMPT_SECONDS:
+                    raise standing_failure(failures)
+                try:
+                    return self._gateway_attempt(system, user, model, resolved, call, prompt_name, prompt_version,
+                                                 timeout=min(timeout, math.ceil(left)), escalation=escalation,
+                                                 previous_confidence=previous_confidence,
+                                                 instead_of=models[0] if position else None)
+                except (LLMError, RateLimitedCooldown) as exc:
+                    failures.append(exc)
+                    again = attempt < retries and try_again(exc)
+                    if not again and not try_a_backup(exc):
+                        raise
+                    if not position and isinstance(exc, RateLimitedCooldown) and not failover.enabled(self.user_id):
+                        raise  # with failover off a resting model is waited for, never replaced
+                    if not again:
+                        break
+                time.sleep(max(0.0, min(2.0 ** attempt, 8.0, deadline - time.monotonic())))
+        raise standing_failure(failures)
+
     def _gateway_attempt(self, system: str, user: str, model: str | None, resolved: Any, call: LLMCall,
-                         prompt_name: str | None, prompt_version: str | None, *, escalation: str | None = None,
-                         previous_confidence: float | None = None) -> LLMResult:
+                         prompt_name: str | None, prompt_version: str | None, *, timeout: int,
+                         escalation: str | None = None, previous_confidence: float | None = None,
+                         instead_of: str | None = None) -> LLMResult:
+        """One request to one model. `instead_of`: the model that did not answer, when this one is its backup."""
+        moved_from = instead_of or (resolved.failed_over_from if escalation is None else None)
         attempt = Attempt(provider="litellm", requested_model=model, user_id=self.user_id, call=call,
                           prompt_name=prompt_name, prompt_version=prompt_version, system=system, user=user,
                           worker_type=resolved.worker_type, model_mode=resolved.mode,
                           configured_model=resolved.configured, config_version=resolved.config_version,
                           escalated=escalation is not None, escalation_reason=escalation,
-                          routing_cause="FAILOVER" if resolved.failed_over_from and escalation is None else None,
-                          failed_over_from=resolved.failed_over_from if escalation is None else None,
+                          routing_cause="FALLBACK" if instead_of else "FAILOVER" if moved_from else None,
+                          failed_over_from=moved_from,
                           context_window=resolved.context_limit(model))
         started = time.monotonic()
         failure: BaseException | None = None
         failure_type: str | None = None
         try:
             result = self._litellm_request(system, user, model, resolved, attempt, call, escalation,
-                                           previous_confidence)
+                                           previous_confidence, timeout)
             if call.contract is None and call.validate is None:
                 if attempt.structured_output_valid is None and resolved.structured_output_required:
                     attempt.structured_output_valid = True  # parsed as a JSON object; no finer schema was given
@@ -440,7 +489,8 @@ class LLMClient:
                                  error_type=failure_type)
 
     def _litellm_request(self, system: str, user: str, model: str | None, resolved: Any, attempt: Attempt,
-                         call: LLMCall, escalation: str | None, previous_confidence: float | None) -> LLMResult:
+                         call: LLMCall, escalation: str | None, previous_confidence: float | None,
+                         timeout: int) -> LLMResult:
         base, key = self.gateway or (None, None)
         if not base:
             raise LLMConfigError("LiteLLM gateway mode is on but no LiteLLM base URL is configured: add it in "
@@ -457,20 +507,13 @@ class LLMClient:
                                           f"tokens but its context window is set to {budget}")
         params, withheld = model_resolution.request_params(resolved, model, call.contract)
         attempt.schema_enforcement = model_resolution.schema_enforcement(params)
-        timeout = resolved.timeout_seconds or self._timeout()
-        retries = resolved.retry_count if resolved.retry_count is not None else self._retries()
-        # Infrastructure fallback is LiteLLM's (a client-side fallback on this request): the worker's fallback and
-        # secondary models, already ordered by route health (app.services.failover). An escalated request has
-        # already been judged; it gets no silent fallback to a weaker model.
-        fallbacks = tuple(resolved.chain()) if escalation is None else ()
-        attempt.fallbacks_sent = bool(fallbacks)
         metadata = model_resolution.request_metadata(
             resolved, workflow_type=call.workflow_type, entity_id=call.entity_id, attempt=call.attempt,
             trace_id=tracing.current_trace_id(), previous_confidence=previous_confidence,
             escalation=escalation) if resolved.send_metadata else None
         request = ChatRequest(
-            model=model, system=system, user=user, timeout=timeout, retries=retries, params=params,
-            fallbacks=fallbacks, metadata=metadata, telemetry={
+            model=model, system=system, user=user, timeout=timeout, retries=0, params=params,
+            metadata=metadata, telemetry={
                 "model": model, "stage": llm_telemetry.STAGE_BY_PROMPT.get(attempt.prompt_name or "", "OTHER"),
                 "worker_type": resolved.worker_type, "prompt_name": attempt.prompt_name,
                 "prompt_version": attempt.prompt_version, "params_withheld": withheld or None,
@@ -487,7 +530,7 @@ class LLMClient:
         attempt.confidence = model_resolution.confidence_of(data)
         routing = {"worker_type": resolved.worker_type, "mode": resolved.mode, "configured": resolved.configured,
                    "requested_model": model, "model_group": attempt.model_group, "underlying_model": attempt.model,
-                   "fallback_used": attempt.fallback_used,
+                   "fallback_used": attempt.routing_cause == "FALLBACK" or attempt.fallback_used,
                    "escalated": escalation is not None, "escalation_reason": escalation,
                    "litellm_call_id": attempt.litellm_call_id, "latency_ms": response.latency_ms,
                    "config_version": resolved.config_version, "params_withheld": withheld}

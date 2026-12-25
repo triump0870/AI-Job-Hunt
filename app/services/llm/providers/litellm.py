@@ -1,5 +1,9 @@
 """A LiteLLM proxy: OpenAI-shaped requests over the instrumented client (app.services.litellm_client), plus what only
-LiteLLM has: `fallbacks`, `num_retries` and `metadata` in the body, and the x-litellm-* facts on every answer."""
+LiteLLM has: `metadata` in the body, and the x-litellm-* facts on every answer.
+
+One request asks one model once: `num_retries` is always 0 and no `fallbacks` are sent, because retries and backups
+are Job Hunt OS's (app.services.llm.client). Fallbacks somebody configured in LiteLLM itself still work, and an answer
+that came from one says so (x-litellm-attempted-fallbacks)."""
 from __future__ import annotations
 
 import logging
@@ -13,6 +17,7 @@ from app.services.litellm_client import (
     LiteLLMAuthError,
     LiteLLMError,
     LiteLLMRejected,
+    LiteLLMUnavailable,
     LiteLLMUnsupported,
 )
 from app.services.llm.providers import base
@@ -52,6 +57,8 @@ def chat_error(model: str, exc: LiteLLMError) -> ProviderError:
         kind = base.TOO_LARGE
     elif isinstance(exc, LiteLLMUnsupported) or (isinstance(exc, LiteLLMRejected) and UNKNOWN_MODEL.search(text)):
         kind = base.MODEL_MISSING
+    elif isinstance(exc, LiteLLMUnavailable) and status is None:
+        kind = base.UNREACHABLE
     return ProviderError(kind, detail, http_status=status, rate_limit=limit)
 
 
@@ -102,15 +109,11 @@ class LiteLLM:
 
     def chat(self, request: ChatRequest) -> ChatResponse:
         body: dict[str, Any] = {"model": request.model, "messages": messages(request, json_instruction=True),
-                                **request.params, "timeout": request.timeout, "num_retries": request.retries}
-        if request.fallbacks:
-            body["fallbacks"] = list(request.fallbacks)
+                                **request.params, "timeout": request.timeout, "num_retries": 0}
         if request.metadata is not None:
             body["metadata"] = request.metadata
-        # The proxy retries and falls back inside this one request, so it gets the time for all of it.
-        http_timeout = min(3600, request.timeout * (request.retries + 1) * (2 if request.fallbacks else 1) + 15)
         with LiteLLMAPI(self.base_url, self.api_key, user_id=self.user_id, service="llm",
-                        timeout=http_timeout) as api:
+                        timeout=request.timeout + 15) as api:  # LiteLLM gives up first, and says why
             try:
                 chat = api.chat(body, metadata={k: v for k, v in request.telemetry.items() if v is not None})
             except RateLimitedCooldown:

@@ -210,11 +210,8 @@ class Attempt:
     model_group: str | None = None
     routing_tier: str | None = None
     routing_cause: str | None = None
-    failed_over_from: str | None = None  # the model failover moved this request off (app.services.failover)
-    fallback_used: bool | None = None
-    # LiteLLM client-side fallbacks went with the request: a 429 then names the last provider tried, which may not be
-    # this model's (app.services.model_health learns a gateway alias's provider only without them). Not stored.
-    fallbacks_sent: bool = False
+    failed_over_from: str | None = None  # the model this request replaces (routing_cause FAILOVER or FALLBACK)
+    fallback_used: bool | None = None  # the gateway itself answered with another model than the one requested
     escalated: bool = False
     escalation_reason: str | None = None
     confidence: float | None = None
@@ -329,7 +326,7 @@ def _routing(attempt: Attempt) -> dict[str, Any]:
             "config_version": attempt.config_version, "litellm_call_id": (attempt.litellm_call_id or "")[:64] or None,
             "model_group": (attempt.model_group or "")[:200] or None, "routing_tier": attempt.routing_tier,
             "routing_cause": (attempt.routing_cause or "")[:60] or None,
-            "failed_over_from": (attempt.failed_over_from or "")[:200] or None if attempt.routing_cause == "FAILOVER"
+            "failed_over_from": (attempt.failed_over_from or "")[:200] or None if attempt.routing_cause in ("FAILOVER", "FALLBACK")
             else None, "fallback_used": attempt.fallback_used,
             "escalated": attempt.escalated, "escalation_reason": attempt.escalation_reason,
             "confidence": attempt.confidence}
@@ -356,6 +353,14 @@ def _structured_output_retries(db: Session, entry: dict[str, Any]) -> int:
     return max(entry["structured_output_retry_count"], db.scalar(query) or 0)
 
 
+def by_backup(row: Any) -> bool | None:
+    """Whether a backup gave this answer after the worker's model failed: asked by Job Hunt OS (routing_cause FALLBACK)
+    or by the gateway inside the request (fallback_used). None when the request got no answer or does not say."""
+    if getattr(row, "routing_cause", None) == "FALLBACK":
+        return True if row.status != "FAILED" else None
+    return row.fallback_used
+
+
 def persist(entry: dict[str, Any]) -> None:
     from app.models import LLMRequestLog
 
@@ -376,8 +381,7 @@ def record(attempt: Attempt, *, latency_ms: int, error: BaseException | None = N
         log_call(entry)
         from app.services import model_health
 
-        model_health.record_outcome(entry, rate_limit=getattr(error, "rate_limit", None),  # never raises
-                                    fallbacks_sent=attempt.fallbacks_sent)
+        model_health.record_outcome(entry, rate_limit=getattr(error, "rate_limit", None))  # never raises
     except Exception:  # noqa: BLE001  telemetry is best effort by design
         log.warning("could not record LLM telemetry for %s/%s", attempt.provider, attempt.requested_model,
                     exc_info=True)

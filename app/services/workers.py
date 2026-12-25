@@ -731,6 +731,9 @@ def _change(plan: dict[str, Any], last: Any | None, finished: bool = False) -> d
             source = last.failed_over_from or (None if finished else plan.get("primary"))
             return {"kind": "FAILOVER", "from": source, "to": last.model or last.requested_model,
                     "reason": "its model was resting"}
+        if last.routing_cause == "FALLBACK":
+            return {"kind": "FALLBACK", "from": last.failed_over_from, "to": last.model or last.requested_model,
+                    "reason": "its model did not answer, so a backup did"}
         if last.fallback_used:
             return {"kind": "FALLBACK", "from": last.requested_model, "to": last.model,
                     "reason": "LiteLLM fell back after an error"}
@@ -751,8 +754,8 @@ def attach_models(db: Session, user_id: int, spec: WorkerKind | str, rows_: list
     """Add `model` (route, model, how it was chosen) and `model_change` to every row.
 
     A finished task shows the model of its own last request (between its creation and its finish), or `source:
-    "none"` when it never called a model; only what happened in that request counts as a change (failover, LiteLLM
-    fallback, escalation). A running or retrying task shows its own latest request when there is one; otherwise, like
+    "none"` when it never called a model; only what happened in that request counts as a change (failover, a
+    backup, escalation). A running or retrying task shows its own latest request when there is one; otherwise, like
     a waiting task, the model its next request goes to. Bounded (one query), metadata only, and it never raises.
     `status_of` reads a row's RUNNING / QUEUED / RETRYING when the rows are not Running workers rows (the ranking
     tracker, the tailoring task list); anything else is finished.

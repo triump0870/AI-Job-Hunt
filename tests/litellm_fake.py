@@ -69,7 +69,7 @@ class FakeLiteLLM:
                        "qwen2.5:32b": (32768, ["completion", "tools"])}
         self.router_settings: dict[str, Any] = {"routing_strategy": "simple-shuffle", "fallbacks": []}
         self.down = False
-        self.unavailable: set[str] = set()  # model groups that fail (503) unless the request names fallbacks
+        self.unavailable: set[str] = set()  # model groups that fail (503)
         self.rate_limited: set[str] = set()
         self.rate_limit_messages: dict[str, str] = {}  # model → the provider's 429 text (default: a plain one)
         self.provider_headers: dict[str, list[dict[str, str]]] = {}  # group → raw provider headers, one per answer
@@ -156,7 +156,6 @@ class FakeLiteLLM:
         requested = body["model"]
         group = requested
         by_name = {d["model_name"]: d for d in self.deployments}
-        attempted = 0
         queued_raw = self.provider_headers.get(group) or []
         raw = queued_raw.pop(0) if queued_raw else None
         if group in self.too_large:  # LiteLLM maps Groq's 413 "Request too large" to its RateLimitError: a 429
@@ -171,10 +170,7 @@ class FakeLiteLLM:
                                               "type": "error", "code": "429"}},
                               headers=forwarded(raw, refused=True) if raw else None)
         if group in self.unavailable:
-            fallbacks = body.get("fallbacks") or []
-            if not fallbacks:
-                return self._error(503, f"{group} is unavailable")
-            group, attempted = fallbacks[0], 1
+            return self._error(503, f"{group} is unavailable")
         if group not in by_name:
             return self._error(400, f"Invalid model name passed in model={group}")
         queued = self.answers.get(group) or []
@@ -191,7 +187,7 @@ class FakeLiteLLM:
                           headers={"x-litellm-call-id": call_id, "x-litellm-model-group": group,
                                    "x-litellm-model-name": underlying, "x-litellm-model-id": "dep-" + group,
                                    "x-litellm-version": "1.102.1", "x-litellm-response-cost": "0.0",
-                                   "x-litellm-attempted-fallbacks": str(attempted),
+                                   "x-litellm-attempted-fallbacks": "0",
                                    "x-litellm-attempted-retries": "0",
                                    "x-litellm-response-duration-ms": "900.5",
                                    "x-litellm-overhead-duration-ms": "40.2",
