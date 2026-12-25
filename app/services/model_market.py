@@ -29,6 +29,7 @@ from urllib.parse import quote
 
 import httpx
 
+from app.services import token_pacing
 from app.services.external_api import external_client
 from app.settings import get_settings
 
@@ -678,6 +679,7 @@ def telemetry(db: Session, user_id: int, *, now: datetime | None = None) -> dict
     from sqlalchemy import or_, select
 
     from app.models import LLMRequestLog
+    from app.services import llm_telemetry
 
     since = (now or utcnow()) - timedelta(days=TELEMETRY_DAYS)
     rows = db.execute(select(
@@ -685,7 +687,7 @@ def telemetry(db: Session, user_id: int, *, now: datetime | None = None) -> dict
         LLMRequestLog.latency_ms, LLMRequestLog.input_tokens, LLMRequestLog.output_tokens,
         LLMRequestLog.estimated_cost, LLMRequestLog.cost_source, LLMRequestLog.structured_output_valid,
         LLMRequestLog.fallback_used,
-    ).where(LLMRequestLog.user_id == user_id, LLMRequestLog.provider == "litellm", LLMRequestLog.created_at >= since,
+    ).where(LLMRequestLog.user_id == user_id, llm_telemetry.catalog_model(LLMRequestLog), LLMRequestLog.created_at >= since,
             LLMRequestLog.requested_model.is_not(None),
             or_(LLMRequestLog.cost_source.is_(None), LLMRequestLog.cost_source != "not_sent"))
         .order_by(LLMRequestLog.created_at.desc()).limit(TELEMETRY_MAX_ROWS)).all()
@@ -774,7 +776,7 @@ def gateway_rows(db: Session, user_id: int, measured: dict[str, Any],
             gateway_health=m.health_status, resting=model_health.resting(user_id, m.litellm_model_name),
             used_by=sorted(users.get(m.litellm_model_name, [])), observed=measured.get(m.litellm_model_name),
             observed_by_worker=(by_worker or {}).get(m.litellm_model_name),
-            observed_tpm_limit=windows.get(f"LITELLM:{m.litellm_model_name}"[:230]),
+            observed_tpm_limit=windows.get(token_pacing.model_key(m.litellm_model_name)),
             pricing_note=("Ollama Cloud is a subscription with usage caps, not priced per token"
                           if platform == "ollama_cloud" else None), sources=["gateway"]))
     return out

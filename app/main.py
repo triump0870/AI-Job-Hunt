@@ -106,7 +106,7 @@ from app.services.ai_config import PROVIDERS as AI_PROVIDERS
 from app.services.ai_config import STAGES as AI_STAGES
 from app.services.ai_config import env_defaults as ai_env_defaults
 from app.services.ai_config import resolve as resolve_ai_config
-from app.services.ai_model_config import gateway_settings
+from app.services.ai_model_config import catalog_ready
 from app.services.approval import ApprovalRefused
 from app.services.contacts import recruiters_of, set_primary_recruiter
 from app.services.exports import markdown_to_simple_pdf
@@ -349,7 +349,7 @@ def settings_get(db: Session = Depends(get_user_db)):
             # The default length of tailored resumes (app.services.resume_length): pages, budgets and presets.
             "tailoring_length": tailoring_length_for(db),
             "ranking_interval_server_minutes": server_settings.value("ranking_interval_minutes"),
-            "configured": {**configured, "mock": True, "litellm": bool(gateway_settings(db, value.user_id)[0])},
+            "configured": {**configured, "mock": True, "litellm": catalog_ready(db, value.user_id)},
             "keys": keys,
             "secret_storage": bool(settings.secret_key),
             # Raw saved values (blank = inherit) plus the server defaults, for the editor.

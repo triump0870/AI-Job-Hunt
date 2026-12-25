@@ -150,6 +150,9 @@ class EmbeddingService:
         entry = (snapshot.get("models") or {}).get(model) or {}
         if entry.get("model_type") != "EMBEDDING":
             raise EmbeddingUnavailable(NOT_CONFIGURED, f"{model} is not configured as an embedding model")
+        if entry.get("connection_id") is not None:
+            raise EmbeddingUnavailable(NOT_CONFIGURED, f"{model} is served by a saved connection; embeddings go "
+                                                       "through LiteLLM")
         size = entry.get("embedding_dimensions")
         if not isinstance(size, int) or size <= 0:
             raise EmbeddingUnavailable(NOT_CONFIGURED, f"The vector size of {model} is unknown")

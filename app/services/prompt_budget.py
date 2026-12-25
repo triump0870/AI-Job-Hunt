@@ -66,7 +66,7 @@ class Trim:
 
 
 def prompt_tokens(prompt: Any) -> int:
-    """The estimate the gateway's overflow check makes (app.services.llm.client._litellm_request)."""
+    """The estimate the gateway's overflow check makes (app.services.llm.client._catalog_request)."""
     return estimate_tokens(prompt.system) + estimate_tokens(prompt.user)
 
 

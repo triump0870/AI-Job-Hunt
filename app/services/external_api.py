@@ -409,7 +409,9 @@ def _observe_window(entry: dict[str, Any], headers: Any) -> None:
     window = (rate_window(headers, metadata) if headers is not None and not metadata.get("oversized_request")
               else token_pacing.Window())
     group = headers.get("x-litellm-model-group") if headers is not None else None
-    answered = f"LITELLM:{group}"[:230] if isinstance(group, str) and group else key
+    # Behind a saved connection the proxy names its own model, which may differ from the name used here.
+    answered = (token_pacing.model_key(group) if isinstance(group, str) and group and not metadata.get("connection_id")
+                else key)
     if window.paceable() and answered == key:
         token_pacing.observe(entry["user_id"], key, window, released=reserved, now=entry["completed_at"])
         return
@@ -614,13 +616,13 @@ class InstrumentedAsyncClient(httpx.AsyncClient):
 
 
 def cooldown_provider(provider: str, service: str | None, metadata: dict[str, Any] | None) -> str:
-    """The key a 429 cooldown is kept under. A model request through the LiteLLM gateway (a worker's request or a
-    model test) rests only that model (`LITELLM:<model>`), so one rate-limited model never blocks the gateway's other
+    """The key a 429 cooldown is kept under. A request to a catalog model, through LiteLLM or a saved
+    connection, rests only that model (`MODEL:<model>`), so one rate-limited model never blocks the gateway's other
     models, nor its admin calls (Apply, Sync): that is what lets failover (app.services.failover) send the request
     somewhere else. Everything else rests the whole provider."""
     model = (metadata or {}).get("model")
-    if provider.upper() == "LITELLM" and isinstance(model, str) and model:
-        return f"LITELLM:{model}"[:230]
+    if isinstance(model, str) and model and (provider.upper() == "LITELLM" or (metadata or {}).get("connection_id")):
+        return token_pacing.model_key(model)
     return provider
 
 

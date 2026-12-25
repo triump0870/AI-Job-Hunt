@@ -9,7 +9,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from app.services import failover, llm_telemetry, model_resolution, tracing
+from app.services import (
+    failover,
+    llm_telemetry,
+    model_resolution,
+    token_pacing,
+    tracing,
+)
 from app.services.ai_config import resolve as resolve_ai_config
 from app.services.ai_workers import label as worker_label
 from app.services.ai_workers import worker_for_prompt
@@ -24,6 +30,7 @@ from app.services.llm.errors import (
     LLMSchemaError,
     error_type,
     from_provider,
+    provider_down,
     rate_limited,
     standing_failure,
     try_a_backup,
@@ -37,7 +44,15 @@ from app.services.llm.output import (
     extract_json,
     unwrap,
 )
-from app.services.llm.providers.base import ChatProvider, ChatRequest, ChatResponse, ProviderError
+from app.services.llm.providers.base import (
+    NOT_CONFIGURED,
+    ChatProvider,
+    ChatRequest,
+    ChatResponse,
+    ProviderError,
+)
+from app.services.llm.providers.connections import Connection
+from app.services.llm.providers.presets import is_free_openrouter_model
 from app.services.llm_telemetry import Attempt, LLMCall, Usage
 from app.settings import get_settings
 
@@ -91,13 +106,16 @@ class LLMClient:
     """Calls the AI provider chosen in a user's settings, with that user's own API key."""
 
     def __init__(self, overrides: dict[str, Any] | None = None, keys: dict[str, str | None] | None = None,
-                 user_id: int | None = None, gateway: tuple[str | None, str | None] | None = None):
+                 user_id: int | None = None, gateway: tuple[str | None, str | None] | None = None,
+                 connections: dict[int, Connection] | None = None):
         self.settings = get_settings()
         self.overrides = overrides or {}
         self.keys = keys or {}
         self.user_id = user_id
         # (LiteLLM base URL, API key) for gateway mode; None outside it.
         self.gateway = gateway
+        # The account's saved connections by id, for models a connection serves (gateway mode).
+        self.connections = connections or {}
 
     @classmethod
     def for_user(cls, db: Session, user_id: int | None = None) -> LLMClient:
@@ -106,12 +124,20 @@ class LLMClient:
 
         owner = user_id if user_id is not None else db.info.get("user_id")
         overrides = ai_overrides(db, user_id)
-        gateway = None
         if resolve_ai_config(get_settings(), overrides)["llm_provider"] == "litellm" and owner is not None:
-            from app.services.ai_model_config import gateway_settings
+            return cls.for_catalog(db, owner)
+        return cls(overrides=overrides, keys=user_keys(db, user_id), user_id=owner)
 
-            gateway = gateway_settings(db, owner)
-        return cls(overrides=overrides, keys=user_keys(db, user_id), user_id=owner, gateway=gateway)
+    @classmethod
+    def for_catalog(cls, db: Session, user_id: int) -> LLMClient:
+        """A client that asks the account's catalog models, whichever route its workers are on: model and worker tests
+        use it before the account switches."""
+        from app.services.ai_connections import ready_connections
+        from app.services.ai_model_config import gateway_settings
+        from app.services.user_settings import ai_overrides, user_keys
+
+        return cls(overrides={**ai_overrides(db, user_id), "llm_provider": "litellm"}, keys=user_keys(db, user_id),
+                   user_id=user_id, gateway=gateway_settings(db, user_id), connections=ready_connections(db, user_id))
 
     def _config(self) -> dict[str, Any]:
         return resolve_ai_config(self.settings, self.overrides)
@@ -183,7 +209,8 @@ class LLMClient:
         if config["llm_provider"] == "litellm":
             primary = model_resolution.get(self.user_id, worker_type)
             resolved = failover.apply(primary, self.user_id)
-            return {"route": "LITELLM", "model": resolved.model, "primary": primary.model, "mode": resolved.mode,
+            connection = self.connections.get(resolved.connection_of(resolved.model))
+            return {"route": connection.preset.upper() if connection else "LITELLM", "model": resolved.model, "primary": primary.model, "mode": resolved.mode,
                     "configured": resolved.configured, "failed_over_from": resolved.failed_over_from,
                     "backups": resolved.chain()}
         route = self._direct_route(config, worker_type)
@@ -331,7 +358,7 @@ class LLMClient:
             raise response.problem
         return response
 
-    # ───────────── LiteLLM gateway mode ─────────────
+    # ───────────── gateway mode: catalog models, through LiteLLM or saved connections ─────────────
 
     def _gateway(self, system: str, user: str, task: str, prompt_name: str | None, prompt_version: str | None,
                  call: LLMCall) -> LLMResult:
@@ -339,6 +366,7 @@ class LLMClient:
         escalation policy says so — one escalated request to a stronger model. Each is its own telemetry row."""
         worker_type = call.worker_type or worker_for_prompt(prompt_name) or STAGE_WORKERS.get(task)
         resolved = call.resolved or model_resolution.get(self.user_id, worker_type)
+        self._refuse_paid(resolved)
         # What the request will take off a per-minute token window (app.services.token_pacing): a model whose window
         # cannot take it this minute moves behind its backups, like a resting one.
         need = (llm_telemetry.estimate_tokens(system) + llm_telemetry.estimate_tokens(user)
@@ -348,7 +376,7 @@ class LLMClient:
         # task until the first one clears. Paced, so the caller gives the attempt back (ranker._paced).
         held = failover.held_seconds(resolved, self.user_id)
         if held:
-            raise RateLimitedCooldown(f"LITELLM:{resolved.model}", held,
+            raise RateLimitedCooldown(token_pacing.model_key(resolved.model), held,
                                       f"every model {worker_label(resolved.worker_type)} can use is rate limited; "
                                       f"nothing was sent, trying again in {held}s", paced=True)
         try:
@@ -394,6 +422,24 @@ class LLMClient:
                 raise
             return self._keep_first(first, resolved, call, reason, error_type(escalated), target)
 
+    def _refuse_paid(self, resolved: Any) -> None:
+        """The free-only guard, over every model this request could reach on an OpenRouter connection, backups and
+        escalation included, before anything is sent."""
+        if not self.connections or not self._config()["require_free"]:
+            return
+        policy = resolved.escalation
+        names = [resolved.model, *resolved.chain(), *((policy.model, *policy.fallbacks) if policy else ())]
+        paid = []
+        for name in dict.fromkeys(n for n in names if n):
+            connection = self.connections.get(resolved.connection_of(name))
+            if connection is not None and connection.preset == "openrouter" and not is_free_openrouter_model(
+                    resolved.caps(name).get("upstream_model") or name):
+                paid.append(name)
+        if paid:
+            raise LLMConfigError(f"The free-only guard is on but {worker_label(resolved.worker_type)} could use paid "
+                                 f"OpenRouter model(s): {', '.join(paid)}. Choose free models, or turn the guard off "
+                                 "in Settings.")
+
     def _keep_first(self, first: LLMResult, resolved: Any, call: LLMCall, reason: str, cause: str,
                     model: str | None = None) -> LLMResult:
         self._escalation_skipped(resolved, call, reason, cause, model)
@@ -423,14 +469,19 @@ class LLMClient:
         timeout or an outage. An answer that arrived but is bad ends it: a backup is no second opinion.
 
         Everything shares one time limit, so a worker's lease covers it: each model's timeout and retries, doubled when
-        there are backups. An escalated request comes with one model: it has already been judged, so it gets no silent
+        there are backups. When a provider cannot be reached or refuses its key, every model behind it is skipped, and
+        a backup that another connection serves is asked. An escalated request comes with one model: it has already been judged, so it gets no silent
         fallback to a weaker one."""
         timeout = resolved.timeout_seconds or self._timeout()
         retries = resolved.retry_count if resolved.retry_count is not None else self._retries()
         deadline = time.monotonic() + min(MAX_REQUEST_SECONDS,
                                           timeout * (retries + 1) * (2 if len(models) > 1 else 1))
         failures: list[Exception] = []
+        down: set[int | None] = set()  # connections that cannot answer at all; None is the account's LiteLLM
         for position, model in enumerate(models):
+            served_by = resolved.connection_of(model)
+            if served_by in down:
+                continue
             for attempt in range(retries + 1):
                 left = deadline - time.monotonic()
                 if failures and left < MIN_ATTEMPT_SECONDS:
@@ -444,7 +495,11 @@ class LLMClient:
                     failures.append(exc)
                     again = attempt < retries and try_again(exc)
                     if not again and not try_a_backup(exc):
-                        raise
+                        elsewhere = any(resolved.connection_of(m) not in {*down, served_by}
+                                        for m in models[position + 1:])
+                        if not (provider_down(exc) and elsewhere):
+                            raise
+                        down.add(served_by)
                     if not position and isinstance(exc, RateLimitedCooldown) and not failover.enabled(self.user_id):
                         raise  # with failover off a resting model is waited for, never replaced
                     if not again:
@@ -458,7 +513,10 @@ class LLMClient:
                          instead_of: str | None = None) -> LLMResult:
         """One request to one model. `instead_of`: the model that did not answer, when this one is its backup."""
         moved_from = instead_of or (resolved.failed_over_from if escalation is None else None)
-        attempt = Attempt(provider="litellm", requested_model=model, user_id=self.user_id, call=call,
+        connection_id = resolved.connection_of(model)
+        connection = self.connections.get(connection_id)
+        attempt = Attempt(provider=connection.preset if connection else "litellm", connection_id=connection_id,
+                          requested_model=model, user_id=self.user_id, call=call,
                           prompt_name=prompt_name, prompt_version=prompt_version, system=system, user=user,
                           worker_type=resolved.worker_type, model_mode=resolved.mode,
                           configured_model=resolved.configured, config_version=resolved.config_version,
@@ -470,7 +528,7 @@ class LLMClient:
         failure: BaseException | None = None
         failure_type: str | None = None
         try:
-            result = self._litellm_request(system, user, model, resolved, attempt, call, escalation,
+            result = self._catalog_request(system, user, model, resolved, attempt, call, escalation,
                                            previous_confidence, timeout)
             if call.contract is None and call.validate is None:
                 if attempt.structured_output_valid is None and resolved.structured_output_required:
@@ -488,13 +546,24 @@ class LLMClient:
             llm_telemetry.record(attempt, latency_ms=int((time.monotonic() - started) * 1000), error=failure,
                                  error_type=failure_type)
 
-    def _litellm_request(self, system: str, user: str, model: str | None, resolved: Any, attempt: Attempt,
-                         call: LLMCall, escalation: str | None, previous_confidence: float | None,
-                         timeout: int) -> LLMResult:
+    def _adapter(self, connection_id: int | None) -> Any:
+        """Who serves a catalog model: its saved connection, else the account's LiteLLM."""
+        if connection_id is not None:
+            connection = self.connections.get(connection_id)
+            if connection is None:
+                raise from_provider(ProviderError(NOT_CONFIGURED, "The connection that served this model was removed: "
+                                                  "choose another one in AI Orchestration → Models"))
+            return providers.connected(connection, self.user_id, self.settings)
         base, key = self.gateway or (None, None)
         if not base:
-            raise LLMConfigError("LiteLLM gateway mode is on but no LiteLLM base URL is configured: add it in "
-                                 "AI Orchestration → Models → LiteLLM connection")
+            raise from_provider(ProviderError(NOT_CONFIGURED, "LiteLLM gateway mode is on but no LiteLLM base URL is "
+                                              "configured: add it in AI Orchestration → Models → LiteLLM connection"))
+        return providers.LiteLLM(base, key, self.user_id)
+
+    def _catalog_request(self, system: str, user: str, model: str | None, resolved: Any, attempt: Attempt,
+                         call: LLMCall, escalation: str | None, previous_confidence: float | None,
+                         timeout: int) -> LLMResult:
+        adapter = self._adapter(attempt.connection_id)
         if not resolved.enabled:
             raise LLMConfigError(f"{worker_label(resolved.worker_type)} is disabled in AI Orchestration → Models")
         if not model:
@@ -506,18 +575,23 @@ class LLMClient:
             raise LLMContextOverflowError(f"The {worker_label(resolved.worker_type)} request needs about {estimated} "
                                           f"tokens but its context window is set to {budget}")
         params, withheld = model_resolution.request_params(resolved, model, call.contract)
+        answer_tokens = int(params.get("max_tokens") or 0)
+        params, untaken = adapter.accept(params)
+        withheld = [*withheld, *(name for name in untaken if name not in withheld)]
         attempt.schema_enforcement = model_resolution.schema_enforcement(params)
+        upstream = resolved.caps(model).get("upstream_model") or model
         metadata = model_resolution.request_metadata(
             resolved, workflow_type=call.workflow_type, entity_id=call.entity_id, attempt=call.attempt,
             trace_id=tracing.current_trace_id(), previous_confidence=previous_confidence,
             escalation=escalation) if resolved.send_metadata else None
         request = ChatRequest(
-            model=model, system=system, user=user, timeout=timeout, retries=0, params=params,
-            metadata=metadata, telemetry={
+            model=upstream, system=system, user=user, timeout=timeout, retries=0, params=params, metadata=metadata,
+            require_free=self._config()["require_free"], telemetry={
+                "connection_id": attempt.connection_id,
                 "model": model, "stage": llm_telemetry.STAGE_BY_PROMPT.get(attempt.prompt_name or "", "OTHER"),
                 "worker_type": resolved.worker_type, "prompt_name": attempt.prompt_name,
                 "prompt_version": attempt.prompt_version, "params_withheld": withheld or None,
-                "escalation": escalation, "tokens_needed": estimated + int(params.get("max_tokens") or 0)})
+                "escalation": escalation, "tokens_needed": estimated + answer_tokens})
         waiting = time.monotonic()
         with model_resolution.concurrency_slot(resolved, self.user_id, timeout) as free:
             if resolved.max_concurrency:  # without a limit there is no queue to measure
@@ -525,7 +599,9 @@ class LLMClient:
             if not free:
                 raise LLMRateLimitError(f"{worker_label(resolved.worker_type)} already has {resolved.max_concurrency} "
                                         "requests in flight (max concurrency)")
-            response = self._send(providers.LiteLLM(base, key, self.user_id), request, attempt)
+            response = self._send(adapter, request, attempt)
+        if attempt.connection_id is not None and attempt.model_group in (None, upstream):
+            attempt.model_group = model  # under the name this account knows it by, like a gateway's own alias
         data = extract_json(response.text)
         attempt.confidence = model_resolution.confidence_of(data)
         routing = {"worker_type": resolved.worker_type, "mode": resolved.mode, "configured": resolved.configured,
@@ -534,4 +610,4 @@ class LLMClient:
                    "escalated": escalation is not None, "escalation_reason": escalation,
                    "litellm_call_id": attempt.litellm_call_id, "latency_ms": response.latency_ms,
                    "config_version": resolved.config_version, "params_withheld": withheld}
-        return LLMResult(data, "litellm", attempt.model, attempt.usage, routing=routing)
+        return LLMResult(data, attempt.provider, attempt.model, attempt.usage, routing=routing)

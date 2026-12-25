@@ -133,7 +133,7 @@ def escalation_target(worker: ResolvedWorker, user_id: int | None, *, tokens_nee
 
 def _waiting(user_id: int, model: str, tokens_needed: int | None) -> bool:
     """Whether the model's per-minute token window cannot take this request until it resets (token_pacing)."""
-    return bool(tokens_needed) and token_pacing.waiting(user_id, f"LITELLM:{model}", tokens_needed) is not None
+    return bool(tokens_needed) and token_pacing.waiting(user_id, token_pacing.model_key(model), tokens_needed) is not None
 
 
 def apply(worker: ResolvedWorker, user_id: int | None, *, tokens_needed: int | None = None) -> ResolvedWorker:

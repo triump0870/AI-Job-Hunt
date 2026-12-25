@@ -259,7 +259,10 @@ def worker_assignment(worker_type: str, gateway: dict[str, Any], user_id: int) -
         escalation = {"model": resolved.escalation.model, "label": resolved.escalation.label,
                       "conditions": list(resolved.escalation.conditions),
                       "confidence_threshold": resolved.escalation.confidence_threshold}
-    return {**base, "mode": resolved.mode or "TIER", "provider": "litellm", "configured": resolved.configured,
+    served = resolved.caps(resolved.model)
+    provider = (((snapshot.get("models") or {}).get(resolved.model or "") or {}).get("provider") or "custom"
+                if served.get("connection_id") is not None else "litellm")
+    return {**base, "mode": resolved.mode or "TIER", "provider": provider, "configured": resolved.configured,
             "resolved_model": resolved.model, "fallback_model": resolved.fallback_model, "escalation": escalation,
             "enabled": resolved.enabled, "config_version": version, "note": resolved.note,
             "max_concurrency": resolved.max_concurrency, "timeout_seconds": resolved.timeout_seconds}

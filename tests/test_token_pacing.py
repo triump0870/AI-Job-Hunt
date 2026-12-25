@@ -63,7 +63,7 @@ class Gateway:
 
 
 def chat(gw, owner, need=None, model="groq-120b"):
-    """One model request through the instrumented client, the way llm._litellm_request sends it."""
+    """One model request through the instrumented client, the way the LLM layer sends it."""
     metadata = {"model": model, **({"tokens_needed": need} if need is not None else {})}
     with external_client("LITELLM", service="llm", operation="chat_completion", transport=gw.transport()) as client:
         return client.post("http://litellm.test/v1/chat/completions", json={"model": model},
@@ -78,7 +78,7 @@ def rows():
 def window(owner, model="groq-120b"):
     with SessionLocal() as db:
         return db.scalar(select(ProviderRateWindow).where(ProviderRateWindow.user_id == owner,
-                                                          ProviderRateWindow.provider == f"LITELLM:{model}"))
+                                                          ProviderRateWindow.provider == f"MODEL:{model}"))
 
 
 # ───────────── reading the headers ─────────────
@@ -112,7 +112,7 @@ def test_a_groq_429_through_litellm_obeys_the_forwarded_retry_after(owner):
     assert row.error_type == "RATE_LIMIT"
     assert timedelta(seconds=119) < row.rate_limit_reset_at - row.completed_at <= timedelta(seconds=120)
     with SessionLocal() as db:
-        cooldown = db.scalar(select(ProviderCooldown).where(ProviderCooldown.provider == "LITELLM:GROQ-120B"))
+        cooldown = db.scalar(select(ProviderCooldown).where(ProviderCooldown.provider == "MODEL:GROQ-120B"))
     assert cooldown.until - row.completed_at >= timedelta(seconds=119)  # the provider's wait beat the 30s ladder
 
 
@@ -174,13 +174,13 @@ def test_the_reservation_is_shared_so_two_workers_never_both_spend_the_minute(ow
     gw = Gateway()
     gw.answers.append((200, forwarded(groq_raw(7000, tokens_reset="50s")), {"ok": True}))
     chat(gw, owner, need=100)
-    assert token_pacing.reserve(owner, "LITELLM:groq-120b", 6000) == (None, 6000)  # the first worker takes it
-    wait, taken = token_pacing.reserve(owner, "LITELLM:groq-120b", 6000)
+    assert token_pacing.reserve(owner, "MODEL:groq-120b", 6000) == (None, 6000)  # the first worker takes it
+    wait, taken = token_pacing.reserve(owner, "MODEL:groq-120b", 6000)
     assert wait and not taken  # the second waits for the reset
 
 
 def test_an_answer_keeps_the_reservations_of_requests_still_in_flight(owner):
-    key = "LITELLM:groq-120b"
+    key = "MODEL:groq-120b"
     token_pacing.observe(owner, key, token_pacing.Window(tokens_limit=8000, tokens_remaining=8000,
                                                          tokens_reset_seconds=50))
     assert token_pacing.reserve(owner, key, 3500) == (None, 3500)  # worker A
@@ -226,14 +226,14 @@ def test_after_the_reset_or_without_a_window_the_request_is_sent(owner):
     gw.answers.append((200, forwarded(groq_raw(100, tokens_reset="1s")), {"ok": True}))
     chat(gw, owner, need=10)
     later = utcnow() + timedelta(seconds=5)
-    assert token_pacing.reserve(owner, "LITELLM:groq-120b", 6000, now=later) == (None, 0)  # the window has reset
+    assert token_pacing.reserve(owner, "MODEL:groq-120b", 6000, now=later) == (None, 0)  # the window has reset
 
 
 def test_a_request_larger_than_the_whole_limit_is_sent_once_for_the_providers_reason(owner):
     gw = Gateway()
     gw.answers.append((200, forwarded(groq_raw(100, tokens_reset="50s")), {"ok": True}))
     chat(gw, owner, need=10)
-    assert token_pacing.reserve(owner, "LITELLM:groq-120b", 9500) == (None, 0)  # waiting could never make it fit
+    assert token_pacing.reserve(owner, "MODEL:groq-120b", 9500) == (None, 0)  # waiting could never make it fit
 
 
 def test_pacing_fails_open(owner, monkeypatch):
@@ -258,7 +258,7 @@ def test_a_task_a_person_runs_now_is_not_held(owner):
 def test_a_model_waiting_for_its_window_moves_behind_its_backups(owner):
     w = resolve(snapshot(RANKER={"mode": "FIXED", "primary_model": "mid", "fallback_model": "fast"}), "RANKER")
     assert failover.apply(w, owner, tokens_needed=6000) is w
-    token_pacing.observe(owner, "LITELLM:mid", token_pacing.Window(tokens_limit=8000, tokens_remaining=200,
+    token_pacing.observe(owner, "MODEL:mid", token_pacing.Window(tokens_limit=8000, tokens_remaining=200,
                                                                    tokens_reset_seconds=40))
     moved = failover.apply(w, owner, tokens_needed=6000)
     assert moved.model == "fast" and moved.failed_over_from == "mid" and "token window" in moved.note

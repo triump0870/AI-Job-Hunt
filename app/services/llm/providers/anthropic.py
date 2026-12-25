@@ -31,8 +31,8 @@ def usage_of(message: Any) -> Usage | None:
 class AnthropicProvider:
     name = "anthropic"
 
-    def __init__(self, api_key: str | None):
-        self.api_key = api_key
+    def __init__(self, api_key: str | None, base_url: str | None = None):
+        self.api_key, self.base_url = api_key, base_url
 
     def enforcement(self, has_contract: bool) -> str:
         return "prompt_only"
@@ -45,7 +45,8 @@ class AnthropicProvider:
     def chat(self, request: ChatRequest) -> ChatResponse:
         from anthropic import Anthropic
 
-        client = Anthropic(api_key=self.api_key, timeout=request.timeout, max_retries=request.retries)
+        client = Anthropic(api_key=self.api_key, timeout=request.timeout, max_retries=request.retries,
+                           **({"base_url": self.base_url} if self.base_url else {}))
         try:
             message = client.messages.create(**{
                 "model": request.model, "max_tokens": MAX_TOKENS, "system": request.system + base.JSON_INSTRUCTION,

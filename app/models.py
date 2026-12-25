@@ -119,6 +119,7 @@ class User(Base):
     mcp_tokens: Mapped[list[McpToken]] = relationship(back_populates="user", passive_deletes=True)
     litellm_connection: Mapped[LiteLLMConnection | None] = relationship(back_populates="user", uselist=False,
                                                                          passive_deletes=True)
+    ai_connections: Mapped[list[AIConnection]] = relationship(back_populates="user", passive_deletes=True)
     ai_models: Mapped[list[AIModel]] = relationship(back_populates="user", passive_deletes=True)
     model_tiers: Mapped[list[ModelTier]] = relationship(back_populates="user", passive_deletes=True)
     worker_model_configs: Mapped[list[WorkerModelConfig]] = relationship(back_populates="user", passive_deletes=True)
@@ -1892,6 +1893,9 @@ class LLMRequestLog(Base):
     model_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)  # FIXED | TIER | AUTO_ROUTER
     configured_model: Mapped[str | None] = mapped_column(String(200), nullable=True)  # the logical assignment
     config_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # The saved connection that served it (ai_connections.id; a plain id, so the log outlives it). NULL: the account's
+    # LiteLLM, or a direct provider.
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # What LiteLLM reported: its call id, the model group (alias) that answered, and the auto router's decision.
     litellm_call_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     model_group: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -1962,7 +1966,7 @@ EXTERNAL_ERROR_TYPES = ("TIMEOUT", "CONNECTION", "DNS", "RATE_LIMIT", "CLIENT_ER
                         "INVALID_RESPONSE", "RETRY_EXHAUSTED", "CONFIGURATION", "SDK_ERROR", "OTHER")
 # Providers seen so far. Deliberately NOT a database constraint: a new integration must not need a migration.
 KNOWN_EXTERNAL_PROVIDERS = ("APIFY", "OPENROUTER", "OPENAI", "ANTHROPIC", "GEMINI", "LITELLM", "OLLAMA", "EMAIL",
-                            "GMAIL", "GOOGLE_OAUTH", "SEARCH", "JOB_BOARD", "WEB", "OTHER")
+                            "GMAIL", "GOOGLE_OAUTH", "SEARCH", "JOB_BOARD", "WEB", "CUSTOM", "OTHER")
 SYSTEM_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 SYSTEM_LOG_CATEGORIES = ("EXTERNAL_API", "LLM", "SCHEDULER", "WORKFLOW", "APIFY", "APPLICATION", "EMAIL", "SYSTEM")
 
@@ -2065,7 +2069,7 @@ class ProviderCooldown(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("provider_cooldowns")
     user: Mapped[User] = relationship(back_populates="provider_cooldowns")
-    provider: Mapped[str] = mapped_column(String(230))  # a provider, or LITELLM:<model> (external_api.cooldown_provider)
+    provider: Mapped[str] = mapped_column(String(230))  # a provider, or MODEL:<model> (external_api.cooldown_provider)
     until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # Rate limits in a row: the exponent behind the delay. Reset to zero by the next successful call.
     consecutive: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -2089,7 +2093,7 @@ class ProviderRateWindow(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("provider_rate_windows")
     user: Mapped[User] = relationship(back_populates="provider_rate_windows")
-    provider: Mapped[str] = mapped_column(String(230))  # LITELLM:<model> (external_api.cooldown_provider)
+    provider: Mapped[str] = mapped_column(String(230))  # MODEL:<model> (external_api.cooldown_provider)
     tokens_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_remaining: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -2372,8 +2376,40 @@ class LiteLLMConnection(Base):
     user: Mapped[User] = relationship(back_populates="litellm_connection")
 
 
+class AIConnection(Base):
+    """A provider an account reaches itself: an address and a key (app.services.ai_connections). A model in the catalog
+    names the connection that serves it; one that names none goes to the account's LiteLLM (LiteLLMConnection).
+
+    The key is encrypted with SECRET_KEY and never returned. A removed connection keeps its row, without its key, so
+    older configuration versions still say what they used.
+    """
+
+    __tablename__ = "ai_connections"
+    __table_args__ = (
+        CheckConstraint(f"status IN ({_values(LITELLM_CONNECTION_STATUSES)})", name="ck_ai_connections_status"),
+        Index("uq_ai_connections_user_name", "user_id", "name", unique=True,
+              postgresql_where=text("removed_at IS NULL"), sqlite_where=text("removed_at IS NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = _owner("ai_connections")
+    name: Mapped[str] = mapped_column(String(100))
+    preset: Mapped[str] = mapped_column(String(30))  # llm.providers.connections.CONNECTION_PRESETS
+    base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)  # NULL: the preset's own address
+    api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)  # NULL: the preset's key from Settings
+    status: Mapped[str] = mapped_column(String(20), default="UNKNOWN")
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+
+    user: Mapped[User] = relationship(back_populates="ai_connections")
+
+
 class AIModel(Base):
-    """One model an account can assign to workers: a LiteLLM model name (alias) and what is known about it.
+    """One model an account can assign to workers: a stable name (alias) and what is known about it.
 
     Discovered facts (provider, underlying model, context window, capabilities, health) come from LiteLLM and,
     for Ollama deployments, from Ollama itself. A fact nobody reported stays NULL: unknown, never guessed.
@@ -2392,6 +2428,11 @@ class AIModel(Base):
     user_id: Mapped[int] = _owner("ai_models")
     display_name: Mapped[str] = mapped_column(String(200), default="")
     litellm_model_name: Mapped[str] = mapped_column(String(200))
+    # Where requests go: a saved connection and the name that provider knows the model by. NULL = the account's
+    # LiteLLM, which knows it by `litellm_model_name`. Workers name only the alias, so moving it changes nothing else.
+    connection_id: Mapped[int | None] = mapped_column(
+        ForeignKey("ai_connections.id", ondelete="SET NULL", name="fk_ai_models_connection_id"), nullable=True)
+    upstream_model: Mapped[str | None] = mapped_column(String(300), nullable=True)
     provider: Mapped[str | None] = mapped_column(String(60), nullable=True)
     underlying_model: Mapped[str | None] = mapped_column(String(300), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)

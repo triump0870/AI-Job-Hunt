@@ -54,7 +54,12 @@ from typing import Any
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.services import model_health, model_market, model_resolution
+from app.services import (
+    llm_telemetry,
+    model_health,
+    model_market,
+    model_resolution,
+)
 from app.services.ai_workers import WORKERS
 from app.settings import get_settings
 
@@ -97,7 +102,7 @@ def _rows(db: Session, user_id: int, since: Any) -> list[Any]:
         Log.requested_model, Log.worker_type, Log.status, Log.error_type, Log.latency_ms, Log.input_tokens,
         Log.output_tokens, Log.estimated_cost, Log.cost_source, Log.structured_output_valid, Log.fallback_used,
         Log.estimated_context_tokens,
-    ).where(Log.user_id == user_id, Log.provider == "litellm", Log.created_at >= since,
+    ).where(Log.user_id == user_id, llm_telemetry.catalog_model(Log), Log.created_at >= since,
             Log.requested_model.is_not(None), Log.worker_type.is_not(None),
             or_(Log.cost_source.is_(None), Log.cost_source != "not_sent"))
         .order_by(Log.created_at.desc()).limit(MAX_ROWS)).all()

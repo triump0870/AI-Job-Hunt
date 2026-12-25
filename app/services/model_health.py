@@ -29,9 +29,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 
-from app.services import failover_settings
+from app.services import backoff, failover_settings, token_pacing
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -173,13 +173,21 @@ def score(stats: Stats, baseline_p95: int | None = None) -> float | None:
 
 # ───────────── reading the logs ─────────────
 
+def _served_now(log: Any, user_id: int, model: str) -> Any:
+    """Requests to where the model is served now: what another connection did under this name says nothing about it."""
+    connection = _model_entry(user_id, model).get("connection_id")
+    if connection is not None:
+        return log.connection_id == connection
+    return and_(log.provider == "litellm", log.connection_id.is_(None))
+
+
 def window_stats(db: Session, user_id: int, model: str, worker_type: str = "", *, since: datetime,
                  until: datetime | None = None) -> Stats:
     from app.models import LLMRequestLog
 
     query = select(LLMRequestLog.status, LLMRequestLog.error_type, LLMRequestLog.latency_ms,
                    LLMRequestLog.fallback_used, LLMRequestLog.error_message).where(
-        LLMRequestLog.user_id == user_id, LLMRequestLog.provider == "litellm",
+        LLMRequestLog.user_id == user_id, _served_now(LLMRequestLog, user_id, model),
         LLMRequestLog.requested_model == model, LLMRequestLog.created_at >= since,
         # a request never sent (held by a cooldown or token pacing) says nothing about the model
         or_(LLMRequestLog.cost_source.is_(None), LLMRequestLog.cost_source != "not_sent"))
@@ -449,6 +457,27 @@ def recover(db: Session, user_id: int, model: str, worker_type: str, *, cfg: dic
     reset_cache(user_id)
 
 
+def forget(db: Session, user_id: int, model: str) -> None:
+    """Drop everything learned about a model that is now served from somewhere else: its rests, its cooldown and its
+    token window. The caller commits, then calls `forgotten`."""
+    from sqlalchemy import delete
+
+    from app.models import ModelRouteState, ProviderCooldown, ProviderRateWindow
+
+    key = token_pacing.model_key(model)
+    db.execute(delete(ModelRouteState).where(ModelRouteState.user_id == user_id, ModelRouteState.model == model))
+    db.execute(delete(ProviderCooldown).where(ProviderCooldown.user_id == user_id,
+                                              ProviderCooldown.provider == key.upper()))
+    db.execute(delete(ProviderRateWindow).where(ProviderRateWindow.user_id == user_id,
+                                                ProviderRateWindow.provider == key))
+
+
+def forgotten(user_id: int) -> None:
+    reset_cache(user_id)
+    backoff.reset_cache()
+    token_pacing.reset_cache()
+
+
 def reset_route(db: Session, user_id: int, model: str, worker_type: str = "") -> bool:
     """A person's manual reset: the route is healthy now. Commits."""
     row = _row(db, user_id, worker_type, model, create=False)
@@ -473,7 +502,8 @@ def record_outcome(entry: dict[str, Any], rate_limit: Any = None) -> None:
     route that has finished cooling counts toward recovery."""
     try:
         user_id, model = entry.get("user_id"), entry.get("requested_model")
-        if not user_id or not model or entry.get("provider") != "litellm":
+        if not user_id or not model or (entry.get("provider") != "litellm"
+                                                 and entry.get("connection_id") is None):
             return
         failed = entry.get("status") == "FAILED"
         kind = entry.get("error_type")
@@ -580,9 +610,10 @@ def _rest_provider(db: Session, user_id: int, model: str, named: str, reason: st
 
 def candidate_routes(db: Session, user_id: int, since: datetime) -> list[tuple[str, str]]:
     from app.models import LLMRequestLog
+    from app.services import llm_telemetry
 
     rows = db.execute(select(LLMRequestLog.worker_type, LLMRequestLog.requested_model).where(
-        LLMRequestLog.user_id == user_id, LLMRequestLog.provider == "litellm", LLMRequestLog.created_at >= since,
+        LLMRequestLog.user_id == user_id, llm_telemetry.catalog_model(LLMRequestLog), LLMRequestLog.created_at >= since,
         LLMRequestLog.requested_model.is_not(None)).distinct().limit(500)).all()
     return [(w or "", m) for w, m in rows]
 

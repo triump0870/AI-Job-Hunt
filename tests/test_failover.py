@@ -376,8 +376,8 @@ def test_a_rate_limited_model_test_rests_that_model_not_the_gateways_admin_calls
 
     # a model test (service model_test) is a model request like a worker's: a 429 rests only that model, so Apply
     # and Sync (admin calls, no model) still reach LiteLLM
-    assert cooldown_provider("LITELLM", "model_test", {"model": "groq/llama-guard-3-8b"}) == "LITELLM:groq/llama-guard-3-8b"
-    assert cooldown_provider("LITELLM", "llm", {"model": "mid"}) == "LITELLM:mid"
+    assert cooldown_provider("LITELLM", "model_test", {"model": "groq/llama-guard-3-8b"}) == "MODEL:groq/llama-guard-3-8b"
+    assert cooldown_provider("LITELLM", "llm", {"model": "mid"}) == "MODEL:mid"
     assert cooldown_provider("LITELLM", "admin", None) == "LITELLM"
     assert cooldown_provider("APIFY", "actor", {"model": "x"}) == "APIFY"
 
