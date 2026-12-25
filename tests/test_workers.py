@@ -1002,6 +1002,9 @@ def test_a_waiting_task_says_when_a_backup_will_answer(monkeypatch):
     assert changed["kind"] == "CONFIG" and changed["from"] == "old-model" and changed["to"] == "new-model"
     Last.fallback_used, Last.model = True, "fallback-model"
     assert workers._change(plan, Last())["kind"] == "FALLBACK"
+    Last.fallback_used, Last.routing_cause, Last.failed_over_from, Last.model = None, "FALLBACK", "main", "backup"
+    asked = workers._change(plan, Last(), finished=True)
+    assert (asked["kind"], asked["from"], asked["to"]) == ("FALLBACK", "main", "backup")
 
 
 def test_ranking_and_tailoring_tasks_show_their_model_too(user_id, signed_in, monkeypatch):

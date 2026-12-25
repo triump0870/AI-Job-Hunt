@@ -5,7 +5,7 @@ provider is called.
 
 ```
 worker → LLMClient.generate_prompt     contract check, one correction retry
-       → client.py                     the worker's model, escalation, telemetry
+       → client.py                     the worker's model, its retries and backups, escalation, telemetry
        → providers/                    one adapter per way of talking to a provider
             base.py                    the port: ChatRequest → ChatResponse, EmbedRequest → EmbedResponse, ProviderError
             presets.py                 what differs between OpenAI-compatible providers, as data
@@ -24,6 +24,22 @@ worker → LLMClient.generate_prompt     contract check, one correction retry
 - `RateLimitedCooldown` passes through untouched: nothing was sent.
 - HTTP goes through `external_client`. An SDK call runs inside the `external_operation` that `client.py` opens.
 
+## Retries and backups
+
+`client.py` asks one model at a time; an adapter is never told about backups on the LiteLLM route. `errors.py` holds
+the two decisions:
+
+| Failure | Same model again | Next backup |
+|---|---|---|
+| Timeout, outage (5xx) | yes, up to the worker's retries | yes |
+| Rate limited, or its cooldown is running | no | yes |
+| Request too large, model missing, refused | no | yes |
+| Provider unreachable | yes | no: every model behind it fails the same way |
+| Key refused, or an answer that arrived but was bad | no | no |
+
+When nothing answers, the first failure that waiting can cure is raised, so the task is retried. All of it shares one
+time limit. An escalated request has no backups.
+
 ## Adding a provider
 
 1. **It speaks OpenAI's chat completions:** add a `Preset` to `presets.py`.
@@ -34,8 +50,8 @@ worker → LLMClient.generate_prompt     contract check, one correction retry
 
 ## Not there yet
 
-- The LiteLLM and direct routes are still two paths in `client.py`. Health, pacing and app-side backups apply only to
-  LiteLLM. Joining them is the next step, and lets step 3 above become a saved connection.
+- The LiteLLM and direct routes are still two paths in `client.py`. Health, pacing, retries and app-side backups apply only
+  to LiteLLM; OpenRouter still falls back inside its own request. Joining them is the next step, and lets step 3 above become a saved connection.
 - OpenAI and OpenRouter use the OpenAI SDK, which retries inside one recorded call. They move to `external_client` when
   the shared path does the retrying.
 - Gemini becomes a preset once its OpenAI-compatible endpoint has been checked with a real key for JSON output and usage.

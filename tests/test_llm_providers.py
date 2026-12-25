@@ -157,13 +157,13 @@ def test_each_provider_gets_its_own_request(sdk):
         "system_instruction": "SYSTEM", "response_mime_type": "application/json"}}
 
 
-def test_the_gateway_is_sent_fallbacks_and_metadata_only_when_given(litellm):  # noqa: F811
+def test_the_gateway_is_asked_for_one_model_once_and_sent_metadata_only_when_given(litellm):  # noqa: F811
     request = replace(REQUEST, model="tier-1-fast", params={"temperature": 0.2}, telemetry={"stage": "RANKER"})
     gateway().chat(request)
-    gateway().chat(replace(request, fallbacks=("cloud-mini",), metadata={"worker": "RANKER"}))
+    gateway().chat(replace(request, fallbacks=("cloud-mini",), retries=3, metadata={"worker": "RANKER"}))
     plain, full = litellm.chat_bodies
     assert set(plain) == {"model", "messages", "temperature", "timeout", "num_retries"}  # telemetry is never sent
-    assert (full["fallbacks"], full["metadata"]) == (["cloud-mini"], {"worker": "RANKER"})
+    assert "fallbacks" not in full and full["num_retries"] == 0 and full["metadata"] == {"worker": "RANKER"}
 
 
 # ───────────── the same failures ─────────────

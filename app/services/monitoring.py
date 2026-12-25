@@ -19,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import LLM_ERROR_TYPES, LLM_STAGES, Application, Job, LLMRequestLog
-from app.services import redaction
+from app.services import llm_telemetry, redaction
 from app.services.llm_telemetry import CONTRIBUTORS, DEBUG_TEXT_LIMIT
 
 RANGES = {"today": 0, "7d": 7, "30d": 30, "90d": 90}
@@ -40,6 +40,7 @@ ROW_COLUMNS = (LLMRequestLog.id, LLMRequestLog.created_at, LLMRequestLog.user_id
                LLMRequestLog.job_context_reduction_percent, LLMRequestLog.requested_model, LLMRequestLog.worker_type,
                LLMRequestLog.model_mode, LLMRequestLog.configured_model, LLMRequestLog.model_group,
                LLMRequestLog.routing_tier, LLMRequestLog.routing_cause, LLMRequestLog.fallback_used,
+               LLMRequestLog.failed_over_from,
                LLMRequestLog.escalated, LLMRequestLog.escalation_reason, LLMRequestLog.confidence,
                LLMRequestLog.config_version, LLMRequestLog.litellm_call_id, LLMRequestLog.schema_enforcement,
                LLMRequestLog.validation_failure_reason, LLMRequestLog.context_builder_version)
@@ -323,9 +324,9 @@ def routing(items: list[Any]) -> dict[str, Any]:
                 "schema_failure_rate": _rate(sum(r.structured_output_valid is False for r in group), len(checked)),
                 "escalations": sum(bool(r.escalated) for r in group),
                 "escalation_rate": _rate(sum(bool(r.escalated) for r in group), len(first)),
-                "fallbacks": sum(r.fallback_used is True for r in group),
-                "fallback_rate": _rate(sum(r.fallback_used is True for r in group),
-                                       sum(r.fallback_used is not None for r in group)),
+                "fallbacks": sum(llm_telemetry.by_backup(r) is True for r in group),
+                "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) is True for r in group),
+                                       sum(llm_telemetry.by_backup(r) is not None for r in group)),
                 "failovers": sum(r.routing_cause == "FAILOVER" for r in group),
                 "failover_rate": _rate(sum(r.routing_cause == "FAILOVER" for r in group), len(group)),
                 "model_mismatch_rate": _rate(sum(compared), len(compared)), "model_mismatch_samples": len(compared),
@@ -420,7 +421,8 @@ def request_row(r: Any) -> dict[str, Any]:
             # Model routing: the worker, what it was configured to use, what it asked for and what answered.
             "worker_type": r.worker_type, "model_mode": r.model_mode, "configured_model": r.configured_model,
             "requested_model": r.requested_model, "model_group": r.model_group, "routing_tier": r.routing_tier,
-            "routing_cause": r.routing_cause, "fallback_used": r.fallback_used, "escalated": bool(r.escalated),
+            "routing_cause": r.routing_cause, "failed_over_from": r.failed_over_from,
+            "fallback_used": r.fallback_used, "escalated": bool(r.escalated),
             "escalation_reason": r.escalation_reason, "confidence": r.confidence, "config_version": r.config_version,
             "litellm_call_id": r.litellm_call_id,
             # Structured output: how the contract was enforced and why an answer failed it.

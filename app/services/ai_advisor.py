@@ -365,7 +365,7 @@ def detect_routing_findings(routing: dict[str, Any]) -> list[dict[str, Any]]:
             findings.append(_finding(
                 "RELIABILITY", "MEDIUM", stage,
                 f"{_pct(fallback)} of {name} requests were answered by the fallback model.",
-                f"LiteLLM reported a fallback on {_pct(fallback)} of {name} requests.",
+                f"A backup answered {_pct(fallback)} of {name} requests after the primary did not.",
                 f"Check the health of {name}'s primary model (AI Orchestration → Models → Test) before changing it.",
                 "Predictable quality: the configured model answers, not its fallback.", "unknown", "Low."))
     for x in routing.get("worker_models") or []:

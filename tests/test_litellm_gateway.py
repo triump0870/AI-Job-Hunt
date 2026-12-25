@@ -1,6 +1,7 @@
 """LiteLLM gateway mode in the LLM layer: dynamic resolution, parameters, fallback, escalation, telemetry, errors."""
 import threading
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -8,7 +9,7 @@ from sqlalchemy import select
 from app.db import SessionLocal
 from app.models import LLMRequestLog, WorkerModelConfig
 from app.prompts.common import Prompt
-from app.services import ai_advisor, model_resolution
+from app.services import ai_advisor, llm_telemetry, model_resolution
 from app.services.ai_workers import WORKER_BY_PROMPT
 from app.services.llm import (
     LLMCall,
@@ -17,6 +18,7 @@ from app.services.llm import (
     LLMContextOverflowError,
     LLMError,
     LLMRateLimitError,
+    LLMResponseError,
 )
 from app.services.model_resolution import (
     ResolvedWorker,
@@ -25,6 +27,7 @@ from app.services.model_resolution import (
     request_params,
 )
 from app.settings import get_settings
+from tests.litellm_fake import BASE
 
 
 def ranking_prompt(job_id: int = 1) -> Prompt:
@@ -77,7 +80,7 @@ def test_a_worker_uses_its_configured_model_and_settings_without_a_restart(gatew
     run(gateway, ranking_prompt())
     body = litellm.chat_bodies[-1]
     assert body["model"] == "tier-3-review" and body["temperature"] == 0.2 and body["max_tokens"] == 800
-    assert body["timeout"] == 45 and body["num_retries"] == 2
+    assert body["timeout"] == 45 and body["num_retries"] == 0  # the app retries, LiteLLM never does
     assert body["metadata"]["jobhunt_config_version"] == 3
 
 
@@ -122,16 +125,110 @@ def test_reasoning_effort_reaches_litellm_for_a_reasoning_model(gateway, litellm
     assert litellm.chat_bodies[-1]["reasoning_effort"] == "high"
 
 
-def test_the_fallback_model_is_litellms_client_side_fallback(gateway, litellm):
-    gateway.worker("RANKER", fallback_model="tier-3-review")
+# ───────────── retries and backups: Job Hunt OS's, one request and one row each ─────────────
+
+@pytest.fixture
+def waits(monkeypatch):
+    """The pauses between retries, without waiting for them."""
+    slept = []
+    monkeypatch.setattr("app.services.llm.client.time.sleep", slept.append)
+    return slept
+
+
+def asked(litellm):
+    return [body["model"] for body in litellm.chat_bodies]
+
+
+def test_a_backup_answers_when_the_model_does_not(gateway, litellm, waits):
+    gateway.worker("RANKER", fallback_model="tier-3-review", retry_count=0)
     gateway.apply()
     litellm.unavailable.add("tier-2-reasoning")
     result = run(gateway, ranking_prompt())
-    assert litellm.chat_bodies[-1]["fallbacks"] == ["tier-3-review"]
+    assert asked(litellm) == ["tier-2-reasoning", "tier-3-review"]
+    assert all("fallbacks" not in body and body["num_retries"] == 0 for body in litellm.chat_bodies)
     assert result.routing["model_group"] == "tier-3-review" and result.routing["fallback_used"] is True
-    row = logs(gateway)[-1]
-    assert row.fallback_used is True and row.model_group == "tier-3-review" and row.escalated is False
-    assert row.requested_model == "tier-2-reasoning" and row.model == "ollama_chat/qwen2.5:32b"
+    failed, answered = logs(gateway)[-2:]
+    assert (failed.requested_model, failed.status, failed.routing_cause) == ("tier-2-reasoning", "FAILED", None)
+    assert (answered.requested_model, answered.status) == ("tier-3-review", "SUCCEEDED")
+    assert (answered.routing_cause, answered.failed_over_from) == ("FALLBACK", "tier-2-reasoning")
+    assert not answered.fallback_used and not answered.escalated  # its answer is its own: health must not blame it
+    assert [llm_telemetry.by_backup(r) for r in (failed, answered)] == [None, True]
+
+
+def test_an_outage_is_retried_on_the_same_model_before_its_backup(gateway, litellm, waits):
+    gateway.worker("RANKER", fallback_model="tier-3-review", retry_count=2)
+    gateway.apply()
+    litellm.unavailable.add("tier-2-reasoning")
+    run(gateway, ranking_prompt())
+    assert asked(litellm) == ["tier-2-reasoning"] * 3 + ["tier-3-review"] and waits == [1.0, 2.0]
+
+
+def test_a_rate_limited_model_is_not_retried_and_every_backup_is_asked(gateway, litellm, waits):
+    gateway.worker("RANKER", fallback_model="tier-1-fast", secondary_models=["tier-3-review"], retry_count=2)
+    gateway.apply()
+    litellm.rate_limited |= {"tier-2-reasoning", "tier-1-fast"}
+    assert run(gateway, ranking_prompt()).routing["requested_model"] == "tier-3-review"
+    assert asked(litellm) == ["tier-2-reasoning", "tier-1-fast", "tier-3-review"] and waits == []
+
+
+def test_a_model_the_gateway_does_not_serve_is_replaced_by_its_backup(gateway, litellm):
+    gateway.worker("RANKER", fallback_model="tier-3-review")
+    gateway.apply()
+    litellm.deployments = [d for d in litellm.deployments if d["model_name"] != "tier-2-reasoning"]
+    run(gateway, ranking_prompt())
+    assert asked(litellm) == ["tier-2-reasoning", "tier-3-review"]
+
+
+def test_when_nothing_answers_the_failure_that_can_clear_is_reported(gateway, litellm, waits):
+    """A missing model alone is a configuration error, which is never retried; a throttled backup may answer later."""
+    gateway.worker("RANKER", fallback_model="tier-3-review")
+    gateway.apply()
+    litellm.deployments = [d for d in litellm.deployments if d["model_name"] != "tier-2-reasoning"]
+    litellm.rate_limited.add("tier-3-review")
+    with pytest.raises(LLMRateLimitError):
+        run(gateway, ranking_prompt())
+
+
+def test_a_bad_answer_or_a_refused_key_asks_no_backup(gateway, litellm, waits):
+    gateway.worker("RANKER", fallback_model="tier-3-review", escalation=None)
+    gateway.apply()
+    litellm.answer("tier-2-reasoning", "not json")
+    with pytest.raises(LLMResponseError):
+        run(gateway, ranking_prompt())
+    client = LLMClient(overrides={"llm_provider": "litellm"}, user_id=gateway.user_id, gateway=(BASE, "wrong-key"))
+    with pytest.raises(LLMConfigError):
+        client.generate_prompt(ranking_prompt())
+    assert set(asked(litellm)) == {"tier-2-reasoning"}
+
+
+def test_an_unreachable_gateway_blames_no_backup(gateway, litellm, waits):
+    gateway.worker("RANKER", fallback_model="tier-3-review", retry_count=1)
+    gateway.apply()
+    litellm.down = True
+    with pytest.raises(LLMError):
+        run(gateway, ranking_prompt())
+    assert [r.requested_model for r in logs(gateway)[-2:]] == ["tier-2-reasoning"] * 2 and waits == [1.0]
+
+
+def test_retries_and_backups_share_one_time_limit(gateway, litellm, monkeypatch):
+    gateway.worker("RANKER", fallback_model="tier-1-fast", secondary_models=["tier-3-review"], retry_count=0,
+                   timeout_seconds=30)
+    gateway.apply()
+    litellm.unavailable |= {"tier-2-reasoning", "tier-1-fast", "tier-3-review"}
+    now = [1000.0]
+    monkeypatch.setattr("app.services.llm.client.time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: None))
+    attempt = LLMClient._gateway_attempt
+
+    def slow(self, *args, timeout, **kwargs):
+        limits.append(timeout)
+        now[0] += 29
+        return attempt(self, *args, timeout=timeout, **kwargs)
+    limits: list[int] = []
+    monkeypatch.setattr(LLMClient, "_gateway_attempt", slow)
+    with pytest.raises(LLMError):
+        run(gateway, ranking_prompt())
+    assert limits == [30, 30]  # 2 s of the 60 s are left: the third model is not asked
 
 
 def test_low_confidence_escalates_once_to_the_escalation_model(gateway, litellm):

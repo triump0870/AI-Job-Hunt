@@ -12,7 +12,7 @@ No model is ever called, and unknown stays healthy: a route with fewer than `min
 
 A 429 that names its provider ("OpenrouterException - …") rests the whole provider, as a route `provider:<name>` for
 every worker: each model the configuration says that provider serves, and each gateway alias seen
-refusing with that provider's 429 on a request sent without fallbacks. A shared free-model quota (OpenRouter's
+refusing with that provider's 429. A shared free-model quota (OpenRouter's
 free-models-per-day) rests only the free models. A 429 that names no provider rests that one model, as before.
 
 The state is an overlay on the active AI configuration (app.services.failover reads it); nothing here edits a
@@ -465,7 +465,7 @@ def reset_route(db: Session, user_id: int, model: str, worker_type: str = "") ->
 
 # ───────────── per-request outcomes ─────────────
 
-def record_outcome(entry: dict[str, Any], rate_limit: Any = None, *, fallbacks_sent: bool = False) -> None:
+def record_outcome(entry: dict[str, Any], rate_limit: Any = None) -> None:
     """Called with every LLM telemetry row (app.services.llm_telemetry.record). Never raises.
 
     Success on a healthy route writes nothing. A 429 rests the model overall, at least until the provider said it
@@ -490,8 +490,7 @@ def record_outcome(entry: dict[str, Any], rate_limit: Any = None, *, fallbacks_s
             if not cfg["enabled"]:
                 return
             _apply_outcome(db, user_id, model, worker_type, failed or bool(entry.get("fallback_used")), kind, cfg,
-                           rate_limit if failed else None, message=entry.get("error_message"),
-                           fallbacks_sent=fallbacks_sent)
+                           rate_limit if failed else None, message=entry.get("error_message"))
             db.commit()
             _flush_logs(db)
         reset_cache(user_id)
@@ -517,8 +516,7 @@ def _rate_limit_rest(limit: Any, cfg: dict[str, Any], now: datetime) -> tuple[da
 
 
 def _apply_outcome(db: Session, user_id: int, model: str, worker_type: str, failed: bool, kind: str | None,
-                   cfg: dict[str, Any], rate_limit: Any = None, *, message: str | None = None,
-                   fallbacks_sent: bool = False) -> None:
+                   cfg: dict[str, Any], rate_limit: Any = None, *, message: str | None = None) -> None:
     from app.services import rate_limits
 
     now = utcnow()
@@ -531,8 +529,7 @@ def _apply_outcome(db: Session, user_id: int, model: str, worker_type: str, fail
             if named is None:  # the error does not say who refused: rest this model only
                 trip(db, user_id, model, "", cause="RATE_LIMIT", reason=reason, cfg=cfg, now=now, not_before=until)
                 return
-            if not _rest_provider(db, user_id, model, named, reason, until, cfg, now, rate_limits.free_pool(message),
-                                  fallbacks_sent):
+            if not _rest_provider(db, user_id, model, named, reason, until, cfg, now, rate_limits.free_pool(message)):
                 # The provider that refused is not one this model is known to use (an alias not yet seen refusing
                 # alone): the model rests as before, and is not taught to be that provider's.
                 trip(db, user_id, model, "", cause="RATE_LIMIT", reason=reason, cfg=cfg, now=now, not_before=until)
@@ -560,12 +557,9 @@ def _apply_outcome(db: Session, user_id: int, model: str, worker_type: str, fail
 
 
 def _rest_provider(db: Session, user_id: int, model: str, named: str, reason: str, until: datetime | None,
-                   cfg: dict[str, Any], now: datetime, free_only: bool, fallbacks_sent: bool) -> bool:
+                   cfg: dict[str, Any], now: datetime, free_only: bool) -> bool:
     """Rest every model of the provider that refused. Returns whether `model` is covered by that rest: the provider
-    is the one configured for it, or it is an alias learned (now or before) to be served by it.
-
-    An alias is learned only from a request sent without fallbacks: with fallbacks, LiteLLM reports the last
-    provider it tried, which may not be the alias's own."""
+    is the one configured for it, or it is an alias learned (now or before) to be served by it."""
     key = provider_route(named, free=free_only)
     configured = configured_provider(user_id, model)
     trip(db, user_id, key, "", cause="RATE_LIMIT", reason=f"{named} answered 429 for {model}: {reason}",
@@ -574,8 +568,7 @@ def _rest_provider(db: Session, user_id: int, model: str, named: str, reason: st
     stats = dict(row.stats or {})
     stats["free_only"] = free_only  # each route keeps its own kind: the two rests never merge
     members = [m for m in stats.get("members") or [] if isinstance(m, str)]
-    learnable = configured is None and not fallbacks_sent
-    if learnable and model not in members:
+    if configured is None and model not in members:
         members = [*members, model][-MAX_MEMBERS:]
     stats["members"] = members
     row.stats = stats

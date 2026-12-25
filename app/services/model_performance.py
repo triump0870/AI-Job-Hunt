@@ -38,6 +38,7 @@ from app.models import (
     LLMRequestLog,
     ResumeVariant,
 )
+from app.services import llm_telemetry
 from app.services.monitoring import off_configuration, percentile
 
 L = LLMRequestLog
@@ -155,7 +156,7 @@ def block(items: list[Any], seconds: float) -> dict[str, Any]:
     rates = [x for x in (decode_rate(r) for r in items) if x is not None]
     errors = Counter(r.error_type or "OTHER" for r in items if r.status == "FAILED")
     checked = [r for r in items if r.structured_output_valid is not None]
-    routed = [r for r in items if r.fallback_used is not None]
+    routed = [r for r in items if llm_telemetry.by_backup(r) is not None]
     first_try = [r for r in items if not r.escalated]
     clean = [r for r in items if r.status != "FAILED" and not (r.retry_count or 0)
              and not (r.structured_output_retry_count or 0) and not r.escalated]
@@ -200,8 +201,8 @@ def block(items: list[Any], seconds: float) -> dict[str, Any]:
             "retry_rate": _rate(sum((r.retry_count or 0) > 0 for r in items), total),
             # Succeeded first time: no retry, no schema correction, no escalation. 1 − this is the retry cost.
             "retry_adjusted_success_rate": _rate(len(clean), total),
-            "fallback_requests": sum(r.fallback_used is True for r in routed),
-            "fallback_rate": _rate(sum(r.fallback_used is True for r in routed), len(routed)),
+            "fallback_requests": sum(llm_telemetry.by_backup(r) is True for r in routed),
+            "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) is True for r in routed), len(routed)),
             "fallback_unknown": total - len(routed),
             # Failover (app.services.failover) moved the request off a resting model before it was sent; the
             # gateway's own fallback is fallback_rate above. Configuration mismatch: answered by another model than

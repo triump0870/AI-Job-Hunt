@@ -55,6 +55,15 @@ def reset_cache() -> None:
         _settings.clear()
 
 
+def enabled(user_id: int | None) -> bool:
+    """Whether the account lets models be switched automatically. On when it cannot be read, like the default."""
+    try:
+        return user_id is None or bool(_config(user_id)["enabled"])
+    except Exception:
+        log.warning("could not read the failover setting", exc_info=True)
+        return True
+
+
 def _key(algorithm: str, user_id: int, worker_type: str, model: str, position: int) -> tuple[float, int]:
     """Sort key among healthy candidates; lower is better, configured order breaks ties."""
     score, stats = model_health.route_score(user_id, model, worker_type)

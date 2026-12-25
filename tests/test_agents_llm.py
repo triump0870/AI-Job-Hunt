@@ -20,7 +20,7 @@ from app.models import ExternalAPIRequestLog, LLMRequestLog
 from app.prompts import PROMPT_VERSIONS
 from app.prompts.common import Prompt
 from app.services import model_health, model_resolution
-from app.services.llm import LLMCall, LLMConfigError, LLMRateLimitError
+from app.services.llm import LLMCall, LLMConfigError
 from tests import agents_support as support
 from tests.test_agents_tracing import export_on, wire  # noqa: F401  (fixtures)
 from tests.test_litellm_gateway import gateway, logs, run  # noqa: F401  (fixture and helpers)
@@ -94,8 +94,10 @@ def test_failover_through_the_adapter_matches_a_direct_call(gateway, litellm):  
     gateway.apply()
     primary = model_resolution.get(gateway.user_id, "RANKER").model
     litellm.rate_limited.add(primary)
-    with pytest.raises(LLMRateLimitError):
-        through_a_graph(gateway, ranking_prompt())  # the 429 reaches the graph unchanged ...
+    through_a_graph(gateway, ranking_prompt())  # the graph gets the backup's answer ...
+    refused, answered = logs(gateway)[-2:]
+    assert (refused.requested_model, refused.error_type) == (primary, "RATE_LIMIT")
+    assert (answered.requested_model, answered.routing_cause) == ("tier-1-fast", "FALLBACK")
     assert model_health.resting(gateway.user_id, primary, "RANKER")
 
     run(gateway, ranking_prompt())  # ... and both doors now fail over the same way
