@@ -104,6 +104,9 @@ class LiteLLM:
     def enforcement(self, has_contract: bool) -> str:
         return "json_mode"
 
+    def accept(self, params: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        return params, []  # `drop_params` lets the proxy drop what a provider cannot take
+
     def check(self, request: ChatRequest) -> None:
         pass
 

@@ -6,6 +6,8 @@
                         └─► refused: nothing changes, version N stays active, the audit says why
     Roll back ──► an old snapshot becomes the draft and is applied as a *new* version (history is immutable)
 
+A model is served by the account's LiteLLM or by a saved connection (app.services.ai_connections).
+
 Nothing here changes LiteLLM: Job Hunt OS lists its models and sends it requests, and LiteLLM is configured in
 LiteLLM. Workers never read the draft; app.services.model_resolution reads only the latest version. Every attempt to
 change the configuration — including rejected ones — is written to the audit trail. Snapshots, audit entries and API
@@ -29,6 +31,7 @@ from app.models import (
     REASONING_EFFORTS,
     AIConfigAuditEntry,
     AIConfigVersion,
+    AIConnection,
     AIModel,
     AIRoutingConfig,
     LiteLLMConnection,
@@ -37,7 +40,7 @@ from app.models import (
     WorkerModelConfig,
 )
 from app.security import decrypt_secret, encrypt_secret
-from app.services import ai_snapshot, model_capacity, model_resolution
+from app.services import ai_snapshot, model_capacity, model_health, model_resolution
 from app.services.ai_workers import (
     DEFAULT_TIERS,
     ESCALATION_CONDITIONS,
@@ -73,6 +76,7 @@ FIELD_LABELS = {"mode": "mode", "primary_model": "model", "tier": "tier", "fallb
                 "timeout_seconds": "timeout", "retry_count": "retries", "max_concurrency": "max concurrency",
                 "use_structured_output": "structured output", "enabled": "enabled", "escalation": "escalation",
                 "model": "model", "description": "description", "send_metadata": "request metadata", "model_type": "type",
+                "connection_id": "connection", "upstream_model": "provider's model name",
                 "display_name": "name", "overrides": "overrides"}
 
 
@@ -164,6 +168,17 @@ def gateway_settings(db: Session, user_id: int) -> tuple[str | None, str | None]
     return normalize_base_url(settings.litellm_base_url), key
 
 
+def connection_ids(db: Session, user_id: int) -> set[int]:
+    """The account's saved connections (app.services.ai_connections) that can serve a model."""
+    return set(db.scalars(select(AIConnection.id).where(AIConnection.user_id == user_id,
+                                                        AIConnection.removed_at.is_(None))).all())
+
+
+def catalog_ready(db: Session, user_id: int) -> bool:
+    """Whether catalog models can be asked at all: LiteLLM has an address, or a connection is saved. Read-only."""
+    return bool(gateway_settings(db, user_id)[0]) or bool(connection_ids(db, user_id))
+
+
 def gateway_status(db: Session, user_id: int) -> dict[str, Any]:
     """Which way workers send requests now, and what each way needs, for the Overview switch. Read-only.
 
@@ -188,7 +203,7 @@ def gateway_status(db: Session, user_id: int) -> dict[str, Any]:
     return {"gateway_enabled": gateway,
             "direct_provider": direct, "direct_label": KEY_LABELS.get(direct, direct.title()),
             "direct_model": direct_model, "direct_ready": direct == "mock" or bool(user_keys(db, user_id).get(direct)),
-            "litellm_ready": bool(base), "litellm_base_url": base or "",
+            "litellm_ready": bool(base) or bool(connection_ids(db, user_id)), "litellm_base_url": base or "",
             "litellm_status": conn.status if conn else None,
             "litellm_version": conn.litellm_version if conn else None}
 
@@ -387,6 +402,7 @@ def model_hosting(row: AIModel) -> str | None:
 
 def model_snapshot(row: AIModel) -> dict[str, Any]:
     return {"display_name": row.display_name or row.litellm_model_name, "enabled": row.enabled,
+            "connection_id": row.connection_id, "upstream_model": row.upstream_model,
             "model_type": row.model_type, "provider": row.provider, "underlying_model": row.underlying_model,
             **{name: _effective(row, name) for name in OVERRIDABLE},
             "max_context_window": row.max_context_window, "overrides": dict(row.overrides or {}),
@@ -583,6 +599,9 @@ def _validate_embedder(base: str, config: dict[str, Any], model: str | None, mod
             errors.append(_issue(f"{base}.{name}", "An embedding worker has no fallback or escalation models: "
                                                    "vectors of another model cannot be compared"))
     entry = check_model(f"{base}.primary_model", model) or models.get(model) or {}
+    if entry.get("connection_id") is not None:
+        errors.append(_issue(f"{base}.primary_model", f"{model} is served by a saved connection; embeddings still go "
+                                                      "through LiteLLM"))
     if entry and entry.get("model_type") != "EMBEDDING":
         errors.append(_issue(f"{base}.primary_model", f"{model} is not an embedding model (set its type to "
                                                       "EMBEDDING if it is one)"))
@@ -592,11 +611,14 @@ def _validate_embedder(base: str, config: dict[str, Any], model: str | None, mod
 
 
 def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway: bool = True,
-             connection_ready: bool = True) -> dict[str, Any]:
-    """Errors block an Apply; warnings are shown and allowed. Hard blocks only where correctness requires them."""
+             connection_ready: bool = True, connections: set[int] | None = None) -> dict[str, Any]:
+    """Errors block an Apply; warnings are shown and allowed. Hard blocks only where correctness requires them.
+
+    `connection_ready`: LiteLLM has an address. `connections`: the saved connections that can serve a model."""
+    connections = connections or set()
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
-    if gateway and not connection_ready:
+    if gateway and not connection_ready and not connections:
         errors.append(_issue("connection", "LiteLLM gateway mode is on but no LiteLLM base URL is configured"))
     models = snapshot.get("models") or {}
     tiers = snapshot.get("tiers") or {}
@@ -606,6 +628,17 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
         if not name:
             return None
         entry = models.get(name)
+        served_by = (entry or {}).get("connection_id")
+        if served_by is not None:
+            if served_by not in connections:
+                errors.append(_issue(path, f"The connection that served {name} was removed; choose another one"))
+            if not entry.get("enabled", True):
+                errors.append(_issue(path, f"{what.capitalize()} {name} is disabled"))
+            return entry
+        if gateway and not connection_ready and connections:  # an unused catalog model may stay unreachable
+            (warnings if path.startswith("models.") else errors).append(_issue(
+                path, f"{what.capitalize()} {name} goes to LiteLLM, which has no base URL; choose a connection for it"))
+            return entry
         if entry is None:
             if live.known and name not in live.names:
                 errors.append(_issue(path, f"{what.capitalize()} {name} does not exist in LiteLLM or the model "
@@ -1091,20 +1124,28 @@ def write_snapshot_to_draft(db: Session, user_id: int, snapshot: dict[str, Any])
     db.add(routing)
     models = {m.litellm_model_name: m for m in db.scalars(select(AIModel).where(AIModel.user_id == user_id)).all()}
     wanted_models = snapshot.get("models") or {}
+    # Removed connections included: their rows stay, and validation then says the connection is gone.
+    saved = set(db.scalars(select(AIConnection.id).where(AIConnection.user_id == user_id)).all())
     for name, entry in wanted_models.items():
         row = models.get(name) or AIModel(user_id=user_id, litellm_model_name=name, source="USER",
                                           created_at=utcnow())
         row.display_name = entry.get("display_name") or name
         row.enabled = entry.get("enabled", True)
+        target = (entry.get("connection_id") if entry.get("connection_id") in saved else None,
+                  entry.get("upstream_model") if entry.get("connection_id") in saved else None)
+        moved = row.id is not None and target != (row.connection_id, row.upstream_model)
+        row.connection_id, row.upstream_model = target
         row.model_type = entry.get("model_type") or "CUSTOM"
         row.overrides = entry.get("overrides") or None
         row.removed_at = None  # rolling back to a version that had it brings it back
         row.fallback_models = list(entry.get("fallback_models") or []) or None
         row.rest_seconds = entry.get("rest_seconds")
-        if row.id is None:
+        if row.id is None or moved:  # served from elsewhere again: what was known about it there comes back too
             for key in ("provider", "underlying_model", "max_context_window", *OVERRIDABLE):
-                if entry.get(key) is not None:
-                    setattr(row, key, entry[key])
+                if moved or entry.get(key) is not None:
+                    setattr(row, key, entry.get(key))
+        if moved:
+            row.health_status, row.health_error, row.health_checked_at = "UNKNOWN", None, None
         row.updated_at = utcnow()
         db.add(row)
     db.flush()
@@ -1142,9 +1183,11 @@ def _check(db: Session, user_id: int, live: LiveState | None) -> _Checked:
     draft, before = draft_snapshot(db, user_id), snapshot_of(active)
     revision, version = conn.draft_revision, active.version_number if active else 0
     gateway, url, key = _gateway_on(db, user_id), base_url(conn), api_key(db, conn)
+    connections = connection_ids(db, user_id)
     db.commit()  # end the read transaction before talking to LiteLLM
     live = live or load_live_from(url, key, user_id)
-    report = validate(draft, live=live, gateway=gateway, connection_ready=bool(url))
+    report = validate(draft, live=live, gateway=gateway, connection_ready=bool(url),
+                      connections=connections)
     return _Checked(draft, diff(before, draft), report, revision, version)
 
 
@@ -1189,10 +1232,22 @@ def apply(db: Session, user_id: int, *, actor: str | None = None, source: str = 
                            changes=redact_value(checked.changes), restored_from_version=restored_from,
                            created_at=utcnow()))
     audit(db, user_id, action, source=source, actor=actor, version_number=number, changes=checked.changes)
+    moved = _moved_models(snapshot_of(current), checked.draft)
+    for name in moved:
+        model_health.forget(db, user_id, name)
     db.commit()
     model_resolution.invalidate(user_id)
+    if moved:
+        model_health.forgotten(user_id)
     return {"status": "APPLIED", "version": number, "draft_revision": checked.revision,
             "warnings": checked.report["warnings"], "changes": checked.changes}
+
+
+def _moved_models(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+    """Models served from somewhere else than before: their health so far says nothing about the new place."""
+    was = before.get("models") or {}
+    return [name for name, entry in (after.get("models") or {}).items() if name in was and any(
+        entry.get(key) != was[name].get(key) for key in ("connection_id", "upstream_model"))]
 
 
 def _summary(changes: list[dict[str, Any]]) -> str:

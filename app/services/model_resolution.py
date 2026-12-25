@@ -54,7 +54,7 @@ class ResolvedWorker:
     worker_type: str
     mode: str | None
     configured: str | None  # the logical assignment as configured: a model or a tier name
-    model: str | None  # the LiteLLM model name the request goes to
+    model: str | None  # the catalog name of the model the request goes to
     note: str | None = None  # why the model is what it is when it is not the configured one
     fallback_model: str | None = None
     temperature: float | None = None
@@ -72,7 +72,7 @@ class ResolvedWorker:
     escalation: Escalation | None = None
     config_version: int | None = None
     send_metadata: bool = True
-    # Capabilities of the models this worker may call (primary, fallback, escalation), from the active snapshot.
+    # Capabilities, and the connection, of the models this worker may call (primary, fallback, escalation), from the active snapshot.
     capabilities: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Models tried after `fallback_model`, in order, and the model failover moved this request away from (if any).
     secondary_models: tuple[str, ...] = ()
@@ -89,6 +89,10 @@ class ResolvedWorker:
 
     def caps(self, model: str | None) -> dict[str, Any]:
         return self.capabilities.get(model or "", {})
+
+    def connection_of(self, model: str | None) -> int | None:
+        """The saved connection that serves this model; None for the account's LiteLLM."""
+        return self.caps(model).get("connection_id")
 
     def context_limit(self, model: str | None) -> int | None:
         """The context this request may use: the worker's own budget, else what the model is known to run with."""
@@ -160,7 +164,7 @@ def _capabilities(snapshot: dict[str, Any], name: str | None) -> dict[str, Any]:
     entry = (snapshot.get("models") or {}).get(name or "") or {}
     return {key: entry.get(key) for key in ("supports_structured_output", "supports_reasoning", "supports_tools",
                                             "supports_vision", "context_window", "max_output_tokens", "model_type",
-                                            "embedding_dimensions")}
+                                            "embedding_dimensions", "connection_id", "upstream_model")}
 
 
 def resolve(snapshot: dict[str, Any], worker_type: str | None, version: int | None = None) -> ResolvedWorker:

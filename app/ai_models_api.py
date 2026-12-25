@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_user_db
 from app.security import SecretsUnavailable
 from app.services import ai_model_config as config
-from app.services import ai_registry, model_market
+from app.services import ai_connections, ai_registry, model_market
 from app.services.external_api import RateLimitedCooldown
 from app.services.user_settings import lock_settings_row, settings_for
 from app.settings import get_settings
@@ -32,6 +32,19 @@ class Revisioned(BaseModel):
 class ConnectionIn(BaseModel):
     base_url: str | None = None
     api_key: str | None = Field(default=None, description="Write-only. Omitted = unchanged, empty = removed")
+
+
+class SavedConnectionIn(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    preset: str | None = Field(default=None, description="openrouter, openai, anthropic, litellm or custom")
+    base_url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=2000,
+                                description="Write-only. Omitted = unchanged, empty = removed")
+
+
+class ModelConnectionIn(Revisioned):
+    connection_id: int | None = Field(description="The connection that serves the model; null for LiteLLM")
+    upstream_model: str | None = Field(default=None, description="The provider's name for it, when it differs")
 
 
 class GatewayIn(BaseModel):
@@ -140,8 +153,8 @@ def gateway_get(db: Session = Depends(get_user_db)):
 def gateway_put(payload: GatewayIn, db: Session = Depends(get_user_db)):
     """Turn LiteLLM gateway mode on or off: which path every worker's requests take."""
     user_id = require_user_id(db)
-    if payload.enabled and not config.gateway_settings(db, user_id)[0]:
-        raise HTTPException(422, "Save the LiteLLM base URL before turning gateway mode on")
+    if payload.enabled and not config.catalog_ready(db, user_id):
+        raise HTTPException(422, "Save the LiteLLM base URL or a connection before turning gateway mode on")
     row = lock_settings_row(db, settings_for(db))
     preferences = dict(row.preferences or {})
     ai = dict(preferences.get("ai") or {})
@@ -161,6 +174,35 @@ def gateway_put(payload: GatewayIn, db: Session = Depends(get_user_db)):
     db.commit()
     return {"gateway_enabled": payload.enabled, "llm_provider": ai["llm_provider"] or get_settings().llm_provider,
             **config.gateway_status(db, user_id)}
+
+
+# ───────────── saved connections ─────────────
+
+@router.get("/connections")
+def connections_list(db: Session = Depends(get_user_db)):
+    return _call(ai_connections.overview, db, require_user_id(db))
+
+
+@router.post("/connections", status_code=201)
+def connections_add(payload: SavedConnectionIn, db: Session = Depends(get_user_db)):
+    return _call(ai_connections.save, db, require_user_id(db), _set(payload))
+
+
+@router.put("/connections/{connection_id}")
+def connections_update(connection_id: int, payload: SavedConnectionIn, db: Session = Depends(get_user_db)):
+    return _call(ai_connections.save, db, require_user_id(db), _set(payload), connection_id)
+
+
+@router.delete("/connections/{connection_id}")
+def connections_remove(connection_id: int, db: Session = Depends(get_user_db)):
+    """409 with `references` while a model uses it."""
+    return _call(ai_connections.remove, db, require_user_id(db), connection_id)
+
+
+@router.post("/connections/{connection_id}/test")
+def connections_test(connection_id: int, db: Session = Depends(get_user_db)):
+    """Checks the address and the key, and lists the provider's models. Makes no model call."""
+    return _call(ai_connections.models_of, db, require_user_id(db), connection_id)
 
 
 # ───────────── models ─────────────
@@ -196,6 +238,13 @@ class OpenRouterSyncIn(BaseModel):
 def models_sync_openrouter(payload: OpenRouterSyncIn, db: Session = Depends(get_user_db)):
     """Add the chosen OpenRouter models to the catalog and refresh the OpenRouter models already in it."""
     return _call(ai_registry.discover_openrouter, db, require_user_id(db), payload.ids)
+
+
+@router.put("/models/{name:path}/connection")
+def models_connect(name: str, payload: ModelConnectionIn, db: Session = Depends(get_user_db)):
+    """Choose what serves a model, adding it when it is new. Edits the draft, like every model setting."""
+    return _call(ai_connections.connect_model, db, require_user_id(db), name, payload.connection_id,
+                 payload.upstream_model, payload.revision)
 
 
 @router.put("/models/{name:path}")

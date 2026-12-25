@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import select
@@ -142,6 +143,8 @@ def discover(db: Session, user_id: int) -> dict[str, Any]:
         row = rows.get(name)
         if row is not None and row.removed_at is not None:
             continue  # a person removed it from Job Hunt OS: a sync leaves it removed (Restore brings it back)
+        if row is not None and row.connection_id is not None:
+            continue  # served by a saved connection: LiteLLM's model of the same name is another one
         if row is None:
             row = AIModel(user_id=user_id, litellm_model_name=name, display_name=name, source="DISCOVERED",
                           model_type=facts.get("model_type") or "CUSTOM", created_at=started)
@@ -328,6 +331,8 @@ def test_model(db: Session, user_id: int, name: str) -> dict[str, Any]:
     if row is not None and _direct_openrouter(db, user_id) and model_resolution.is_openrouter_model(
             name, {"provider": row.provider, "underlying_model": row.underlying_model}):
         return _test_model_direct(db, user_id, row)
+    if row is not None and row.connection_id is not None:
+        return _test_model_direct(db, user_id, row, connected=True)
     prompt = build_model_health_prompt()
     structured = row is None or row.supports_structured_output is not False
     # The same model timeout as real requests (LLM_REQUEST_TIMEOUT_SECONDS): a slow or cold-loading local model
@@ -379,29 +384,35 @@ def _direct_openrouter(db: Session, user_id: int) -> bool:
     return not status["gateway_enabled"] and status["direct_provider"] == "openrouter"
 
 
-def _test_model_direct(db: Session, user_id: int, row: AIModel) -> dict[str, Any]:
+def _test_model_direct(db: Session, user_id: int, row: AIModel, *, connected: bool = False) -> dict[str, Any]:
     """The health test of a model synced from OpenRouter, sent the way a worker would send it on the direct route
-    (the LLM layer, with the account's own OpenRouter key and free-only guard). A configuration problem (no key, the
+    (the LLM layer, with the account's own OpenRouter key and free-only guard), or of one a saved connection serves. A configuration problem (no key, the
     free-only guard) is reported without calling the model unhealthy."""
     from app.services.llm import LLMCall, LLMClient, LLMConfigError, LLMError
 
     name = row.litellm_model_name
     worker = model_resolution.ResolvedWorker(worker_type="MODEL_TEST", mode="FIXED", configured=name, model=name)
-    route = model_resolution.DirectRoute(worker, str(row.underlying_model), ())
-    client = LLMClient.for_user(db, user_id)
+    if connected:
+        served = config.model_snapshot(row)
+        worker = replace(worker, max_output_tokens=TEST_MAX_TOKENS, retry_count=0, capabilities={name: served})
+        call = LLMCall(workflow_type="system", worker_type="MODEL_TEST", resolved=worker, no_escalation=True)
+        client, route_name = LLMClient.for_catalog(db, user_id), "CONNECTION"
+    else:
+        route = model_resolution.DirectRoute(worker, str(row.underlying_model), ())
+        call = LLMCall(workflow_type="system", worker_type="MODEL_TEST", direct=route)
+        client, route_name = LLMClient.for_user(db, user_id), "OPENROUTER"
     db.commit()  # no transaction across the model call; its telemetry is written from another session
-    result: dict[str, Any] = {"model": name, "route": "OPENROUTER", "success": False, "latency_ms": None,
+    result: dict[str, Any] = {"model": name, "route": route_name, "success": False, "latency_ms": None,
                               "model_group": None, "underlying_model": row.underlying_model,
                               "structured_output": None, "error": None}
     clock = time.monotonic()
     health = True
     try:
-        answer = client.generate_prompt(build_model_health_prompt(),
-                                        LLMCall(workflow_type="system", worker_type="MODEL_TEST", direct=route))
+        answer = client.generate_prompt(build_model_health_prompt(), call)
         result.update(success=True, underlying_model=answer.model or row.underlying_model,
                       structured_output=isinstance(answer.data, dict) and answer.data.get("ok") is True)
     except LLMConfigError as exc:
-        health = False
+        health = connected and exc.kind in ("AUTH", "MODEL_MISSING")  # the provider said so; anything else is setup
         result["error"] = redact_text(str(exc), 500)
     except (LLMError, ValueError) as exc:
         result["error"] = redact_text(str(exc), 500)
@@ -412,7 +423,7 @@ def _test_model_direct(db: Session, user_id: int, row: AIModel) -> dict[str, Any
         row.health_checked_at, row.health_latency_ms, row.health_error = config.utcnow(), result["latency_ms"], \
             result["error"]
     config.audit(db, user_id, "MODEL_TEST", actor=config._actor(db, user_id),
-                 result="SUCCEEDED" if result["success"] else "FAILED", changes=[{"model": name, "route": "OPENROUTER"}],
+                 result="SUCCEEDED" if result["success"] else "FAILED", changes=[{"model": name, "route": route_name}],
                  error=result["error"])
     db.commit()
     return result
@@ -461,8 +472,7 @@ def test_worker(db: Session, user_id: int, worker_type: str, *, use_draft: bool 
     # straight to OpenRouter. Anything else is tested through the gateway, as before.
     direct = model_resolution.direct_route_for(snapshot, resolved) if _direct_openrouter(db, user_id) else None
     client = (LLMClient.for_user(db, user_id) if direct is not None else
-              LLMClient(overrides={"llm_provider": "litellm"}, user_id=user_id,
-                        gateway=config.gateway_settings(db, user_id)))
+              LLMClient.for_catalog(db, user_id))
     db.commit()  # no transaction across the model call; its telemetry is written from another session
     out: dict[str, Any] = {"worker_type": worker_type, "configuration": "draft" if use_draft else "active",
                            "model": resolved.model, "assignment": resolved.configured, "note": resolved.note,

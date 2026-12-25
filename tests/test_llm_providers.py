@@ -206,7 +206,7 @@ def test_a_running_cooldown_passes_through_because_nothing_was_sent(litellm, mon
     from app.services.litellm_client import LiteLLMAPI
 
     def held(*_args, **_kwargs):
-        raise RateLimitedCooldown("LITELLM:some-model", 30)
+        raise RateLimitedCooldown("MODEL:some-model", 30)
     monkeypatch.setattr(LiteLLMAPI, "chat", held)
     with pytest.raises(RateLimitedCooldown):
         gateway().chat(REQUEST)

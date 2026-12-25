@@ -208,6 +208,7 @@ class Attempt:
     config_version: int | None = None
     litellm_call_id: str | None = None
     model_group: str | None = None
+    connection_id: int | None = None  # the saved connection that serves the model
     routing_tier: str | None = None
     routing_cause: str | None = None
     failed_over_from: str | None = None  # the model this request replaces (routing_cause FAILOVER or FALLBACK)
@@ -243,6 +244,14 @@ def _session_factory() -> Callable[[], Session]:
     from app.db import SessionLocal
 
     return SessionLocal
+
+
+def catalog_model(log: Any) -> Any:
+    """The SQL condition for requests to a model of the account's catalog, through LiteLLM or a saved connection. Those
+    are the ones whose `requested_model` is a catalog name, and that health and suggestions may judge."""
+    from sqlalchemy import or_
+
+    return or_(log.provider == "litellm", log.connection_id.is_not(None))
 
 
 def build_entry(attempt: Attempt, *, latency_ms: int, error: BaseException | None, error_type: str | None,
@@ -323,7 +332,8 @@ def _context_selection(stats: dict[str, Any] | None) -> dict[str, Any]:
 def _routing(attempt: Attempt) -> dict[str, Any]:
     return {"worker_type": attempt.worker_type, "model_mode": attempt.model_mode,
             "configured_model": (attempt.configured_model or "")[:200] or None,
-            "config_version": attempt.config_version, "litellm_call_id": (attempt.litellm_call_id or "")[:64] or None,
+            "config_version": attempt.config_version, "connection_id": attempt.connection_id,
+            "litellm_call_id": (attempt.litellm_call_id or "")[:64] or None,
             "model_group": (attempt.model_group or "")[:200] or None, "routing_tier": attempt.routing_tier,
             "routing_cause": (attempt.routing_cause or "")[:60] or None,
             "failed_over_from": (attempt.failed_over_from or "")[:200] or None if attempt.routing_cause in ("FAILOVER", "FALLBACK")

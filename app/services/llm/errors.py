@@ -97,6 +97,11 @@ def try_a_backup(exc: BaseException) -> bool:
     return isinstance(exc, RateLimitedCooldown) or getattr(exc, "kind", None) in MODEL_FAILURES
 
 
+def provider_down(exc: BaseException) -> bool:
+    """Whether nothing behind the same connection can answer. A model on another connection still may."""
+    return getattr(exc, "kind", None) in (base.UNREACHABLE, base.AUTH, base.NOT_CONFIGURED)
+
+
 def try_again(exc: BaseException) -> bool:
     """Whether the same model may answer a moment later. A 429 never does: the model rests instead."""
     kind, status = getattr(exc, "kind", None), getattr(exc, "http_status", None)

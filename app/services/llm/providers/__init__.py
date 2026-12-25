@@ -5,13 +5,14 @@ from typing import Any
 
 from app.services.llm.providers.anthropic import AnthropicProvider
 from app.services.llm.providers.base import NOT_CONFIGURED, ChatProvider, ProviderError
+from app.services.llm.providers.connections import connected
 from app.services.llm.providers.gemini import Gemini
 from app.services.llm.providers.litellm import LiteLLM
 from app.services.llm.providers.mock import Mock
 from app.services.llm.providers.openai_compatible import OpenAICompatible
 from app.services.llm.providers.presets import PRESETS
 
-__all__ = ["LiteLLM", "Mock", "direct"]
+__all__ = ["LiteLLM", "Mock", "connected", "direct"]
 
 
 def direct(provider: str, keys: dict[str, str | None], settings: Any) -> ChatProvider:

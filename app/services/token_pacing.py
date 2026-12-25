@@ -1,7 +1,7 @@
 """Hold a model request that the provider's per-minute token window certainly cannot take, until the window resets.
 
     response → x-ratelimit-{limit,remaining,reset}-tokens → observe(): one provider_rate_windows row per account and
-               LITELLM:<model>, overwritten by every answer
+               MODEL:<model>, overwritten by every answer
     request  → reserve(need): enough left → the need is reserved on the row and the request goes
                               not enough left before the reset → wait (external_api.hold_off raises RateLimitedCooldown)
     answer   → observe(released=need) under the model that answered; a failure → release(need)
@@ -30,7 +30,12 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("jobhunt.token_pacing")
 
-PREFIX = "LITELLM:"  # only model requests through the gateway are paced (external_api.cooldown_provider)
+PREFIX = "MODEL:"  # only requests to a catalog model are paced (external_api.cooldown_provider)
+
+
+def model_key(model: str) -> str:
+    """What a catalog model's cooldown and token window are kept under: its name here, whoever serves it."""
+    return f"{PREFIX}{model}"[:230]
 # What a read-only check (failover's ordering) may reuse; a reservation always reads the database.
 CACHE_SECONDS = 2.0
 

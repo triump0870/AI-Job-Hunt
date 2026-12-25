@@ -469,3 +469,47 @@ def test_an_install_that_ran_0074_as_0073_gets_the_outreach_tables(tmp_path):
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head_revision()
         assert set(_migration_module("0073_recruiter_outreach").TABLES) <= set(inspect(connection).get_table_names())
     engine.dispose()
+
+
+# ───────────── migration 0075 ─────────────
+
+def _check_0075(engine):
+    """Every model keeps going where it went, and rests recorded under the old key are still found."""
+    long = "x" * 222  # with its prefix, as long as the column allows
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0074")
+        user = _insert(connection, "users", email="connections@example.com")
+        _insert(connection, "ai_models", user_id=user, litellm_model_name="fast", display_name="fast",
+                model_type="CUSTOM", enabled=True, source="DISCOVERED")
+        for name in ("LITELLM:FAST", "OPENROUTER", f"LITELLM:{long}"):
+            _insert(connection, "provider_cooldowns", user_id=user, provider=name)
+        _insert(connection, "provider_rate_windows", user_id=user, provider="LITELLM:fast")
+
+    def keys(connection, table="provider_cooldowns"):
+        return {r[0] for r in connection.execute(text(f"SELECT provider FROM {table}"))}
+
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0075")
+        assert connection.execute(text("SELECT connection_id, upstream_model, enabled FROM ai_models")).all() == [
+            (None, None, True)]
+        assert keys(connection) == {"MODEL:FAST", "OPENROUTER", f"MODEL:{long}"}
+        assert keys(connection, "provider_rate_windows") == {"MODEL:fast"}
+        saved = _insert(connection, "ai_connections", user_id=user, name="OpenRouter", preset="openrouter",
+                        status="UNKNOWN")
+        connection.execute(text("UPDATE ai_models SET connection_id = :c, upstream_model = 'v/m'"), {"c": saved})
+    with engine.begin() as connection:
+        command.downgrade(alembic_config(connection), "0074")
+        assert "ai_connections" not in inspect(connection).get_table_names()
+        assert keys(connection) == {"LITELLM:FAST", "OPENROUTER", f"LITELLM:{long}"}
+        assert connection.execute(text("SELECT litellm_model_name FROM ai_models")).scalar() == "fast"
+        command.upgrade(alembic_config(connection), "0075")
+
+
+def test_0075_leaves_every_model_where_it_was(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'local.db'}")
+    _check_0075(engine)
+    engine.dispose()
+
+
+def test_0075_on_postgresql(migration_engine):
+    _check_0075(migration_engine)
