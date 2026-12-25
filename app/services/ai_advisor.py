@@ -322,7 +322,7 @@ def detect_routing_findings(routing: dict[str, Any]) -> list[dict[str, Any]]:
     """Recommendations about which model each worker should use, from routing telemetry. Pure and deterministic.
 
     Advice only: a finding may say "assign PRIMARY_REASONING directly", but nothing here (or anywhere in the
-    advisor) changes a worker's model, a tier, the auto router or any other configuration.
+    advisor) changes a worker's model, a tier or any other configuration.
     """
     from app.services.ai_workers import MONITORING_STAGE
     from app.services.ai_workers import label as worker_label

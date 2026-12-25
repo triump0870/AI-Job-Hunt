@@ -13,7 +13,7 @@ Profile, preference, AI and worker-setting saves refresh the workspace summary s
 The UI saves changed fields only. Pending chip input is committed before saving, including locations with commas. Valid numeric zero values count toward completeness. Making a resume active warns before replacing unsaved resume text. Uploads, saved text and file deletes never change the active resume: saved text becomes a new, inactive version, an upload is inactive unless it is the first resume, and deleting a file keeps its version (and any draft). Parsing evidence requires saved text. Advanced AI overrides and master text are collapsible.
 
 `app/static/ai_models.js` owns the AI models section (LiteLLM connection, model registry, tiers, worker
-assignments, auto router, preview/apply, version history; see the README's "LiteLLM & AI Model Configuration"). It
+assignments, preview/apply, version history; see the README's "LiteLLM & AI Model Configuration"). It
 loads after `settings.js`, registers its renderer and actions in settings' tables, and talks only to
 `/api/settings/ai`. Its edits are saved to the draft configuration immediately and reach workers only through
 Preview → Apply; the direct-provider editor above lives under its Advanced tab.

@@ -244,16 +244,9 @@ def worker_assignment(worker_type: str, gateway: dict[str, Any], user_id: int) -
         model = gateway["stage_models"].get(task) or gateway["default_model"]
         return {**base, "mode": "DIRECT", "provider": gateway["provider"], "configured": model, "resolved_model": model,
                 "fallback_model": None, "escalation": None, "enabled": True, "config_version": None,
-                "note": f"Direct provider mode: the {task} model from Settings", "router": None}
+                "note": f"Direct provider mode: the {task} model from Settings"}
     version, snapshot = model_resolution.active_snapshot(user_id)
     resolved = model_resolution.resolve(snapshot, worker_type, version)
-    routing = snapshot.get("routing") or {}
-    router = None
-    if resolved.mode == "AUTO_ROUTER":
-        router = {"active": model_resolution.router_active(snapshot),
-                  "model": routing.get("auto_router_model_name"), "classifier": routing.get("classifier"),
-                  "tiers": {tier: name for tier, name in (routing.get("tier_models") or {}).items()},
-                  "default_model": routing.get("default_model")}
     escalation = None
     if resolved.escalation:
         escalation = {"model": resolved.escalation.model, "label": resolved.escalation.label,
@@ -261,7 +254,7 @@ def worker_assignment(worker_type: str, gateway: dict[str, Any], user_id: int) -
                       "confidence_threshold": resolved.escalation.confidence_threshold}
     return {**base, "mode": resolved.mode or "TIER", "provider": "litellm", "configured": resolved.configured,
             "resolved_model": resolved.model, "fallback_model": resolved.fallback_model, "escalation": escalation,
-            "enabled": resolved.enabled, "config_version": version, "note": resolved.note, "router": router,
+            "enabled": resolved.enabled, "config_version": version, "note": resolved.note,
             "max_concurrency": resolved.max_concurrency, "timeout_seconds": resolved.timeout_seconds}
 
 
@@ -1008,8 +1001,12 @@ def _inbox_quality(db: Session, scope: Scope) -> dict[str, Any]:
 def _assignment_at(snapshot: dict[str, Any], worker_type: str) -> dict[str, Any]:
     """The orchestration-relevant part of one worker's configuration in a version snapshot. Nothing else is read:
     snapshots also hold generation settings and (redacted) deployment parameters this view never needs."""
-    model, configured, note = model_resolution.resolve_model(snapshot, worker_type)
     config = (snapshot.get("workers") or {}).get(worker_type) or {}
+    if config.get("mode") == "AUTO_ROUTER":  # history stays as it was: the LiteLLM auto router chose the model
+        return {"mode": "AUTO_ROUTER", "assignment": "AUTO_ROUTER", "model": None,
+                "fallback_model": config.get("fallback_model") or None, "enabled": config.get("enabled", True),
+                "note": "the LiteLLM auto router (no longer used) chose the model"}
+    model, configured, note = model_resolution.resolve_model(snapshot, worker_type)
     return {"mode": config.get("mode"), "assignment": configured, "model": model,
             "fallback_model": config.get("fallback_model") or None, "enabled": config.get("enabled", True),
             "note": note}

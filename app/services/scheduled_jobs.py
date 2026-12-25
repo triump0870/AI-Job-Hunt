@@ -1009,16 +1009,6 @@ async def rag_index_job(ctx: JobContext) -> dict[str, Any]:
     return summary
 
 
-def litellm_telemetry(ctx: JobContext) -> dict[str, Any]:
-    """Fill in the auto router's tier and cause from LiteLLM's spend logs (best effort, bounded)."""
-    from app.services.litellm_routing_import import import_routing
-
-    result = import_routing(ctx.sessions, ctx.now)
-    if not result["accounts"]:
-        return skipped("No auto-router requests waiting for LiteLLM routing details", **result)
-    return result
-
-
 def model_health_job(ctx: JobContext) -> dict[str, Any]:
     """Judge each account's recently used model routes against its failover thresholds. Recommends nothing and
     edits no configuration: a breaching route is rested (an overlay) and a notification is queued."""
@@ -1099,8 +1089,6 @@ JOBS: list[JobSpec] = [
             "Stores a pipeline snapshot."),
     JobSpec("ai_optimization", "AI optimization advisor", "ai_optimization_interval_minutes", ai_optimization,
             "Analyses LLM usage and writes recommendations; never changes configuration."),
-    JobSpec("litellm_telemetry", "LiteLLM routing import", "litellm_telemetry_interval_minutes", litellm_telemetry,
-            "Adds the auto router's tier and cause from LiteLLM's spend logs to Monitoring."),
     JobSpec("model_health", "Model health & failover", "model_health_interval_minutes", model_health_job,
             "Judges each model's recent performance and rests the ones past the failover thresholds; never edits configuration."),
     JobSpec("agent_graphs", "Agent graph recovery", "agent_recovery_interval_minutes", agent_graphs,

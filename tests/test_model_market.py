@@ -405,7 +405,7 @@ def test_gateway_models_land_on_their_platform_with_your_measurements(web, monke
                     AIModel(user_id=user_id, litellm_model_name="beam:cloud", provider="ollama",
                             underlying_model="beam:cloud", display_name="beam"),
                     AIModel(user_id=user_id, litellm_model_name="Router", provider="litellm",
-                            underlying_model="complexity_router", model_type="AUTO_ROUTER")])
+                            underlying_model="complexity_router", model_type="CUSTOM")])
         db.add_all([log(user_id, "groq/openai/gpt-oss-120b") for _ in range(mm.OWN_SAMPLES)])
         db.commit()
         found = mm.catalog(db, user_id)
@@ -416,6 +416,6 @@ def test_gateway_models_land_on_their_platform_with_your_measurements(web, monke
     assert "gateway" in groq.sources and "litellm_prices" in groq.sources
     beam = rows[("ollama_cloud", "beam")]
     assert beam.in_gateway and "subscription" in beam.pricing_note and beam.used_by == ["RANKER"]
-    assert rows[("gateway", "Router")].pricing_note.startswith("an auto router")
+    assert rows[("gateway", "Router")].pricing_note is None
     need = Requirements(input_tokens=1000, output_tokens=200)
     assert mm.current_model(found.rows, user_id, "RANKER", need)["id"] == "groq/openai/gpt-oss-120b"

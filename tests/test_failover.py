@@ -417,11 +417,11 @@ PROVIDERS = {"models": {
     "or-paid": {"provider": "openrouter", "underlying_model": "deepseek/deepseek-chat"},
     "or-free": {"provider": "openrouter", "underlying_model": "nvidia/nemotron:free"},
     "groq-a": {"provider": "groq", "underlying_model": "openai/gpt-oss-120b"},
-    "Router B4": {"provider": "litellm", "model_type": "AUTO_ROUTER"},
-    "Router X": {"provider": "litellm", "model_type": "AUTO_ROUTER"},
+    "Router B4": {"provider": "litellm", "model_type": "CUSTOM"},
+    "Router X": {"provider": "litellm", "model_type": "CUSTOM"},
     "local": {"provider": "ollama", "underlying_model": "qwen2.5:7b"},
     "cloud": {"provider": "ollama", "underlying_model": "beam:cloud"},
-}, "routing": {"auto_router_model_name": "jobhunt-auto"}}
+}}
 
 
 @pytest.fixture
@@ -490,8 +490,6 @@ def test_a_router_alias_joins_its_provider_only_from_a_429_without_fallbacks(own
     assert route(owner, "Router B4") is None  # covered by the provider's rest
     assert model_health.provider_keys(owner, "Router B4") == ["provider:openrouter"]
     assert model_health.resting(owner, "Router B4", "REVIEWER")
-    limit(owner, "jobhunt-auto", OPENROUTER_RPM)  # the app's own auto router spans providers: never a member
-    assert "jobhunt-auto" not in route(owner, "provider:openrouter").stats["members"]
 
 
 def test_ollama_cloud_limits_never_rest_local_models(owner, providers):
@@ -560,19 +558,6 @@ def test_when_every_model_is_rate_limited_the_request_is_held_until_the_first_cl
     assert client.put("/api/failover/settings", json={"values": {"enabled": False}}).status_code == 200
     failover.reset_cache()
     assert failover.held_seconds(w, owner) is None
-
-
-def test_the_apps_auto_router_moves_behind_a_backup_while_every_tier_model_is_rate_limited(owner):
-    from dataclasses import replace
-
-    w = replace(chained(), model="jobhunt-auto", router_model="jobhunt-auto",
-                router_tiers={"SIMPLE": "tier-a", "COMPLEX": "tier-b"})
-    cfg = failover_settings.resolve({})
-    assert failover.order(w, owner, cfg)[0] == "jobhunt-auto"
-    for model in ("tier-a", "tier-b"):
-        outcome(owner, model=model, status="FAILED", error_type="RATE_LIMIT")
-    ordered = failover.order(w, owner, cfg)
-    assert ordered[0] != "jobhunt-auto" and "jobhunt-auto" not in ordered  # a backup that can answer goes first
 
 
 def backoff_bypass():

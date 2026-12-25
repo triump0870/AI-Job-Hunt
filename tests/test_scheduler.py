@@ -60,7 +60,7 @@ def test_app_scheduler_has_every_job_configured_from_settings():
                                      "listing_check",
                                      "compensation", "job_insights", "auto_tailor",
                                      "applications", "followups", "outreach_weekly_check", "inbox", "analytics", "ai_optimization",
-                                     "litellm_telemetry", "model_health", "agent_graphs", "qualification", "preparation",
+                                     "model_health", "agent_graphs", "qualification", "preparation",
                                      "application_execution", "rag_index",
                                      "cleanup"]
     assert scheduler.interval("agent_graphs") == 0  # off unless AGENT_GRAPHS_ENABLED

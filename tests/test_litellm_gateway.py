@@ -1,13 +1,14 @@
 """LiteLLM gateway mode in the LLM layer: dynamic resolution, parameters, fallback, escalation, telemetry, errors."""
 import threading
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import ExternalAPIRequestLog, LLMRequestLog
+from app.models import LLMRequestLog, WorkerModelConfig
 from app.prompts.common import Prompt
-from app.services import model_resolution
+from app.services import ai_advisor, model_resolution
 from app.services.ai_workers import WORKER_BY_PROMPT
 from app.services.llm import (
     LLMCall,
@@ -191,29 +192,6 @@ def test_escalation_conditions_are_evaluated_centrally():
     assert escalation_reason(worker, schema_failed=True) is None  # not in this worker's policy
 
 
-def test_auto_router_requests_record_the_tier_that_answered(gateway, litellm):
-    gateway.call("PUT", "/routing", json={"revision": gateway.revision(), "auto_router_enabled": True,
-                                          "classifier": "HEURISTIC", "auto_router_model_name": "jobhunt-auto",
-                                          "manage_auto_router": True, "tier_models": {
-                                              "SIMPLE": "tier-1-fast", "MEDIUM": "tier-2-reasoning",
-                                              "COMPLEX": "tier-2-reasoning", "REASONING": "tier-3-review"}})
-    out = gateway.apply()
-    assert [op["op"] for op in out["sync"]["operations"]] == ["create"]
-    litellm.route_tier = "REASONING"
-    result = run(gateway, Prompt("inbox", "v1", "INBOX", "Classify.", "INBOX\nEMAIL SUBJECT: hi"))
-    assert litellm.chat_bodies[-1]["model"] == "jobhunt-auto"
-    assert result.routing["routing_tier"] == "REASONING" and result.routing["model_group"] == "tier-3-review"
-    row = logs(gateway)[-1]
-    assert (row.worker_type, row.model_mode, row.configured_model, row.requested_model, row.routing_tier) == (
-        "INBOX_CLASSIFIER", "AUTO_ROUTER", "AUTO_ROUTER", "jobhunt-auto", "REASONING")
-    assert row.litellm_call_id and row.model == "ollama_chat/qwen2.5:32b" and row.cost_source == "provider_reported"
-    with SessionLocal() as db:
-        external = db.scalar(select(ExternalAPIRequestLog).where(
-            ExternalAPIRequestLog.request_id == row.external_request_id))
-    assert external.provider == "LITELLM" and external.operation == "chat_completion"
-    assert external.request_metadata["worker_type"] == "INBOX_CLASSIFIER"
-
-
 def test_monitoring_shows_requested_and_actual_models_and_routing(gateway, litellm):
     gateway.worker("RANKER", escalation={"tier": "DEEP_REVIEW", "conditions": ["LOW_CONFIDENCE"],
                                          "confidence_threshold": 0.85})
@@ -331,3 +309,35 @@ def test_model_test_is_tiny_and_records_health(gateway, litellm):
     assert failed["success"] is False and "unavailable" in failed["error"]
     health = {m["name"]: m["health_status"] for m in gateway.get("/models")["models"]}
     assert health["tier-1-fast"] == "HEALTHY" and health["tier-3-review"] == "UNHEALTHY"
+
+
+def test_the_advisor_recommends_model_changes_but_never_makes_them(gateway):
+    routing = {"workers": [
+        {"worker_type": "COMPANY_INSIGHTS", "requests": 50, "escalations": 34, "escalation_rate": 0.68,
+         "failure_rate": 0, "schema_failure_rate": 0, "fallback_rate": 0, "inference_share": 0.1,
+         "p95_latency_ms": 900, "configured": ["FAST"], "models": []},
+        {"worker_type": "INBOX_CLASSIFIER", "requests": 100, "escalations": 8, "escalation_rate": 0.08,
+         "failure_rate": 0, "schema_failure_rate": 0, "fallback_rate": 0, "inference_share": 0.05,
+         "p95_latency_ms": 400, "configured": ["FAST"], "models": []},
+        {"worker_type": "REVIEWER", "requests": 40, "escalations": 0, "escalation_rate": None,
+         "failure_rate": 0, "schema_failure_rate": 0, "fallback_rate": 0.2, "inference_share": 0.34,
+         "p95_latency_ms": 60000, "configured": ["DEEP_REVIEW"], "models": []}],
+        "worker_models": [{"worker_type": "RANKER", "model": "tier-1-fast", "requests": 20,
+                           "schema_failure_rate": 0.25}]}
+    findings = ai_advisor.detect_routing_findings(routing)
+    text = " | ".join(f["finding"] + " " + f["recommendation"]["recommended_change"] for f in findings)
+    assert "68.0% of Company Insights requests escalate from FAST" in text
+    assert "92.0% of Inbox Classifier requests succeed" in text and "Keep the current Inbox Classifier" in text
+    assert "Reviewer uses 34.0% of all inference time" in text and "quality-escalation" in text
+    assert "answered by the fallback model" in text and "invalid structured output for Ranker 25.0%" in text
+    assert {f["affected_stage"] for f in findings} <= set(ai_advisor.ADVISOR_STAGES)
+    with SessionLocal() as db:
+        before = [(w.worker_type, w.model_mode, w.primary_model, w.tier_name) for w in db.scalars(
+            select(WorkerModelConfig).where(WorkerModelConfig.user_id == gateway.user_id)
+            .order_by(WorkerModelConfig.worker_type)).all()]
+        ai_advisor.analyse(db, gateway.user_id, ai_advisor.utcnow() - timedelta(days=7), ai_advisor.utcnow())
+        db.rollback()
+        after = [(w.worker_type, w.model_mode, w.primary_model, w.tier_name) for w in db.scalars(
+            select(WorkerModelConfig).where(WorkerModelConfig.user_id == gateway.user_id)
+            .order_by(WorkerModelConfig.worker_type)).all()]
+    assert before == after

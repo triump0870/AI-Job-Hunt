@@ -11,7 +11,6 @@ the version it ran under.
 Routing policy lives here and nowhere else:
 * FIXED       → the worker's primary model.
 * TIER        → the model mapped to the worker's tier.
-* AUTO_ROUTER → the LiteLLM auto router; while the router is switched off, the worker's tier.
 * Infrastructure fallback (timeouts, 429, outages) is LiteLLM's job: the worker's fallback model is sent with the
   request as a client-side fallback.
 * Quality escalation (low confidence, schema failure, ambiguity) is Job Hunt OS's job: `escalation_reason` decides,
@@ -27,6 +26,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from app.services import ai_snapshot
 from app.services.ai_workers import EMBEDDING_WORKERS, WORKERS
 from app.settings import get_settings
 
@@ -54,7 +54,7 @@ class Escalation:
 class ResolvedWorker:
     worker_type: str
     mode: str | None
-    configured: str | None  # the logical assignment as configured: a model, a tier name or AUTO_ROUTER
+    configured: str | None  # the logical assignment as configured: a model or a tier name
     model: str | None  # the LiteLLM model name the request goes to
     note: str | None = None  # why the model is what it is when it is not the configured one
     fallback_model: str | None = None
@@ -75,9 +75,6 @@ class ResolvedWorker:
     send_metadata: bool = True
     # Capabilities of the models this worker may call (primary, fallback, escalation), from the active snapshot.
     capabilities: dict[str, dict[str, Any]] = field(default_factory=dict)
-    # Auto router tier → model, to read the tier LiteLLM chose from the model group that answered.
-    router_tiers: dict[str, str] = field(default_factory=dict)
-    router_model: str | None = None
     # Models tried after `fallback_model`, in order, and the model failover moved this request away from (if any).
     secondary_models: tuple[str, ...] = ()
     failed_over_from: str | None = None
@@ -121,12 +118,6 @@ def tier_model(snapshot: dict[str, Any], tier: str | None) -> tuple[str | None, 
     return _enabled_model(snapshot, entry["model"])
 
 
-def router_active(snapshot: dict[str, Any]) -> bool:
-    routing = snapshot.get("routing") or {}
-    return bool(routing.get("auto_router_enabled") and routing.get("auto_router_model_name")
-                and routing.get("classifier") != "DISABLED")
-
-
 def resolve_model(snapshot: dict[str, Any], worker_type: str) -> tuple[str | None, str | None, str | None]:
     """(model, configured, note) for one worker. `model` is None when nothing usable is configured."""
     config = (snapshot.get("workers") or {}).get(worker_type)
@@ -139,13 +130,6 @@ def resolve_model(snapshot: dict[str, Any], worker_type: str) -> tuple[str | Non
     if mode == "FIXED":
         model, note = _enabled_model(snapshot, config.get("primary_model"))
         return model, config.get("primary_model"), note or (None if model else "no primary model set")
-    if mode == "AUTO_ROUTER":
-        if router_active(snapshot):
-            return (snapshot["routing"]["auto_router_model_name"], "AUTO_ROUTER", None)
-        # Recorded as AUTO_ROUTER→TIER, so Monitoring never counts these requests as the router's decisions.
-        model, note = tier_model(snapshot, config.get("tier"))
-        return (model, f"AUTO_ROUTER→{config.get('tier')}",
-                f"auto router is off; using tier {config.get('tier')}" + (f" ({note})" if note else ""))
     model, note = tier_model(snapshot, config.get("tier"))
     return model, config.get("tier"), note
 
@@ -215,9 +199,7 @@ def resolve(snapshot: dict[str, Any], worker_type: str | None, version: int | No
         structured_output_required=bool(worker and worker.structured_output_required),
         enabled=config.get("enabled", True), escalation=escalation, config_version=version,
         send_metadata=routing.get("send_metadata", True),
-        capabilities={name: _capabilities(snapshot, name) for name in names},
-        router_tiers={tier: name for tier, name in (routing.get("tier_models") or {}).items() if name},
-        router_model=routing.get("auto_router_model_name") if router_active(snapshot) else None)
+        capabilities={name: _capabilities(snapshot, name) for name in names})
 
 
 # ───────────── the active configuration, cached ─────────────
@@ -274,7 +256,7 @@ def active_snapshot(user_id: int | None) -> tuple[int | None, dict[str, Any]]:
             row = db.execute(select(AIConfigVersion.version_number, AIConfigVersion.configuration_snapshot)
                              .where(AIConfigVersion.user_id == user_id)
                              .order_by(AIConfigVersion.version_number.desc()).limit(1)).first()
-    version, snapshot = (row[0], row[1] or {}) if row else (None, {})
+    version, snapshot = (row[0], ai_snapshot.upgrade(row[1])) if row else (None, {})
     with _lock:
         _cache[user_id] = (now + ttl, version, snapshot)
     return version, snapshot
@@ -416,7 +398,7 @@ def escalation_reason(worker: ResolvedWorker, *, data: dict[str, Any] | None = N
 def request_metadata(worker: ResolvedWorker, *, workflow_type: str | None, entity_id: int | None, attempt: int,
                      trace_id: str | None, previous_confidence: float | None = None,
                      escalation: str | None = None) -> dict[str, Any]:
-    """What LiteLLM (its logs, and a custom auto-router classifier) is told about the request. No content."""
+    """What LiteLLM can put in its own logs about the request. No content."""
     meta: dict[str, Any] = {
         "jobhunt": True, "worker_type": worker.worker_type, "workflow_type": (workflow_type or "").upper() or None,
         "retry_number": max(0, attempt - 1), "structured_output_required": worker.structured_output_required,
@@ -431,18 +413,6 @@ def request_metadata(worker: ResolvedWorker, *, workflow_type: str | None, entit
     if escalation:
         meta["escalation"] = escalation
     return {k: v for k, v in meta.items() if v is not None}
-
-
-def routing_tier(worker: ResolvedWorker, requested: str, answered_group: str | None,
-                 answered_model: str | None) -> str | None:
-    """The auto router tier behind an answer, when the model group that answered maps to exactly one tier."""
-    if not worker.router_model or requested != worker.router_model:
-        return None
-    for candidate in (answered_group, answered_model):
-        tiers = [tier for tier, name in worker.router_tiers.items() if candidate and name == candidate]
-        if len(tiers) == 1:
-            return tiers[0]
-    return None
 
 
 # ───────────── per-worker concurrency ─────────────

@@ -1,5 +1,7 @@
 """Alembic migrations: fresh installs, legacy (pre-Alembic) installs, backfill and downgrade."""
+import copy
 import importlib.util
+import json
 from datetime import datetime
 
 import pytest
@@ -13,8 +15,11 @@ from sqlalchemy.orm import Session
 from app.db import Base
 from app.db_migrations import MIGRATIONS_DIR, alembic_config, head_revision, run_migrations
 from app.models import Job
+from app.services import ai_snapshot
 from app.services.lifecycle import ErrorCategory, WorkflowState
+from app.services.model_resolution import resolve_model
 from tests.conftest import reset_schema
+from tests.test_ai_snapshot import old, worker
 
 DISCOVERED_AT = datetime(2026, 3, 1, 9, 30)
 
@@ -366,4 +371,101 @@ def test_an_install_that_ran_outreach_under_an_earlier_number_is_repaired(tmp_pa
         assert "archived_at" in {c["name"] for c in inspect(connection).get_columns("resumes")}
         families = dict(connection.execute(text("SELECT id, family_id FROM resumes")).all())
     assert families == {first: None, second: first}
+    engine.dispose()
+
+
+# ───────────── migration 0074 ─────────────
+
+def test_the_migration_and_the_app_read_old_snapshots_the_same_way():
+    migration = _migration_module("0074_remove_litellm_administration")
+    for snapshot in (old({"W": worker(mode="AUTO_ROUTER")}), old({"W": worker(tier="AUTO")}, fast=None),
+                     old({"W": worker(mode="AUTO_ROUTER", fallback_model="auto")}, on=False),
+                     old({"W": worker(mode="FIXED", primary_model="mid", escalation={"tier": "AUTO"})}),
+                     old({"W": worker(escalation={"tier": "AUTO"})}, tier_models={})):
+        assert migration.upgrade_snapshot(copy.deepcopy(snapshot)) == ai_snapshot.upgrade(snapshot)
+
+
+@pytest.mark.parametrize(("config", "model_fallbacks", "path"), [
+    ({"fallback_model": "big", "secondary_models": ["auto"]}, [], "workers.W.secondary_models"),
+    ({"escalation": {"model": "auto"}}, [], "workers.W.escalation"),
+    ({}, ["auto"], "models.fast.fallback_models"),
+    ({}, [], None)])  # nothing a request would notice: no version
+def test_0074_records_every_change_a_request_would_notice(config, model_fallbacks, path):
+    migration = _migration_module("0074_remove_litellm_administration")
+    snapshot = old({"W": worker(**config)})
+    snapshot["tiers"]["AUTO"]["model"] = None
+    snapshot["models"]["fast"]["fallback_models"] = model_fallbacks
+    changes = migration.changes_between(snapshot, migration.upgrade_snapshot(snapshot))
+    assert [c["path"] for c in changes] == ([path] if path else [])
+
+
+def _seed_0074(connection, email, *, on):
+    user = _insert(connection, "users", email=email)
+    snapshot = old({"INBOX_CLASSIFIER": worker(mode="AUTO_ROUTER"), "RANKER": worker(tier="PRIMARY_REASONING")}, on=on)
+    for name, entry in snapshot["models"].items():
+        _insert(connection, "ai_models", user_id=user, litellm_model_name=name, display_name=name,
+                model_type=entry["model_type"], enabled=entry["enabled"], managed=name == "fast", source="DISCOVERED",
+                fallback_models=entry["fallback_models"])
+    for name, tier in snapshot["tiers"].items():
+        _insert(connection, "model_tiers", user_id=user, name=name, litellm_model_name=tier["model"], enabled=True)
+    for name, w in snapshot["workers"].items():
+        _insert(connection, "worker_model_configs", user_id=user, worker_type=name, model_mode=w["mode"],
+                tier_name=w["tier"], enabled=True)
+    _insert(connection, "ai_routing_configs", user_id=user, auto_router_enabled=on, auto_router_model_name="auto",
+            classifier="HEURISTIC", tier_models={"MEDIUM": "mid"}, send_metadata=False)
+    _insert(connection, "ai_config_versions", user_id=user, version_number=1, configuration_snapshot=snapshot,
+            changed_by="system", source="MIGRATION", change_summary="seed", changes=[])
+    return user
+
+
+def _check_0074(engine):
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0073")
+        users = [_seed_0074(connection, "on@example.com", on=True), _seed_0074(connection, "off@example.com", on=False)]
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0074")
+    with engine.connect() as connection:
+        def rows(sql, **kw):
+            return connection.execute(text(sql), kw).all()
+        for user in users:
+            versions = rows("SELECT version_number, configuration_snapshot, source FROM ai_config_versions "
+                            "WHERE user_id = :u ORDER BY version_number", u=user)
+            assert [(v[0], v[2]) for v in versions] == [(1, "MIGRATION"), (2, "MIGRATION")]
+            first, second = (v[1] if isinstance(v[1], dict) else json.loads(v[1]) for v in versions)
+            assert first["schema"] == 1 and first["workers"]["INBOX_CLASSIFIER"]["mode"] == "AUTO_ROUTER"
+            assert second["schema"] == 2 and second["workers"]["INBOX_CLASSIFIER"]["mode"] == "TIER"
+            assert resolve_model(second, "INBOX_CLASSIFIER")[0] == "fast"
+            assert resolve_model(second, "RANKER")[0] == "mid"  # never on the router: unchanged
+            assert dict(rows("SELECT worker_type, model_mode FROM worker_model_configs WHERE user_id = :u", u=user)) \
+                == {"INBOX_CLASSIFIER": "TIER", "RANKER": "TIER"}
+            models = {r[0]: (r[1], bool(r[2])) for r in rows(
+                "SELECT litellm_model_name, model_type, managed FROM ai_models WHERE user_id = :u", u=user)}
+            assert models["fast"] == ("CUSTOM", False) and models["Mine"] == ("CUSTOM", False)
+        tiers = {(r[0], r[1]): r[2] for r in rows("SELECT user_id, name, litellm_model_name FROM model_tiers")}
+        assert tiers[(users[0], "AUTO")] == "mid" and (users[1], "AUTO") not in tiers
+    with engine.begin() as connection:
+        command.downgrade(alembic_config(connection), "0073")
+        command.upgrade(alembic_config(connection), "0074")  # nothing left to change: no third version
+        assert connection.scalar(text("SELECT count(*) FROM ai_config_versions")) == 4
+
+
+def test_0074_moves_accounts_off_the_auto_router(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'local.db'}")
+    _check_0074(engine)
+    engine.dispose()
+
+
+def test_0074_on_postgresql(migration_engine):
+    _check_0074(migration_engine)
+
+
+def test_an_install_that_ran_0074_as_0073_gets_the_outreach_tables(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'renumbered.db'}")
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0072")
+        connection.execute(text("UPDATE alembic_version SET version_num = '0073'"))
+    run_migrations(engine)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head_revision()
+        assert set(_migration_module("0073_recruiter_outreach").TABLES) <= set(inspect(connection).get_table_names())
     engine.dispose()

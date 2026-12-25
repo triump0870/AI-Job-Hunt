@@ -994,7 +994,7 @@ def test_a_waiting_task_says_when_a_backup_will_answer(monkeypatch):
             "configured": "FAST", "backups": ["backup"]}
     assert workers._change(plan, None) == {"kind": "RESTING", "from": "main", "to": "backup",
                                            "reason": "its model is resting, so a backup answers"}
-    assert workers._via(plan) == "tier FAST" and workers._via({"mode": "AUTO_ROUTER"}) == "auto router"
+    assert workers._via(plan) == "tier FAST"
 
     class Last:
         escalated, routing_cause, fallback_used, requested_model, model = False, None, False, "old-model", "old-model"

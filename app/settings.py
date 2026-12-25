@@ -75,23 +75,10 @@ class Settings(BaseSettings):
     litellm_tier_fast: str | None = None
     litellm_tier_primary: str | None = None
     litellm_tier_deep: str | None = None
-    litellm_auto_router_model: str | None = None
-    # How Job Hunt OS applies the parts of its configuration that live inside LiteLLM (managed deployments and
-    # the auto router): admin_api (needs STORE_MODEL_IN_DB=True on the proxy), config_file, or disabled.
-    litellm_sync_mode: str = "disabled"
-    # config_file mode: the one file Job Hunt OS owns. The proxy's own config must `include:` it; Job Hunt OS
-    # never edits that main config. Operator-level on purpose: a user cannot point the app at another path.
-    litellm_managed_config_path: str | None = None
-    # Optional: the main proxy config, read (never written) to check that it includes the managed file.
-    litellm_config_path: str | None = None
-    # Optional command that restarts the proxy after the managed file changes (split like a shell, not run by
-    # one). Without it a file change waits for a manual restart and shows as PENDING until verified.
-    litellm_restart_command: str | None = None
-    litellm_restart_wait_seconds: int = 60
-    # The local Ollama server whose models the "Add local Ollama model" form lists. Operator-level: the app only
+    # The local Ollama server whose models are suggested as local models. Operator-level: the app only
     # ever fetches this URL, never one a user types in.
     ollama_base_url: str = "http://localhost:11434"
-    # Management calls (discovery, sync, verification); inference uses llm_request_timeout_seconds.
+    # Management calls (discovery, connection test); inference uses llm_request_timeout_seconds.
     litellm_admin_timeout_seconds: int = 15
     # How long a worker's resolved model configuration is cached in-process. Every applied change clears the
     # cache at once in this process; other processes pick it up within this many seconds.
@@ -223,8 +210,6 @@ class Settings(BaseSettings):
     auto_tailor_interval_minutes: int = 5
     # AI Optimization Advisor (app.services.ai_advisor): processes queued and scheduled analyses.
     ai_optimization_interval_minutes: int = 5
-    # Imports the auto router's decisions (tier and cause) from LiteLLM's spend logs into Monitoring.
-    litellm_telemetry_interval_minutes: int = 10
     # Judges each model's recent performance and rests the ones past the account's failover thresholds.
     model_health_interval_minutes: int = 2
     # A posting with no real description cannot be ranked honestly: the model would be scoring a job title.

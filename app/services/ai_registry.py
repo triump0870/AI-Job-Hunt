@@ -6,8 +6,8 @@
     test_worker() a worker's fixture task through the real LLM layer, with the draft or the active configuration
 
 Facts come only from what LiteLLM or Ollama report. When neither says, the value stays NULL — unknown — and the UI
-shows "unknown" rather than a guess. Two rules are applied because they are properties of the software, not of a
-model: an `auto_router/…` deployment is the auto router, and Ollama constrains decoding to JSON when asked for
+shows "unknown" rather than a guess. One rule is applied because it is a property of the software, not of a
+model: Ollama constrains decoding to JSON when asked for
 `response_format`, so an Ollama deployment supports structured output.
 """
 from __future__ import annotations
@@ -25,13 +25,11 @@ from app.services import ai_model_config as config
 from app.services import model_market, model_resolution
 from app.services.ai_workers import WORKERS
 from app.services.litellm_client import LiteLLMError, ollama_tags
-from app.services.litellm_config_manager import classify_live, owner_tag
 from app.services.redaction import redact_text
 from app.settings import get_settings
 
 FACTS = ("provider", "underlying_model", "supports_structured_output", "supports_tools", "supports_reasoning",
-         "supports_vision", "context_window", "max_context_window", "max_output_tokens", "embedding_dimensions",
-         "router_models")
+         "supports_vision", "context_window", "max_context_window", "max_output_tokens", "embedding_dimensions")
 JSON_TYPES = {"string": str, "number": (int, float), "array": list, "object": dict, "boolean": bool}
 
 
@@ -55,19 +53,6 @@ def describe(deployments: list[dict[str, Any]], ollama: dict[str, dict[str, dict
     return out
 
 
-def _router_members(params: dict[str, Any]) -> list[str] | None:
-    """Every model an auto router deployment can send a request to, sorted so a re-sync compares equal.
-
-    That includes an LLM classifier: it reads each request in order to choose a tier, so it counts for where they go.
-    """
-    router = params.get("complexity_router_config") or {}
-    members = {params.get("complexity_router_default_model"), router.get("default_model"),
-               (router.get("classifier_llm_config") or {}).get("model")}
-    for target in (router.get("tiers") or {}).values():
-        members.update(target if isinstance(target, list) else [target])
-    return sorted(str(m) for m in members if m) or None
-
-
 def _describe_one(deployment: dict[str, Any], ollama: dict[str, dict[str, dict[str, Any]]]) -> dict[str, Any]:
     params = deployment.get("litellm_params") or {}
     info = deployment.get("model_info") or {}
@@ -89,8 +74,8 @@ def _describe_one(deployment: dict[str, Any], ollama: dict[str, dict[str, dict[s
         "model_type": None,
     }
     if model.startswith("auto_router/"):
-        facts.update(provider="litellm", model_type="AUTO_ROUTER", supports_structured_output=None,
-                     router_models=_router_members(params))
+        # A router somebody set up in LiteLLM. To this app it is one more model; what answers is up to LiteLLM.
+        facts.update(provider="litellm", supports_structured_output=None)
     elif info.get("mode") == "embedding":
         facts["model_type"] = "EMBEDDING"
     if str(provider or "").startswith("ollama"):
@@ -149,7 +134,6 @@ def discover(db: Session, user_id: int) -> dict[str, Any]:
              if str((d.get("litellm_params") or {}).get("model") or "").startswith("ollama")
              and (d.get("litellm_params") or {}).get("api_base")}
     ollama = {base: ollama_tags(base, user_id=user_id) for base in sorted(bases)}
-    owner = owner_tag(user_id)
     rows = {m.litellm_model_name: m for m in db.scalars(select(AIModel).where(AIModel.user_id == user_id)).all()}
     before = {name: config.model_snapshot(row) for name, row in rows.items()}
     added, missing = [], []
@@ -170,9 +154,6 @@ def discover(db: Session, user_id: int) -> dict[str, Any]:
             setattr(row, key, facts.get(key))
         if facts.get("model_type") and row.source == "DISCOVERED":
             row.model_type = facts["model_type"]
-        live = classify_live(groups.get(name, []), owner)
-        if any(d.managed_elsewhere for d in live):
-            row.managed = False
         row.present_in_litellm = True
         row.last_synced_at = started
         health = _health(latest, groups.get(name, []), name)
@@ -461,7 +442,7 @@ def test_worker(db: Session, user_id: int, worker_type: str, *, use_draft: bool 
         raise config.NotFound(f"Unknown worker {worker_type}")
     config.ensure_seeded(db, user_id)
     active = config.active_version(db, user_id)
-    snapshot = config.draft_snapshot(db, user_id) if use_draft else (active.configuration_snapshot if active else {})
+    snapshot = config.draft_snapshot(db, user_id) if use_draft else config.snapshot_of(active)
     if WORKERS[worker_type].capability == "EMBEDDING":
         model, _assigned, note = model_resolution.resolve_model(snapshot, worker_type)
         if model is None:

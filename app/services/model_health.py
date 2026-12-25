@@ -11,7 +11,7 @@ No model is ever called, and unknown stays healthy: a route with fewer than `min
                       successes restore it, one failure rests it again for twice as long
 
 A 429 that names its provider ("OpenrouterException - …") rests the whole provider, as a route `provider:<name>` for
-every worker: each model the configuration says that provider serves, and each gateway alias (an auto router) seen
+every worker: each model the configuration says that provider serves, and each gateway alias seen
 refusing with that provider's 429 on a request sent without fallbacks. A shared free-model quota (OpenRouter's
 free-models-per-day) rests only the free models. A 429 that names no provider rests that one model, as before.
 
@@ -281,18 +281,17 @@ def _model_entry(user_id: int | None, model: str) -> dict[str, Any]:
         from app.services import model_resolution
 
         snapshot = model_resolution.active_snapshot(user_id)[1]
-        return ((snapshot.get("models") or {}).get(model) or {}) | {
-            "_router": (snapshot.get("routing") or {}).get("auto_router_model_name") == model}
+        return ((snapshot.get("models") or {}).get(model) or {})
     except Exception:  # noqa: BLE001  unknown means no provider is known
         return {}
 
 
 def configured_provider(user_id: int | None, model: str) -> str | None:
-    """The provider the configuration says serves this model, or None for an auto router or an unreported provider.
+    """The provider the configuration says serves this model, or None for an unreported provider.
     Ollama's own models are not rate limited; its hosted (cloud) models are, under "ollama_cloud"."""
     entry = _model_entry(user_id, model)
     provider = str(entry.get("provider") or "").lower()
-    if not provider or provider == "litellm" or entry.get("model_type") == "AUTO_ROUTER" or entry.get("_router"):
+    if not provider or provider == "litellm":
         return None
     provider = provider.removesuffix("_chat")
     if provider == "ollama":
@@ -566,8 +565,7 @@ def _rest_provider(db: Session, user_id: int, model: str, named: str, reason: st
     is the one configured for it, or it is an alias learned (now or before) to be served by it.
 
     An alias is learned only from a request sent without fallbacks: with fallbacks, LiteLLM reports the last
-    provider it tried, which may not be the alias's own. The app's own auto router spans providers and is never
-    learned."""
+    provider it tried, which may not be the alias's own."""
     key = provider_route(named, free=free_only)
     configured = configured_provider(user_id, model)
     trip(db, user_id, key, "", cause="RATE_LIMIT", reason=f"{named} answered 429 for {model}: {reason}",
@@ -576,7 +574,7 @@ def _rest_provider(db: Session, user_id: int, model: str, named: str, reason: st
     stats = dict(row.stats or {})
     stats["free_only"] = free_only  # each route keeps its own kind: the two rests never merge
     members = [m for m in stats.get("members") or [] if isinstance(m, str)]
-    learnable = (configured is None and not fallbacks_sent and not _model_entry(user_id, model).get("_router"))
+    learnable = configured is None and not fallbacks_sent
     if learnable and model not in members:
         members = [*members, model][-MAX_MEMBERS:]
     stats["members"] = members

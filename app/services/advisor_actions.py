@@ -498,7 +498,7 @@ def _workers(db: Session, user_id: int) -> tuple[dict[str, dict[str, Any]], bool
     active = ai_model_config.active_version(db, user_id)
     if active is None:
         return draft.get("workers") or {}, False, "Apply your AI Models configuration once before using one-click changes."
-    pending = ai_model_config.diff(dict(active.configuration_snapshot or {}), draft)
+    pending = ai_model_config.diff(ai_model_config.snapshot_of(active), draft)
     blocked = ("AI Models has unapplied edits. Apply or discard them first, so a one-click change never ships them "
                "by accident.") if pending else None
     return draft.get("workers") or {}, bool(pending), blocked

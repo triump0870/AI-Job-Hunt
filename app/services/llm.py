@@ -737,14 +737,13 @@ class LLMClient:
         attempt.model_group = facts.get("model_group")
         if facts.get("attempted_fallbacks") is not None:
             attempt.fallback_used = facts["attempted_fallbacks"] > 0
-        attempt.routing_tier = model_resolution.routing_tier(resolved, model, attempt.model_group, attempt.model)
         attempt.usage = _dict_usage(chat.body.get("usage") if isinstance(chat.body, dict) else None,
                                     facts.get("response_cost"))
         data = _extract_json(attempt.response_text)
         attempt.confidence = model_resolution.confidence_of(data)
         routing = {"worker_type": resolved.worker_type, "mode": resolved.mode, "configured": resolved.configured,
                    "requested_model": model, "model_group": attempt.model_group, "underlying_model": attempt.model,
-                   "routing_tier": attempt.routing_tier, "fallback_used": attempt.fallback_used,
+                   "fallback_used": attempt.fallback_used,
                    "escalated": escalation is not None, "escalation_reason": escalation,
                    "litellm_call_id": attempt.litellm_call_id, "latency_ms": chat.latency_ms,
                    "config_version": resolved.config_version, "params_withheld": withheld}

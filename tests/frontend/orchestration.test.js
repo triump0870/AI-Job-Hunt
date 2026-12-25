@@ -22,7 +22,7 @@ const llm = (extra = {}) => ({ requests: 328, succeeded: 324, failed: 4, success
   escalations: 0, escalation_rate: 0, avg_context_utilization_percent: 40, requests_without_usage: 0, low_sample: false, ...extra });
 const assignment = { worker_type: 'RANKER', label: 'Ranker', has_prompt: true, mode: 'TIER', configured: 'PRIMARY_REASONING',
   resolved_model: 'ollama/gpt-oss:20b', fallback_model: 'qwen-32b', escalation: null, enabled: true, config_version: 17,
-  note: null, router: null };
+  note: null };
 const graph = () => ({
   generated_at: '2026-10-04T10:00:00', scope: { range: '7d', all_accounts: false },
   gateway: { mode: 'litellm', provider: 'litellm', config_version: 17 },
@@ -42,7 +42,7 @@ const graph = () => ({
     discovery: { status: 'HEALTHY', status_reasons: [], live: {}, assignments: [], llm: null, external: { requests: 40, success_rate: 1, p95_latency_ms: 900 }, tasks: null, recommendations: 0 },
     domain_filter: { status: 'NO_DATA', status_reasons: ['Nothing recorded in this range'], live: {}, assignments: [], llm: null, tasks: null, recommendations: 0 },
     ranker: { status: 'HEALTHY', status_reasons: [], live: { running: 0 }, assignments: [assignment], llm: llm(), observed_models: ['ollama/gpt-oss:20b'], tasks: { tasks: 300, completed: 296, failed: 4, median_run_seconds: 9 }, recommendations: 2 },
-    tailor: { status: 'ERROR', status_reasons: ['The last 3 model calls in the past 24h failed'], live: {}, assignments: [{ ...assignment, worker_type: 'TAILOR', label: 'Tailor', mode: 'AUTO_ROUTER', resolved_model: 'jobhunt-auto', router: { active: true, model: 'jobhunt-auto', classifier: 'HEURISTIC', tiers: { SIMPLE: 'llama3.2:3b', COMPLEX: 'gpt-oss:20b' } } }], llm: llm({ requests: 3, failed: 3, success_rate: 0 }), recommendations: 0 },
+    tailor: { status: 'ERROR', status_reasons: ['The last 3 model calls in the past 24h failed'], live: {}, assignments: [{ ...assignment, worker_type: 'TAILOR', label: 'Tailor', mode: 'TIER', configured: 'DEEP_REVIEW' }], llm: llm({ requests: 3, failed: 3, success_rate: 0 }), recommendations: 0 },
     approval: { status: 'HEALTHY', status_reasons: [], live: { waiting: 3 }, assignments: [], llm: null, recommendations: 0 },
     archived: { status: 'HEALTHY', status_reasons: [], live: {}, assignments: [], llm: null, recommendations: 0 },
   },
@@ -176,7 +176,7 @@ describe('AI Orchestration workspace', () => {
     const tailor = view().querySelector('[data-id="tailor"].orch-node');
     expect(tailor.classList.contains('status-ERROR')).toBe(true);
     expect(tailor.textContent).toContain('Error');  // never colour alone
-    expect(tailor.textContent).toContain('Auto router');
+    expect(tailor.textContent).toContain('DEEP_REVIEW');
     expect(view().querySelector('[data-id="domain_filter"].orch-node').textContent).toContain('Deterministic');
     expect(view().querySelector('[data-id="approval"].orch-node').textContent).toContain('3 waiting');
     expect(view().querySelectorAll('.orch-edge').length).toBe(5);

@@ -13,12 +13,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.auth import CurrentUser, current_user, get_user_db
+from app.auth import get_user_db
 from app.security import SecretsUnavailable
 from app.services import ai_model_config as config
 from app.services import ai_registry, model_market
 from app.services.external_api import RateLimitedCooldown
-from app.services.litellm_client import ollama_tags
 from app.services.user_settings import lock_settings_row, settings_for
 from app.settings import get_settings
 from app.tenancy import require_user_id
@@ -33,7 +32,6 @@ class Revisioned(BaseModel):
 class ConnectionIn(BaseModel):
     base_url: str | None = None
     api_key: str | None = Field(default=None, description="Write-only. Omitted = unchanged, empty = removed")
-    sync_mode: str | None = None
 
 
 class GatewayIn(BaseModel):
@@ -59,33 +57,10 @@ class WorkerIn(Revisioned):
     escalation: dict[str, Any] | None = None
 
 
-class RoutingIn(Revisioned):
-    auto_router_enabled: bool | None = None
-    auto_router_model_name: str | None = None
-    manage_auto_router: bool | None = None
-    classifier: str | None = None
-    classifier_model: str | None = None
-    classifier_plugin: str | None = None
-    tier_models: dict[str, str | None] | None = None
-    default_model: str | None = None
-    send_metadata: bool | None = None
-
-
 class TierIn(Revisioned):
     litellm_model_name: str | None = None
     description: str | None = None
     enabled: bool | None = None
-
-
-class ManagedModelIn(Revisioned):
-    litellm_model_name: str
-    display_name: str | None = None
-    model_type: str | None = None
-    ollama_model: str | None = None
-    api_base: str | None = None
-    num_ctx: int | None = None
-    keep_alive: str | None = None
-    deployment_params: dict[str, Any] | None = None
 
 
 class ModelIn(Revisioned):
@@ -93,9 +68,6 @@ class ModelIn(Revisioned):
     enabled: bool | None = None
     model_type: str | None = None
     overrides: dict[str, Any] | None = None
-    num_ctx: int | None = None
-    keep_alive: str | None = None
-    deployment_params: dict[str, Any] | None = None
     fallback_models: list[str] | None = None
     rest_seconds: int | None = None
 
@@ -149,8 +121,7 @@ def ai_insights(db: Session = Depends(get_user_db)):
 @router.put("/connection")
 def connection_put(payload: ConnectionIn, db: Session = Depends(get_user_db)):
     user_id = require_user_id(db)
-    conn = _call(config.update_connection, db, user_id, base=payload.base_url, key=payload.api_key,
-                 mode=payload.sync_mode)
+    conn = _call(config.update_connection, db, user_id, base=payload.base_url, key=payload.api_key)
     return config.connection_public(db, conn)
 
 
@@ -227,30 +198,9 @@ def models_sync_openrouter(payload: OpenRouterSyncIn, db: Session = Depends(get_
     return _call(ai_registry.discover_openrouter, db, require_user_id(db), payload.ids)
 
 
-@router.get("/ollama")
-def ollama_models(user: CurrentUser = Depends(current_user)):
-    """Models on the server's own Ollama (OLLAMA_BASE_URL), for the add-a-local-model form."""
-    base = get_settings().ollama_base_url
-    tags = ollama_tags(base, user_id=user.id)
-    return {"api_base": base, "models": [{"name": name, **facts} for name, facts in sorted(tags.items())],
-            "reachable": bool(tags)}
-
-
-@router.post("/models", status_code=201)
-def models_add(payload: ManagedModelIn, db: Session = Depends(get_user_db)):
-    data = payload.model_dump(exclude_unset=True)
-    data.pop("revision", None)
-    return _call(config.add_managed_model, db, require_user_id(db), data, payload.revision)
-
-
 @router.put("/models/{name:path}")
 def models_update(name: str, payload: ModelIn, db: Session = Depends(get_user_db)):
     return _call(config.update_model, db, require_user_id(db), name, _set(payload), payload.revision)
-
-
-@router.delete("/models/{name:path}")
-def models_unmanage(name: str, revision: int | None = None, db: Session = Depends(get_user_db)):
-    return _call(config.remove_managed_model, db, require_user_id(db), name, revision)
 
 
 @router.post("/models/{name:path}/remove")
@@ -269,7 +219,7 @@ def models_test(name: str, db: Session = Depends(get_user_db)):
     return _call(ai_registry.test_model, db, require_user_id(db), name)
 
 
-# ───────────── workers, tiers, routing ─────────────
+# ───────────── workers, tiers ─────────────
 
 @router.get("/workers")
 def workers_list(db: Session = Depends(get_user_db)):
@@ -303,17 +253,7 @@ def tiers_delete(name: str, revision: int | None = None, db: Session = Depends(g
     return _call(config.delete_tier, db, require_user_id(db), name.upper(), revision)
 
 
-@router.get("/routing")
-def routing_get(db: Session = Depends(get_user_db)):
-    return {"routing": _call(config.overview, db, require_user_id(db))["routing"]}
-
-
-@router.put("/routing")
-def routing_put(payload: RoutingIn, db: Session = Depends(get_user_db)):
-    return _call(config.update_routing, db, require_user_id(db), _set(payload), payload.revision)
-
-
-# ───────────── preview, apply, verify, history ─────────────
+# ───────────── preview, apply, history ─────────────
 
 @router.post("/preview")
 def preview(db: Session = Depends(get_user_db)):
@@ -330,19 +270,6 @@ def apply(payload: ApplyIn, db: Session = Depends(get_user_db)):
 def discard(db: Session = Depends(get_user_db)):
     """Put the draft back to the active version (the screen calls it when an immediate save could not be applied)."""
     return _call(config.discard_draft, db, require_user_id(db))
-
-
-@router.post("/verify")
-def verify(db: Session = Depends(get_user_db)):
-    return _call(config.verify, db, require_user_id(db))
-
-
-@router.get("/runtime")
-def runtime(db: Session = Depends(get_user_db)):
-    """Desired against active against what LiteLLM serves right now (one read-only LiteLLM call)."""
-    user_id = require_user_id(db)
-    live = config.load_live(db, user_id)
-    return {**_call(config.runtime_view, db, user_id, live), "live_error": live.error}
 
 
 @router.get("/versions")
