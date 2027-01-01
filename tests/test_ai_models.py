@@ -23,6 +23,12 @@ from app.settings import get_settings
 from tests.litellm_fake import MASTER_KEY, Account, deployment, embedding_deployment
 
 
+def audit_entries(account):
+    with SessionLocal() as db:
+        return [{"action": r.action, "result": r.result} for r in db.scalars(select(AIConfigAuditEntry).where(
+            AIConfigAuditEntry.user_id == account.user_id)).all()]
+
+
 def snapshot(**workers):
     return {"models": {"fast": {"enabled": True}, "mid": {"enabled": True}, "deep": {"enabled": True},
                        "off": {"enabled": False}},
@@ -70,7 +76,7 @@ def test_a_router_set_up_in_litellm_is_one_more_model(account, litellm):
     litellm.deployments.append(deployment("My router", "auto_router/complexity_router", complexity_router_config={
         "tiers": {"SIMPLE": ["tier-1-fast"]}}))
     account.call("POST", "/models/sync")
-    model = {m["name"]: m for m in account.get("/models")["models"]}["My router"]
+    model = {m["name"]: m for m in account.get("")["models"]}["My router"]
     assert model["hosting"] is None and model["model_type"] == "CUSTOM"
     account.worker("RANKER", model_mode="FIXED", primary_model="My router")
     assert account.apply()["status"] == "APPLIED"
@@ -126,7 +132,7 @@ def test_the_litellm_key_is_encrypted_and_never_returned(account):
 def test_discovery_records_reported_facts_and_leaves_the_rest_unknown(account):
     out = account.call("POST", "/models/sync")
     assert out["models"] == 4 and set(out["added"]) == {"cloud-mini"}  # the tiers were seeded from .env
-    models = {m["name"]: m for m in account.get("/models")["models"]}
+    models = {m["name"]: m for m in account.get("")["models"]}
     fast = models["tier-1-fast"]
     assert (fast["provider"], fast["underlying_model"]) == ("ollama_chat", "llama3.2:3b")
     assert fast["context_window"] == 8192 and fast["max_context_window"] == 131072  # num_ctx vs Ollama's maximum
@@ -145,7 +151,7 @@ def test_a_model_that_leaves_litellm_is_marked_not_present(account, litellm):
     litellm.deployments = [d for d in litellm.deployments if d["model_name"] != "cloud-mini"]
     out = account.call("POST", "/models/sync")
     assert out["missing"] == ["cloud-mini"]
-    assert {m["name"]: m for m in account.get("/models")["models"]}["cloud-mini"]["present_in_litellm"] is False
+    assert {m["name"]: m for m in account.get("")["models"]}["cloud-mini"]["present_in_litellm"] is False
 
 
 # ───────────── seeding from existing settings ─────────────
@@ -181,7 +187,11 @@ def test_seeding_in_direct_mode_keeps_the_existing_stage_models_working(anonymou
                                                  "password": "a password for tests",
                                                  "confirm_password": "a password for tests"}).json()["user"]
     workers = {w["worker_type"]: w["config"] for w in client.get("/api/settings/ai").json()["workers"]}
-    assert workers["RANKER"]["mode"] == "TIER"  # an OpenRouter model name is not a LiteLLM alias
+    assert workers["RANKER"]["primary_model"] == "openrouter/vendor/rank:free"  # in the OpenRouter setup only
+    assert workers["TAILOR"]["primary_model"] is None  # it follows the default model
+    with SessionLocal() as db:
+        lite = config.draft_snapshot(db, user["id"], "litellm")
+        assert lite["workers"]["RANKER"]["mode"] == "TIER" and "openrouter/vendor/rank:free" not in lite["models"]
     from app.services.llm import LLMClient
 
     with SessionLocal() as db:
@@ -238,7 +248,7 @@ def test_apply_creates_a_version_audit_entry_and_takes_effect(account, litellm):
     assert versions[0]["changed_by"] == account.email and versions[0]["source"] == "USER"
     assert "Reviewer · effective model: tier-3-review → tier-2-reasoning" in versions[0]["summary"]
     assert model_resolution.get(account.user_id, "REVIEWER").model == "tier-2-reasoning"
-    actions = [(a["action"], a["result"]) for a in account.get("/audit")["entries"]]
+    actions = [(a["action"], a["result"]) for a in audit_entries(account)]
     assert ("APPLY", "SUCCEEDED") in actions
     assert account.apply()["status"] == "UNCHANGED"
 
@@ -264,7 +274,7 @@ def test_invalid_configurations_are_rejected_before_anything_changes(account, ch
     rejected = account.apply(expect=422)
     assert rejected["detail"]["validation"]["errors"]
     assert account.get("")["active_version"] == 2
-    assert ("APPLY", "REJECTED") in [(a["action"], a["result"]) for a in account.get("/audit")["entries"]]
+    assert ("APPLY", "REJECTED") in [(a["action"], a["result"]) for a in audit_entries(account)]
 
 
 def test_a_prompt_token_budget_is_versioned_and_resolved(account):
@@ -401,7 +411,7 @@ def test_rollback_applies_an_old_snapshot_as_a_new_version(account):
     assert v5["snapshot"]["workers"] == v2["snapshot"]["workers"] and v5["restored_from_version"] == 2
     assert account.get(f"/versions/{versions[3]['id']}")["snapshot"]["workers"]["REVIEWER"]["mode"] == "FIXED"
     assert model_resolution.get(account.user_id, "REVIEWER").model == "tier-3-review"
-    assert ("ROLLBACK", "SUCCEEDED") in [(a["action"], a["result"]) for a in account.get("/audit")["entries"]]
+    assert ("ROLLBACK", "SUCCEEDED") in [(a["action"], a["result"]) for a in audit_entries(account)]
 
 
 def test_a_rollback_that_cannot_apply_keeps_the_draft(account):

@@ -209,14 +209,13 @@ def _quality_available() -> bool:
     return bool(get_settings().artificial_analysis_api_key)
 
 
-def openrouter_candidates(db: Session, user_id: int, criteria: model_market.PickCriteria, *,
-                          refresh: bool = False) -> dict[str, Any]:
+def openrouter_candidates(db: Session, user_id: int, criteria: model_market.PickCriteria) -> dict[str, Any]:
     """The top `limit` OpenRouter models for the criteria, for the person to choose from. Adds nothing."""
     if criteria.rank not in OPENROUTER_RANKS:
         raise config.AIConfigError(f"Rank by one of: {', '.join(OPENROUTER_RANKS)}")
     if criteria.rank == "quality" and not _quality_available():
         raise config.AIConfigError("Ranking by quality needs ARTIFICIAL_ANALYSIS_API_KEY on the server")
-    rows = _openrouter_rows(user_id, refresh=refresh)
+    rows = _openrouter_rows(user_id)
     if criteria.rank == "quality":
         state = model_market.load(user_id, ["artificial_analysis"])["artificial_analysis"]
         model_market.attach_benchmarks(rows, model_market.parse_artificial_analysis(state.data)
@@ -468,14 +467,18 @@ def test_worker(db: Session, user_id: int, worker_type: str, *, use_draft: bool 
         return {"worker_type": worker_type, "configuration": "draft" if use_draft else "active", **out}
     resolved = model_resolution.resolve(snapshot, worker_type, None if use_draft else active.version_number)
     prompt, expected = build_worker_test_prompt(worker_type)
-    # On the direct OpenRouter route a worker assigned a model synced from OpenRouter is tested the way it runs:
-    # straight to OpenRouter. Anything else is tested through the gateway, as before.
-    direct = model_resolution.direct_route_for(snapshot, resolved) if _direct_openrouter(db, user_id) else None
-    client = (LLMClient.for_user(db, user_id) if direct is not None else
-              LLMClient.for_catalog(db, user_id))
+    # Tested the way it runs: on the OpenRouter route straight to OpenRouter, otherwise through the gateway.
+    direct, client = None, LLMClient.for_catalog(db, user_id)
+    if snapshot.get("route") == model_resolution.OPENROUTER:
+        client = LLMClient.for_user(db, user_id)
+        try:
+            direct = model_resolution.direct_route_for(snapshot, resolved, client.default_model)
+        except model_resolution.WrongRoute as exc:
+            return {"worker_type": worker_type, "configuration": "draft" if use_draft else "active",
+                    "model": resolved.model, "success": False, "error": str(exc)}
     db.commit()  # no transaction across the model call; its telemetry is written from another session
     out: dict[str, Any] = {"worker_type": worker_type, "configuration": "draft" if use_draft else "active",
-                           "model": resolved.model, "assignment": resolved.configured, "note": resolved.note,
+                           "model": resolved.model or (direct.model if direct else None), "assignment": resolved.configured, "note": resolved.note,
                            "success": False, "schema_ok": None, "error": None}
     clock = time.monotonic()
     try:

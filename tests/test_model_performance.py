@@ -15,7 +15,12 @@ from app.models import LLMRequestLog
 from app.services import model_performance as mp
 from tests.conftest import make_user
 from tests.litellm_fake import account, litellm  # noqa: F401  fixtures
-from tests.test_litellm_gateway import gateway, logs, ranking_prompt, run  # noqa: F401  fixtures and helpers
+from tests.test_litellm_gateway import (  # noqa: F401  fixtures and helpers
+    gateway,
+    logs,
+    ranking_prompt,
+    run,
+)
 
 
 def utcnow():
@@ -156,18 +161,6 @@ def test_api_groups_filters_and_isolates_accounts(user_id, signed_in):
     assert client.get("/api/monitoring/performance?group_by=day").json()["groups"][0]["requests"] == 2
     assert client.get("/api/monitoring/performance?group_by=bogus").status_code == 422
     assert "SECRET" not in str(out)
-
-
-def test_orchestration_node_shows_model_health_and_detail(user_id, signed_in):
-    seed(user_id, [row(user_id) for _ in range(3)] + [row(user_id, status="FAILED", error_type="TIMEOUT")])
-    client = signed_in(user_id)
-    node = client.get("/api/orchestration/graph").json()["nodes"]["ranker"]
-    health = node["model_health"][0]
-    assert health["model"] == "qwen-32b" and health["requests"] == 4 and health["success_rate"] == 0.75
-    assert health["p95_latency_ms"] == 2000 and health["cost"] == pytest.approx(0.04)
-    detail = client.get("/api/orchestration/nodes/ranker").json()["performance"]
-    assert detail["models"]["groups"][0]["key"] == "qwen-32b" and detail["series"] and detail["config_versions"]
-    assert client.get("/api/orchestration/nodes/discovery").json()["performance"] is None
 
 
 def test_telemetry_failure_in_the_new_fields_never_breaks_the_worker(gateway, litellm):  # noqa: F811

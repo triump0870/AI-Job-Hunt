@@ -215,7 +215,7 @@ function readHash() {
   if (screen === 'settings' && sub === 'ai') { S.screen = 'orchestration'; orchState().workspace = 'models'; return; }
   // Workflow & cadence moved to Running workers → Settings (approvals, tailoring, cadence); old links land there.
   if (screen === 'settings' && sub === 'workflow') { S.screen = 'workers'; wkState().tab = 'settings'; return; }
-  if (screen === 'orchestration') orchState().workspace = ['models', 'langgraph'].includes(sub) ? sub : 'pipeline';
+  if (screen === 'orchestration') orchState().workspace = sub === 'models' ? sub : 'pipeline';
   if (SCREENS.includes(screen)) S.screen = screen;
   if (screen === 'workers' && WK_TABS.some(([id]) => id === sub)) wkState().tab = sub;
   if (screen === 'settings') S.settingsSection = settingsSection(sub);
@@ -463,7 +463,7 @@ function screenMeta() {
     approvals: ['Approvals', approvalsSummary()],
     tracker: ['Tracker', D.tracker ? `${D.tracker.stats.live} live applications · ${D.tracker.stats.due} follow-ups due` : 'Every submitted application'],
     workers: ['Running workers', 'Background work for your account: JD parsing, JD recovery, ranking and tailoring · kill a stuck task or run one now'],
-    orchestration: ['AI Orchestration', 'Live system topology, models and packet execution · what is running, where each job is and which model handles it'],
+    orchestration: ['AI Orchestration', 'What is moving, what needs you, and which model does the work'],
     monitoring: ['Monitoring', 'Every LLM request: tokens, context, latency, cost and failures · recommendations never change anything automatically'],
     knowledge: ['Knowledge bank', 'Answer once, reuse in every ATS form'],
     outreach: ['Recruiter outreach', 'Claude works LinkedIn; Job Hunt OS keeps the list, the limits and your approvals'],
@@ -488,7 +488,7 @@ function renderTop() {
 function gatewaySegment(g) {
   const option = (on, name, ready, why) => `<button type="button" class="${on ? 'on' : ''}" data-act="${on ? '' : 'set-gateway'}" data-on="${name === 'litellm' ? '1' : ''}"
     ${!on && (!ready || isBusy('gateway')) ? `disabled title="${attr(ready ? 'Switching…' : why)}"` : ''} aria-pressed="${on}">${esc(name === 'litellm' ? 'LiteLLM gateway' : `${g.direct_label} (direct)`)}</button>`;
-  return `<div class="seg" role="group" aria-label="AI gateway">${option(g.gateway_enabled, 'litellm', g.litellm_ready, 'Save a LiteLLM base URL in AI Orchestration → Models first')}${option(!g.gateway_enabled, g.direct_provider, g.direct_ready, `Save a ${g.direct_label} API key in Settings → API keys first`)}</div>`;
+  return `<div class="seg" role="group" aria-label="AI gateway">${option(g.gateway_enabled, 'litellm', g.litellm_ready, 'Save a LiteLLM base URL in AI Orchestration → Models & routing → Settings first')}${option(!g.gateway_enabled, g.direct_provider, g.direct_ready, `Save a ${g.direct_label} API key in Settings → API keys first`)}</div>`;
 }
 function gatewayNow(g) {
   return g.gateway_enabled
@@ -496,9 +496,9 @@ function gatewayNow(g) {
     : `Every AI worker calls ${g.direct_label} directly${g.direct_model ? `, default model ${g.direct_model}` : ''}.`;
 }
 function gatewayMissing(g) {
-  const missing = !g.litellm_ready ? 'LiteLLM needs a base URL first (AI Orchestration → Models → LiteLLM connection).'
+  const missing = !g.litellm_ready ? 'LiteLLM needs a base URL first (AI Orchestration → Models & routing → Settings).'
     : !g.direct_ready ? `${g.direct_label} needs an API key first (Settings → API keys).` : '';
-  return missing ? `<div class="xs muted mt8">${esc(missing)} <a href="${!g.litellm_ready ? '#orchestration/models' : '#settings/api-keys'}">${!g.litellm_ready ? 'Open Models' : 'Open settings'}</a></div>` : '';
+  return missing ? `<div class="xs muted mt8">${esc(missing)} <a href="${!g.litellm_ready ? '#orchestration/models' : '#settings/api-keys'}">${!g.litellm_ready ? 'Open Models & routing' : 'Open settings'}</a></div>` : '';
 }
 function renderGatewaySwitch() {
   const g = D.gateway; if (!g) return '';
@@ -3084,10 +3084,11 @@ const A = {
     // The route takes effect on every worker's next request; there is no draft to review, so ask first.
     const g = D.gateway || (typeof AIM !== 'undefined' && AIM.data?.gateway) || {};
     const target = el.dataset.on ? 'the LiteLLM gateway' : `${g.direct_label || 'the direct provider'} directly`;
-    if (!confirm(`Switch every AI worker to ${target}? It takes effect on their next request. You can switch back here at any time.`)) return;
+    if (!confirm(`Switch every AI worker to ${target}? It takes effect on their next request. Each route has its own models and backups, and yours here are kept for when you switch back.`)) return;
     return busy('gateway', async () => {
     D.gateway = await api('/api/settings/ai/gateway', { method: 'PUT', body: { enabled: !!el.dataset.on } });
     api('/api/workspace/summary').then(sum => { D.summary = sum; render(); }).catch(() => {});
+    if (typeof aimRouteChanged === 'function') aimRouteChanged();
     if (S.screen === 'orchestration' && typeof aimLoad === 'function') await aimLoad();  // AI Orchestration → Models shows it too
     return D.gateway;
   }, g => g.gateway_enabled ? 'Workers now use the LiteLLM gateway' : `Workers now call ${g.direct_label} directly`);
@@ -4168,7 +4169,7 @@ document.addEventListener('drop', e => { const col = e.target.closest?.('[data-d
 window.addEventListener('hashchange', () => {
   const [screen, section] = hashParts().path.split('/');
   if (!settingsCanLeave(screen, settingsSection(section))) { setHash(); return; }
-  const shown = () => S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab + (typeof outreachState === 'function' ? outreachState().tab : '');
+  const shown = () => S.screen + S.discMode + S.todayVariant + S.settingsSection + S.knowledgeSection + wkState().tab + orchState().workspace + (typeof outreachState === 'function' ? outreachState().tab : '');
   const before = shown();
   readHash(); setHash();
   if (S.jobFromHash) openJob(S.jobFromHash);

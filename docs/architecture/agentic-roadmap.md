@@ -39,7 +39,7 @@ The main branch already includes these capabilities, according to repository cod
 | Email/tracker | Existing read-only Gmail Application Inbox and tracker stage policy | **Reuse**; not an email-sending agent |
 | LLM gateway | app/services/llm/, model_resolution, ai_workers, AIConfigVersion, LiteLLM | **Retain** as one authorized model route |
 | Telemetry | LLMRequestLog, ExternalAPIRequestLog, system logs | **Extend/correlate** rather than duplicate |
-| Orchestration UI | app/services/orchestration.py and orchestration_topology.py | **Retain** read-only graph projection, distinguish planned and implemented nodes |
+| Orchestration UI | app/services/orchestration.py and orchestration_topology.py | **Retain** read-only graph projection |
 | Application submission | Approved Apply Kit, existing Claude Desktop/MCP submission-assistance workflow (`app/services/apply_queue.py`, `app/mcp/tools.py`), and manual outcome recording | **Reuse** its readiness, duplicate, blocker, locking and recording safeguards; autonomous browser/API submission is **not yet implemented** |
 
 Read AGENTS.md before implementation. This roadmap does not supersede repository-specific invariants or source code. Re-audit immediately before each phase because the baseline will evolve.
@@ -929,6 +929,8 @@ Allowed status: NOT_STARTED, PLANNING, IN_PROGRESS, IN_REVIEW, MERGED, BLOCKED, 
 ### 2026-10-29 — Phase 7: evaluation, feedback and the correlated journey
 - Branch / PR: `feat/agent-evaluation-feedback` (PR linked in the ledger once opened).
 - Base / merge SHA: base `267554f` (main with #105).
+- Removed on 2026-12-26 when the pipeline screen was trimmed: the application journey, planned stages, model history,
+  and the LangGraph view. The graph and the per-job trace stay.
 - What shipped:
   - **The application journey** (`app/services/journey.py`, `GET /api/orchestration/jobs/{id}/journey`): discovery →
     description → retrieval → model → packet → execution → confirmation → Gmail outcome, from stored facts, safe ids

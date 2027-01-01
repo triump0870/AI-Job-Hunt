@@ -60,23 +60,6 @@ def report(owner, **ranker):
         return worker_insights.report(db, owner, snapshot(**ranker))
 
 
-def test_context_is_the_average_the_workers_answered_requests_sent(owner):
-    log(owner, "Groq", 3, tokens_in=10000)
-    log(owner, "Groq", 1, tokens_in=30000)
-    log(owner, "Groq", 1, tokens_in=None, estimate=5000)  # no provider count: our estimate stands in
-    log(owner, "Groq", 1, status="FAILED", error="TIMEOUT", tokens_in=999999)  # never answered: not counted
-    context = report(owner)["workers"]["RANKER"]["context"]
-    assert context["avg_input_tokens"] == 13000 and context["samples"] == 5
-    assert context["window"] == 131072 and context["utilization_pct"] == 9.9 and context["model"] == "Groq"
-    assert context["near_limit"] is False
-    assert report(owner, context_window=32000)["workers"]["RANKER"]["context"]["near_limit"] is True
-
-
-def test_context_stays_unknown_without_requests_or_a_window(owner):
-    context = report(owner)["workers"]["REVIEWER"]["context"]
-    assert context["avg_input_tokens"] is None and context["utilization_pct"] is None
-
-
 def test_best_ranks_the_workers_own_models_and_needs_enough_requests(owner):
     log(owner, "steady", 30)
     log(owner, "Groq", 20)
@@ -337,7 +320,7 @@ def test_a_tier_workers_model_is_kept_as_the_first_backup(owner):
                                                  "fallback_model": "Groq", "secondary_models": []}
 
 
-def test_the_embedder_gets_context_only(owner):
+def test_the_embedder_gets_no_suggestions(owner):
     log(owner, "vectors", 40, worker="EMBEDDER")
     worker = report(owner)["workers"]["EMBEDDER"]
     assert worker["requests"] == 40 and worker["best"] == [] and worker["suggestions"] == []
@@ -434,7 +417,7 @@ def test_the_api_reports_insights_and_a_switch_applies_as_one_version(account, l
     log(account.user_id, "second", 40, worker="REVIEWER")
     try:
         worker = account.get("/insights")["workers"]["RANKER"]
-        assert worker["context"]["avg_input_tokens"] == 1000 and worker["best"][0]["model"] == "first"
+        assert worker["best"][0]["model"] == "first"
         change = worker["suggestions"][0]["apply"]
         assert change == {"model_mode": "FIXED", "primary_model": "second", "fallback_model": "first",
                           "secondary_models": ["third"]}

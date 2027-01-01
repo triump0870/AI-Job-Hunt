@@ -240,8 +240,8 @@ function renderAISettings() {
     const fallback = provider === 'mock' ? 'Mock (no API calls)' : (provider === 'openrouter' && !String(fv('ai', 'model', base.model)).trim() && ai.env.stage_models[k]) || defaultModel;
     return settingsField('ai', `stage_${k}`, { rank: 'Ranking', tailor: 'Tailoring', review: 'Review', followup: 'Follow-up' }[k], `placeholder="${attr(fallback)}" ${provider === 'mock' ? 'disabled' : ''}`, `Default: ${esc(fallback || 'Not set')}`);
   }).join('');
-  return settingsGroup('Model defaults', 'Leave an override blank to use the server default.', `<div class="settings-grid"><label class="field" for="ai-llm_provider">Provider${selectF('ai', 'llm_provider', base.llm_provider, [['', `Server default (${ai.env.llm_provider})`], ['openrouter', 'OpenRouter'], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['gemini', 'Gemini'], ['mock', 'Mock / testing']], 'data-live="1"')}</label>${settingsField('ai', 'model', 'Default model', `placeholder="${attr(ai.env.models[provider] || '')}" data-live="1"`)}</div><p class="settings-help">${provider === 'mock' ? 'Mock mode makes no provider calls.' : `${esc(provider)}: ${D.settings.configured[provider] ? 'API key saved' : 'API key needed'}.`} <a href="#settings/api-keys">Manage API keys</a></p>`) +
-    settingsDetails('ai-stages', 'Advanced · models per stage', `<div class="settings-grid">${stages}</div>`) +
+  return settingsGroup('Model defaults', provider === 'openrouter' ? 'For workers with no model of their own.' : 'Leave an override blank to use the server default.', `<div class="settings-grid"><label class="field" for="ai-llm_provider">Provider${selectF('ai', 'llm_provider', base.llm_provider, [['', `Server default (${ai.env.llm_provider})`], ['openrouter', 'OpenRouter'], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['gemini', 'Gemini'], ['mock', 'Mock / testing']], 'data-live="1"')}</label>${settingsField('ai', 'model', 'Default model', `placeholder="${attr(ai.env.models[provider] || '')}" data-live="1"`)}</div><p class="settings-help">${provider === 'mock' ? 'Mock mode makes no provider calls.' : `${esc(provider)}: ${D.settings.configured[provider] ? 'API key saved' : 'API key needed'}.`} <a href="#settings/api-keys">Manage API keys</a></p>`) +
+    (provider === 'openrouter' ? '' : settingsDetails('ai-stages', 'Advanced · models per stage', `<div class="settings-grid">${stages}</div>`)) +  // OpenRouter: a model per worker, in Workers
     settingsGroup('Cost control', 'The free-only guard applies to OpenRouter.', `<label class="field" for="ai-require_free">Free-only guard${selectF('ai', 'require_free', base.require_free, [['', `Server default (${ai.env.require_free ? 'on' : 'off'})`], ['true', 'On — free models only'], ['false', 'Off — allow paid models']])}</label>`) + settingsFooter('ai');
 }
 // The first few waits, worked out from what is in the form rather than from what was last saved, so the
@@ -514,7 +514,11 @@ async function settingsSave(form) {
       // Saved text is a new resume version. It is used only once you make it active: the selection never moves by itself.
       if (created) { saved = active ? `Saved as resume v${version} and set as active` : `Saved as resume v${version}. It is not used until you make it active`; RD.viewId = created; }
     }
-    if (form === 'ai') D.settings = await api('/api/settings', { method: 'PATCH', body: settingsPayload(form) });
+    if (form === 'ai') {
+      const provider = 'llm_provider' in settingsChanges(form);
+      D.settings = await api('/api/settings', { method: 'PATCH', body: settingsPayload(form) });
+      if (provider && typeof aimRouteChanged === 'function') aimRouteChanged();  // another provider, another setup
+    }
     if (form === 'keys') {
       const value = String(S.forms.keys?.[editingKey] || '').trim();
       if (!value) throw new Error('Enter a key before saving.');

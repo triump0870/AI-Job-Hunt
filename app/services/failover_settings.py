@@ -1,4 +1,4 @@
-"""An account's own failover thresholds (AI Orchestration → Tiers & routing → Failover).
+"""An account's own failover settings (AI Orchestration → Models & routing → Reliability).
 
 Stored in AppSetting.preferences["failover"]. A value the account never set follows the default below, so nothing
 changes for an account that never opens the screen. Failover is on by default but only acts on a worker that has a
@@ -16,59 +16,39 @@ from sqlalchemy.orm import Session
 
 from app.models import AppSetting
 
-ALGORITHMS = {
-    "PRIORITY": "Configured order: the first healthy model in the chain",
-    "LATENCY": "Fastest: the healthy model with the lowest recent p95 latency",
-    "LEAST_ERRORS": "Most reliable: the healthy model with the lowest recent failure rate",
-    "WEIGHTED": "Balanced: the best blend of reliability, speed and schema quality",
-}
-
 
 @dataclass(frozen=True)
 class Field:
     name: str
     label: str
     help: str
-    kind: str  # "bool", "int" or "choice"
+    kind: str  # "bool" or "int"
     default: Any
     low: int = 0
     high: int = 0
 
 
 FIELDS: tuple[Field, ...] = (
-    Field("enabled", "Automatic failover", "Off: models are never switched automatically.", "bool", True),
-    Field("algorithm", "Routing algorithm", "How the next model is chosen when the primary is unhealthy.", "choice",
-          "PRIORITY"),
-    Field("window_minutes", "Look-back window (minutes)", "Recent requests older than this are ignored.", "int", 60, 5,
-          1440),
-    Field("min_samples", "Minimum requests", "Below this many requests a route is never judged: unknown stays healthy.",
-          "int", 5, 1, 1000),
-    Field("max_failure_pct", "Failure rate limit (%)", "Switch away when more than this share of requests fail.", "int",
-          50, 1, 100),
-    Field("max_rate_limits", "Rate limits in the window", "Switch away after this many 429s in the window.", "int", 3,
-          1, 100),
-    Field("consecutive_failures", "Failures in a row", "Switch away immediately after this many failures in a row.",
-          "int", 4, 1, 50),
-    Field("max_schema_failure_pct", "Invalid output limit (%)",
-          "Switch away when more than this share of answers fail their output contract.", "int", 60, 1, 100),
-    Field("max_p95_ms", "Slowest acceptable p95 (ms, 0 = off)", "Switch away when the 95th percentile latency is higher.",
-          "int", 0, 0, 3_600_000),
-    Field("degradation_pct", "Slower than its own history (%, 0 = off)",
-          "Switch away when p95 latency exceeds the route's own 7-day median by this much.", "int", 0, 0, 10_000),
-    Field("rate_limit_rest_minutes", "Rest after a rate limit (minutes, 0 = cooldown)",
-          "A model that answers 429 is not used for this long, the same every time; 0 rests it for the cooldown below. "
-          "A model's own rest time (its Fallbacks) wins.", "int", 0, 0, 1440),
-    Field("usage_limit_rest_minutes", "Rest after a usage limit (minutes, 0 = as above)",
-          "A model whose provider says its usage allowance is used up (a 5-hour or weekly cap) without saying when it "
-          "resets is not used for this long. A reset time the provider gives always wins.", "int", 300, 0, 10_080),
-    Field("cooldown_seconds", "First cooldown (seconds)", "How long a failed model rests; doubles each time.", "int",
-          60, 5, 3600),
-    Field("max_cooldown_seconds", "Longest cooldown (seconds)", "The doubling stops here.", "int", 900, 5, 86_400),
-    Field("recovery_successes", "Successes to recover", "Probe requests that must succeed before the primary returns.",
-          "int", 2, 1, 20),
+    Field("enabled", "Automatic failover", "Use a worker's backups when its model is rate limited or failing.", "bool",
+          True),
     Field("notify", "Notify me when a model switches", "Browser notification (and in-app message) on every switch.",
           "bool", True),
+    Field("rate_limit_rest_minutes", "Rest after a rate limit (minutes)",
+          "A model that answers 429 is not used for this long. 0: one minute, doubling each time. A longer time the "
+          "provider gives wins, and so does a model's own rest time.", "int", 0, 0, 1440),
+    Field("usage_limit_rest_minutes", "Rest after a usage limit (minutes)",
+          "For a used-up allowance (a 5-hour or weekly cap) when the provider does not say when it resets.", "int", 300,
+          0, 10_080),
 )
+# When a model counts as failing, and how it comes back (app.services.model_health). Fixed: the same for everyone.
+TUNING: dict[str, Any] = {
+    "window_minutes": 60,  # older requests are ignored
+    "min_samples": 5,  # below this a route is never judged: unknown stays healthy
+    "max_failure_pct": 50, "max_rate_limits": 3, "max_schema_failure_pct": 60,  # over the window
+    "consecutive_failures": 4,  # failures in a row that rest a model at once
+    "cooldown_seconds": 60, "max_cooldown_seconds": 900,  # the first rest, doubling up to the longest
+    "recovery_successes": 2,  # answers after a rest before the model is trusted again
+}
 BY_NAME = {f.name: f for f in FIELDS}
 DEFAULTS: dict[str, Any] = {f.name: f.default for f in FIELDS}
 
@@ -84,19 +64,16 @@ def _saved(preferences: dict[str, Any] | None) -> dict[str, Any]:
 
 def resolve(stored: dict[str, Any] | None) -> dict[str, Any]:
     stored = stored or {}
-    out: dict[str, Any] = {}
+    out: dict[str, Any] = dict(TUNING)
     for f in FIELDS:
         raw = stored.get(f.name)
         if f.kind == "bool":
             out[f.name] = raw if isinstance(raw, bool) else f.default
-        elif f.kind == "choice":
-            out[f.name] = raw if raw in ALGORITHMS else f.default
         else:
             try:
                 out[f.name] = max(f.low, min(f.high, int(raw))) if raw is not None else f.default
             except (TypeError, ValueError):
                 out[f.name] = f.default
-    out["max_cooldown_seconds"] = max(out["max_cooldown_seconds"], out["cooldown_seconds"])
     return out
 
 
@@ -110,8 +87,8 @@ def for_user(db: Session, user_id: int) -> dict[str, Any]:
 
 
 def describe(db: Session, user_id: int) -> dict[str, Any]:
-    return {"values": for_user(db, user_id),
-            "algorithms": [{"name": k, "label": v} for k, v in ALGORITHMS.items()],
+    values = for_user(db, user_id)
+    return {"values": {f.name: values[f.name] for f in FIELDS},
             "fields": [{"name": f.name, "label": f.label, "help": f.help, "type": f.kind, "min": f.low, "max": f.high,
                         "default": f.default} for f in FIELDS]}
 
@@ -131,10 +108,6 @@ def update(db: Session, user_id: int, changes: dict[str, Any]) -> dict[str, Any]
             if not isinstance(raw, bool):
                 raise FailoverSettingError(f"{f.label}: on or off")
             value: Any = raw
-        elif f.kind == "choice":
-            if raw not in ALGORITHMS:
-                raise FailoverSettingError(f"{f.label}: one of {', '.join(ALGORITHMS)}")
-            value = raw
         else:
             try:
                 value = int(raw)
@@ -145,11 +118,7 @@ def update(db: Session, user_id: int, changes: dict[str, Any]) -> dict[str, Any]
         clean[name] = None if value == f.default else value
     row = lock_settings_row(db, settings_for(db, user_id))
     prefs = dict(row.preferences or {})
-    merged = {**_saved(prefs), **clean}
-    first = merged.get("cooldown_seconds") or DEFAULTS["cooldown_seconds"]
-    longest = merged.get("max_cooldown_seconds") or DEFAULTS["max_cooldown_seconds"]
-    if first > longest:
-        raise FailoverSettingError("First cooldown: it cannot be longer than the longest cooldown")
+    merged = {k: v for k, v in _saved(prefs).items() if k in BY_NAME} | clean
     prefs["failover"] = {k: v for k, v in merged.items() if v is not None}
     row.preferences = prefs
     flag_modified(row, "preferences")

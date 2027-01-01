@@ -2453,7 +2453,7 @@ class AIModel(Base):
     router_models: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     overrides: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # Failover for every worker that uses this model (app.services.failover): the models tried, in order, when it is
-    # rate limited or failing, and how long it rests before it is tried again (NULL = the account's Reliability
+    # rate limited or failing, and how long it rests before it is tried again (NULL = the account's failover
     # setting). Configuration: versioned with the rest.
     fallback_models: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     rest_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -2481,10 +2481,12 @@ class ModelTier(Base):
     """A logical tier (FAST, PRIMARY_REASONING, …) that workers can point at instead of naming a model."""
 
     __tablename__ = "model_tiers"
-    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_model_tiers_user_name"),)
+    __table_args__ = (UniqueConstraint("user_id", "route", "name", name="uq_model_tiers_user_name"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("model_tiers")
+    # The AI route whose setup this belongs to: "litellm" or "openrouter" (model_resolution.ROUTES).
+    route: Mapped[str] = mapped_column(String(20), default="litellm", server_default="litellm")
     name: Mapped[str] = mapped_column(String(60))
     description: Mapped[str] = mapped_column(String(300), default="")
     litellm_model_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -2504,7 +2506,7 @@ class WorkerModelConfig(Base):
 
     __tablename__ = "worker_model_configs"
     __table_args__ = (
-        UniqueConstraint("user_id", "worker_type", name="uq_worker_model_configs_user_worker"),
+        UniqueConstraint("user_id", "route", "worker_type", name="uq_worker_model_configs_user_worker"),
         CheckConstraint(f"model_mode IN ({_values(WORKER_MODEL_MODES)})", name="ck_worker_model_configs_model_mode"),
         CheckConstraint(f"reasoning_effort IN ({_values(REASONING_EFFORTS)})",
                         name="ck_worker_model_configs_reasoning_effort"),
@@ -2512,6 +2514,8 @@ class WorkerModelConfig(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("worker_model_configs")
+    # The AI route whose setup this belongs to: "litellm" or "openrouter" (model_resolution.ROUTES).
+    route: Mapped[str] = mapped_column(String(20), default="litellm", server_default="litellm")
     worker_type: Mapped[str] = mapped_column(String(40))
     model_mode: Mapped[str] = mapped_column(String(20), default="TIER")
     primary_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -2583,6 +2587,8 @@ class AIConfigVersion(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("ai_config_versions")
+    # The AI route whose setup this belongs to: "litellm" or "openrouter" (model_resolution.ROUTES).
+    route: Mapped[str] = mapped_column(String(20), default="litellm", server_default="litellm")
     version_number: Mapped[int] = mapped_column(Integer)
     configuration_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     changed_by: Mapped[str] = mapped_column(String(320), default="")

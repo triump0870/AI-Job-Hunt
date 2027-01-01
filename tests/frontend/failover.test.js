@@ -18,16 +18,14 @@ const flush = () => new Promise(r => setTimeout(r, 0));
 const event = (id, cause = 'RATE_LIMIT', message = `model-${id} is resting`) => ({ id, cause, message, worker_type: null, from_model: 'm', to_model: null });
 const feed = (events, latest = events.at(-1)?.id ?? 0, notify = true) => ({ events, latest_id: latest, notify });
 const settings = () => ({
-  values: { enabled: true, algorithm: 'PRIORITY', max_failure_pct: 50, notify: true },
-  algorithms: [{ name: 'PRIORITY', label: 'Configured order' }, { name: 'LATENCY', label: 'Fastest' }],
+  values: { enabled: true, notify: true, rate_limit_rest_minutes: 0 },
   fields: [
     { name: 'enabled', label: 'Automatic failover', help: 'on/off', type: 'bool', min: 0, max: 0, default: true },
-    { name: 'algorithm', label: 'Routing algorithm', help: 'how', type: 'choice', min: 0, max: 0, default: 'PRIORITY' },
-    { name: 'max_failure_pct', label: 'Failure rate limit (%)', help: 'limit', type: 'int', min: 1, max: 100, default: 50 },
-    { name: 'rate_limit_rest_minutes', label: 'Rest after a rate limit (minutes, 0 = cooldown)', help: 'not used for this long', type: 'int', min: 0, max: 1440, default: 0 },
+    { name: 'notify', label: 'Notify me when a model switches', help: 'on every switch', type: 'bool', min: 0, max: 0, default: true },
+    { name: 'rate_limit_rest_minutes', label: 'Rest after a rate limit (minutes)', help: 'not used for this long', type: 'int', min: 0, max: 1440, default: 0 },
   ],
 });
-const route = (extra = {}) => ({ worker_type: 'RANKER', model: 'big-model', state: 'COOLING', resting: true, half_open: false, score: 40, cooling_until: '2026-10-10T12:00:00Z', reason: '3 rate limits in the last 60 minutes', samples: 10, failure_pct: 60, rate_limits: 3, p95_ms: 1200, ...extra });
+const route = (extra = {}) => ({ worker_type: 'RANKER', model: 'big-model', state: 'COOLING', resting: true, cooling_until: '2026-10-10T12:00:00Z', reason: '3 rate limits in the last 60 minutes', ...extra });
 
 beforeEach(() => {
   document.body.innerHTML = '<script id="boot" type="application/json">{"user":{"email":"a@b.c"}}</script><div id="nav"></div><div id="side-foot"></div><div id="side-meta"></div><div id="brand-sub"></div><div id="top"></div><div id="view"></div><div id="overlays"></div><div id="toast" hidden></div>';
@@ -97,82 +95,48 @@ describe('browser notification when a model switches', () => {
   });
 });
 
-describe('failover settings and route health', () => {
-  it('shows a provider-wide rest as the whole provider with the aliases it covers', () => {
-    ui.FO.settings = settings();
-    ui.FO.routes = { routes: [route({ model: 'provider:openrouter', provider: 'openrouter', free_only: true,
-      members: ['Openrouter B4'], reason: 'openrouter answered 429 for Openrouter B4' })], resting: 1 };
-    document.getElementById('view').innerHTML = ui.foPanel();
-    const text = document.getElementById('view').textContent;
-    expect(text).toContain('openrouter — whole provider (free models)');
-    expect(text).toContain('Includes Openrouter B4');
-    expect(text).not.toContain('provider:openrouter');
-    const reset = document.querySelector('#view [data-act="fo-reset"]');  // put back in service by its route name
-    expect(reset.dataset.model).toBe('provider:openrouter');
+describe('failover in Models & routing → Reliability', () => {
+  const show = (routes = []) => { ui.FO.settings = settings(); ui.FO.routes = { routes }; document.getElementById('view').innerHTML = ui.foPanel(); return document.getElementById('view'); };
+  const sent = () => JSON.parse(fetchMock.mock.calls.findLast(([u, o]) => u === '/api/failover/settings' && o.method === 'PUT')[1].body).values;
+
+  it('lists only models out of service, with why and a way back', () => {
+    const view = show([route(), route({ model: 'provider:openrouter', provider: 'openrouter', worker_type: null, free_only: true, resting: false, members: ['Openrouter B4'], reason: null })]);
+    const [one, whole] = view.querySelectorAll('.fo-route');
+    expect(one.textContent).toContain('big-model'); expect(one.textContent).toContain('3 rate limits in the last 60 minutes');
+    expect(one.textContent).toContain('Back at'); expect(one.textContent).toContain('Rate limited');
+    expect(whole.textContent).toContain('openrouter — whole provider (free models)'); expect(whole.textContent).toContain('Includes Openrouter B4');
+    expect(whole.textContent).toContain('Recovering'); expect(whole.textContent).toContain('all workers');
+    expect(whole.querySelector('[data-act="fo-reset"]').dataset.model).toBe('provider:openrouter');
+    expect(show().querySelector('.fo-route')).toBeNull();
   });
 
-  it('lists resting routes with the reason and offers to put them back in service', async () => {
-    ui.FO.settings = settings(); ui.FO.routes = { routes: [route(), route({ model: 'ok-model', state: 'HEALTHY', resting: false, reason: null })], resting: 1 };
-    document.getElementById('view').innerHTML = ui.foPanel();
-    const html = document.getElementById('view').textContent;
-    expect(html).toContain('Automatic failover');
-    expect(html).toContain('big-model');
-    expect(html).toContain('3 rate limits in the last 60 minutes');
-    expect(html).toContain('Put back in service');
-    expect(document.querySelectorAll('#view [data-act="fo-reset"]')).toHaveLength(1);  // not offered for a healthy route
-    // The rest after a rate limit is a main setting, not hidden among the thresholds.
-    const rest = document.querySelector('#view [data-field="rate_limit_rest_minutes"]');
-    expect(rest).not.toBeNull(); expect(rest.closest('details')).toBeNull();
-  });
-
-  it('counts routes by state and narrows the list to the ones that need attention', () => {
-    ui.FO.settings = settings();
-    ui.FO.routes = { routes: [route({ model: 'ok-model', state: 'HEALTHY', resting: false, reason: null, score: 96 }), route(),
-      route({ model: 'tired-model', state: 'DEGRADED' }), route({ model: 'probe-model', half_open: true })], resting: 3 };
-    const draw = () => { document.getElementById('view').innerHTML = ui.foPanel(); };
-    draw();
-    const stats = Object.fromEntries([...document.querySelectorAll('#view .fo-stat')].map(x => [x.querySelector('small').textContent, x.querySelector('b').textContent]));
-    expect(stats).toEqual({ Failover: 'On', 'In service': '1', 'Rate limited': '1', Resting: '1', Probing: '1' });
-    const names = () => [...document.querySelectorAll('#view .fo-route')].map(x => x.dataset.route);
-    expect(names().at(-1)).toBe('ok-model');  // the ones that need attention come first
-    expect(document.querySelector('#view .fo-route[data-route="probe-model"]').textContent).toContain('Probing');
-    ui.SETTINGS_ACTIONS['fo-attention']();
-    draw();
-    expect(names()).toEqual(['big-model', 'tired-model', 'probe-model']);
-    ui.SETTINGS_ACTIONS['fo-clear']();
-    draw();
-    expect(names()).toHaveLength(4);
-  });
-
-  it('shows a switch for on/off settings and the unit beside a number', () => {
-    ui.FO.settings = settings(); ui.FO.routes = { routes: [], resting: 0 };
-    document.getElementById('view').innerHTML = ui.foPanel();
-    expect(document.querySelector('#view label.aim-switch #fo-enabled').checked).toBe(true);
-    const rest = document.querySelector('#view label[for="fo-rate_limit_rest_minutes"]');
-    expect(rest.querySelector('span').textContent).toBe('Rest after a rate limit');
-    expect(rest.querySelector('.fo-num em').textContent).toBe('min0 = cooldown');  // the unit, then the label's own hint
-    expect(document.querySelector('#view label[for="fo-max_failure_pct"] .fo-num em').textContent).toBe('%');
-    expect(document.querySelector('#view .fo-empty').textContent).toContain('No model has been judged yet');
-  });
-
-  it('saves only the changed settings and shows the saved values', async () => {
-    ui.FO.settings = settings(); ui.FO.routes = { routes: [], resting: 0 };
+  it('saves only the changed settings and shows the saved values, with the unit beside a number', async () => {
+    const view = show();
+    expect(view.querySelector('label.aim-switch #fo-enabled').checked).toBe(true);
+    expect(view.querySelector('label[for="fo-rate_limit_rest_minutes"] .fo-num em').textContent).toBe('min');
     routes['PUT /api/failover/settings'] = ({ values }) => ({ ...settings(), values: { ...settings().values, ...values } });
-    ui.S.forms.fo = { max_failure_pct: '30', algorithm: 'LATENCY', enabled: true };
+    ui.S.forms.fo = { rate_limit_rest_minutes: '15', enabled: true };
     await ui.SETTINGS_ACTIONS['fo-save']();
-    await flush();
-    const put = fetchMock.mock.calls.find(([u, o]) => u === '/api/failover/settings' && o.method === 'PUT');
-    expect(JSON.parse(put[1].body).values).toEqual({ max_failure_pct: 30, algorithm: 'LATENCY', enabled: true });
-    expect(ui.FO.settings.values.max_failure_pct).toBe(30);
-    expect(ui.S.forms.fo).toBeUndefined();
+    expect(sent()).toEqual({ rate_limit_rest_minutes: 15, enabled: true });
+    expect(ui.FO.settings.values.rate_limit_rest_minutes).toBe(15); expect(ui.S.forms.fo).toBeUndefined();
+  });
+
+  it('has one notification switch, for the account and this browser together', async () => {
+    permission = 'default';
+    store.set(ui.FO_KEYS.on, 'off');
+    expect(show().querySelector('#fo-notify').checked).toBe(false);  // on for the account, off in this browser
+    routes['PUT /api/failover/settings'] = () => settings();
+    ui.S.forms.fo = { notify: true };
+    await ui.SETTINGS_ACTIONS['fo-save']();
+    expect(sent()).toEqual({ notify: true }); expect(permission).toBe('granted'); expect(store.get(ui.FO_KEYS.on)).toBe('on');
+    expect(show().querySelector('#fo-notify').checked).toBe(true);
   });
 
   it('puts a route back in service and reloads the list', async () => {
-    ui.FO.settings = settings(); ui.FO.routes = { routes: [route()], resting: 1 };
+    show([route()]);
     routes['POST /api/failover/routes/reset'] = () => ({ ok: true });
-    routes['GET /api/failover/routes'] = () => ({ routes: [], resting: 0 });
+    routes['GET /api/failover/routes'] = () => ({ routes: [] });
     await ui.SETTINGS_ACTIONS['fo-reset']({ dataset: { model: 'big-model', worker: 'RANKER' } });
-    await flush();
     const post = fetchMock.mock.calls.find(([u]) => u === '/api/failover/routes/reset');
     expect(JSON.parse(post[1].body)).toEqual({ model: 'big-model', worker_type: 'RANKER' });
     expect(ui.FO.routes.routes).toHaveLength(0);

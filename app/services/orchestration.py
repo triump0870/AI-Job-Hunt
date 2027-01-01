@@ -9,7 +9,6 @@ Nothing here is a new source of truth. Every number is aggregated from tables ot
     applications, application_events, followups
     llm_request_logs, external_api_request_logs, system_logs    how calls went (Monitoring telemetry)
     ai_config_versions + model_resolution / ai_config            which model a worker is assigned (configuration)
-    ai_optimization_reports                                      the advisor's recommendations (advice only)
 
 Rules this module keeps:
 * Deterministic. No model is called to draw the graph, decide a node's health or describe a job's history.
@@ -18,8 +17,7 @@ Rules this module keeps:
 * Configured, requested and actual model are separate facts. The actual model comes only from telemetry
   (llm_request_logs.model); when nothing recorded it, it is unknown — never inferred from the configuration.
 * Tenancy. Owned tables are read through the caller's scoped session plus an explicit user filter; the two
-  telemetry tables are filtered by user_id in every query. The admin's every-account view returns aggregates only:
-  job titles, companies and packets always belong to the signed-in account.
+  telemetry tables are filtered by user_id in every query. A view only ever covers the signed-in account.
 * Bounded. Every query has a limit; topology is static; graph aggregates are cached for a few seconds, and the
   live poll touches only active task rows.
 """
@@ -29,7 +27,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -37,9 +35,7 @@ from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import (
-    AIConfigVersion,
     AIModel,
-    AIOptimizationReport,
     Application,
     ApplicationClaim,
     ApplicationCommunicationEvent,
@@ -49,8 +45,8 @@ from app.models import (
     ExternalAPIRequestLog,
     FollowUp,
     Job,
-    JobDescriptionFetchTask,
     JobClassificationTask,
+    JobDescriptionFetchTask,
     JobDescriptionParseTask,
     JobInsightTask,
     JobPreparationTask,
@@ -76,7 +72,7 @@ from app.services import (
     worker_settings,
 )
 from app.services import orchestration_topology as topo
-from app.services.ai_workers import WORKERS, worker_for_prompt
+from app.services.ai_workers import WORKERS
 from app.services.ai_workers import label as worker_label
 from app.services.monitoring import _mean, _rate, percentile
 from app.settings import get_settings
@@ -109,22 +105,6 @@ class HealthPolicy:
 
 POLICY = HealthPolicy()
 # The same rules in words, in order, for the legend ("how is this status decided?").
-HEALTH_RULES = (
-    ("DISABLED", "Every AI worker of an AI-first stage is switched off in the active configuration"),
-    ("ERROR", "The last {error_consecutive_failures} model calls or finished tasks within {window_hours}h all failed"),
-    ("DEGRADED", "Within {window_hours}h: at least {min_samples} calls or tasks and ≥{degraded_failure_pct}% failed, "
-                 "or ≥{degraded_schema_pct}% of answers failed their schema; or no model can be resolved for an "
-                 "enabled worker; or its model failed its last health check"),
-    ("BUSY", "Something is running or queued right now"),
-    ("HEALTHY", "Activity in the selected range and none of the above"),
-    ("NO_DATA", "Nothing recorded in the selected range and nothing queued"),
-)
-
-
-def health_rules() -> list[dict[str, str]]:
-    values = {**asdict(POLICY), "degraded_failure_pct": round(POLICY.degraded_failure_rate * 100),
-              "degraded_schema_pct": round(POLICY.degraded_schema_failure_rate * 100)}
-    return [{"status": status, "rule": rule.format(**values)} for status, rule in HEALTH_RULES]
 STATUSES = ("HEALTHY", "BUSY", "DEGRADED", "ERROR", "DISABLED", "NO_DATA")
 # A job's position at one stage. CURRENT is where it is now; WAITING is a stage it has not reached yet.
 STEP_STATUSES = ("COMPLETED", "CURRENT", "WAITING", "FAILED", "RETRYING", "SKIPPED", "BLOCKED")
@@ -134,7 +114,6 @@ ACTIVITIES = ("RUNNING", "QUEUED", "RETRYING", "AWAITING_HUMAN", "WAITING_TO_STA
 LOW_SAMPLE = 20  # fewer requests than this: comparisons are flagged as a small sample
 
 GRAPH_CACHE_SECONDS = 15
-HISTORY_CACHE_SECONDS = 60
 LLM_ROW_LIMIT = 20_000
 EXTERNAL_ROW_LIMIT = 20_000
 EDGE_ROW_LIMIT = 5_000
@@ -142,7 +121,6 @@ LIVE_LIMIT = 50
 JOB_TELEMETRY_LIMIT = 200
 TRACE_LIMIT = 400
 RECENT_LIMIT = 8
-CONFIG_VERSION_LIMIT = 200
 ERROR_TEXT_LIMIT = 240
 
 # Tracker stages (app.services.tracker) grouped the way the graph shows them.
@@ -176,26 +154,20 @@ def _safe_error(text: str | None) -> str | None:
 
 @dataclass(frozen=True)
 class Scope:
-    """Whose data a view covers and over which period. `user_id` None is the admin's every-account view."""
+    """Whose data a view covers and over which period."""
 
-    viewer_id: int
-    user_id: int | None
+    user_id: int
     start: datetime
     end: datetime
     range_name: str = "7d"
 
-    @property
-    def all_accounts(self) -> bool:
-        return self.user_id is None
-
     def public(self) -> dict[str, Any]:
-        return {"range": self.range_name, "start": _iso(self.start), "end": _iso(self.end),
-                "all_accounts": self.all_accounts}
+        return {"range": self.range_name, "start": _iso(self.start), "end": _iso(self.end)}
 
 
-def _owned(query, column, scope_user: int | None):
+def _owned(query, column, scope_user: int):
     """A second guard on top of the scoped session: filter an owned table by account explicitly."""
-    return query if scope_user is None else query.where(column == scope_user)
+    return query.where(column == scope_user)
 
 
 # ───────────── small caches (aggregates only; never per-request payloads) ─────────────
@@ -246,6 +218,16 @@ def worker_assignment(worker_type: str, gateway: dict[str, Any], user_id: int) -
             "has_prompt": bool(worker and worker.prompts)}
     if gateway["execution_mode"] == "claude_desktop" and worker_type in DESKTOP_WORKERS:
         base["executed_by"] = "claude_desktop"
+    if gateway["provider"] == model_resolution.OPENROUTER:
+        version, snapshot = model_resolution.active_snapshot(user_id, model_resolution.OPENROUTER)
+        resolved = model_resolution.resolve(snapshot, worker_type, version)
+        backups = resolved.chain()
+        return {**base, "mode": resolved.mode or "FIXED", "provider": "openrouter",
+                "configured": resolved.configured or gateway["default_model"],
+                "resolved_model": resolved.model or (None if resolved.configured else gateway["default_model"]),
+                "fallback_model": backups[0] if backups else None, "escalation": None, "enabled": resolved.enabled,
+                "config_version": version,
+                "note": resolved.note if resolved.configured else "Follows the default OpenRouter model"}
     if gateway["mode"] != "litellm":
         task = WORKER_TASK.get(worker_type, "default")
         model = gateway["stage_models"].get(task) or gateway["default_model"]
@@ -446,7 +428,7 @@ def live_counts(db: Session, user_id: int | None, now: datetime | None = None) -
     """How many items sit at each node right now. Grouped counts only: cheap enough to poll."""
     now = now or utcnow()
     recent = now - timedelta(hours=POLICY.window_hours)
-    counts: dict[str, dict[str, int]] = {n.id: _blank_live() for n in topo.NODES if n.implemented}
+    counts: dict[str, dict[str, int]] = {n.id: _blank_live() for n in topo.NODES}
     for t in TASK_TABLES:
         m = t.model
         status = m.status
@@ -600,43 +582,21 @@ def node_status(node: topo.Node, *, live: dict[str, int], recent_llm: list[Any],
 
 # ───────────── the graph ─────────────
 
-def _recommendations(db: Session, user_id: int) -> list[dict[str, Any]]:
-    report = db.scalar(_owned(select(AIOptimizationReport), AIOptimizationReport.user_id, user_id)
-                       .order_by(AIOptimizationReport.created_at.desc(), AIOptimizationReport.id.desc()).limit(1))
-    if report is None:
-        return []
-    out = []
-    for item in report.recommendations or []:
-        if isinstance(item, dict):
-            out.append({k: item.get(k) for k in ("title", "category", "priority", "affected_stage", "finding",
-                                                 "recommended_change", "expected_benefit", "risk")}
-                       | {"report_id": report.id, "report_created_at": _iso(report.created_at)})
-    return out
-
-
-def _node_recommendations(node: topo.Node, recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [r for r in recs if r.get("affected_stage") in node.llm_stages]
-
-
 def graph(db: Session, scope: Scope) -> dict[str, Any]:
     """Topology plus the runtime summary each node and edge shows. Cached for a few seconds per scope."""
-    # A preset ends "now", so it is keyed by its start minute; an explicit window by its exact start and end, so two
-    # different windows never share a cached graph.
-    window = (_iso(scope.start), _iso(scope.end)) if scope.range_name == "custom" \
-        else (scope.start.replace(second=0, microsecond=0),)
-    key = ("graph", scope.viewer_id, scope.user_id, scope.range_name, *window)
+    # A range ends "now", so it is keyed by its start minute.
+    key = ("graph", scope.user_id, scope.range_name, scope.start.replace(second=0, microsecond=0))
     return _cached(key, GRAPH_CACHE_SECONDS, lambda: _build_graph(db, scope))
 
 
 def _build_graph(db: Session, scope: Scope) -> dict[str, Any]:
     now = utcnow()
     recent_since = now - timedelta(hours=POLICY.window_hours)
-    config = assignments(db, scope.viewer_id)
-    model_health = _model_health(db, scope.viewer_id)
-    recs = _recommendations(db, scope.viewer_id)
+    config = assignments(db, scope.user_id)
+    model_health = _model_health(db, scope.user_id)
     live = live_counts(db, scope.user_id, now)
     rows = llm_rows(db, scope)
-    recent_scope = Scope(scope.viewer_id, scope.user_id, recent_since, now)
+    recent_scope = Scope(scope.user_id, recent_since, now)
     recent_rows = llm_rows(db, recent_scope, limit=2000)
     ext = external_rows(db, scope, [m for n in topo.NODES for m in n.external])
     by_stage: dict[str, list[Any]] = defaultdict(list)
@@ -653,10 +613,7 @@ def _build_graph(db: Session, scope: Scope) -> dict[str, Any]:
             passed_on[e.source] += edges[e.id]["count"]
             passed_on[e.target] += edges[e.id]["count"]
     nodes: dict[str, Any] = {}
-    window = model_performance.window_seconds(scope.start, scope.end, now)
     for node in topo.NODES:
-        if not node.implemented:
-            continue
         node_rows = [r for s in node.llm_stages for r in by_stage.get(s, [])]
         node_recent = sorted((r for s in node.llm_stages for r in recent_by_stage.get(s, [])),
                              key=lambda r: (r.created_at, r.id), reverse=True)
@@ -673,29 +630,18 @@ def _build_graph(db: Session, scope: Scope) -> dict[str, Any]:
             worker_assignments=worker_rows, model_health=model_health)
         llm = llm_metrics(node_rows) if node.is_ai else None
         nodes[node.id] = {
-            "model_health": model_performance.compact(node_rows, window) if node.is_ai else None,
             "status": status, "status_reasons": reasons, "live": live.get(node.id, _blank_live()),
             "assignments": worker_rows, "llm": llm,
             "observed_models": [m for m, _ in Counter(r.model for r in node_rows if r.model).most_common(3)],
             "external": external_monitoring.health(node_ext) if node.external else None,
-            "tasks": tasks, "recommendations": len(_node_recommendations(node, recs)),
-            "playwright_used": _playwright_count(db, scope) if node.id == "jd_recovery" else None,
+            "tasks": tasks,
         }
     statuses = Counter(n["status"] for n in nodes.values())
     return {"generated_at": _iso(now), "scope": scope.public(), "topology": topo.public(),
             "gateway": config["gateway"], "nodes": nodes, "edges": edges,
             "system": {"statuses": dict(statuses),
                        "status": "ERROR" if statuses.get("ERROR") else "DEGRADED" if statuses.get("DEGRADED")
-                       else "BUSY" if statuses.get("BUSY") else "HEALTHY" if statuses.get("HEALTHY") else "NO_DATA",
-                       "llm_rows_truncated": len(rows) >= LLM_ROW_LIMIT},
-            "health_policy": {**asdict(POLICY), "rules": health_rules()},
-            "telemetry_retention_days": get_settings().llm_telemetry_retention_days}
-
-
-def _playwright_count(db: Session, scope: Scope) -> int:
-    return db.scalar(_owned(select(func.count(JobDescriptionFetchTask.id)).where(
-        JobDescriptionFetchTask.playwright_used.is_(True), JobDescriptionFetchTask.created_at >= scope.start,
-        JobDescriptionFetchTask.created_at <= scope.end), JobDescriptionFetchTask.user_id, scope.user_id)) or 0
+                       else "BUSY" if statuses.get("BUSY") else "HEALTHY" if statuses.get("HEALTHY") else "NO_DATA"}}
 
 
 # ───────────── edges: transitions measured from stored facts ─────────────
@@ -849,11 +795,9 @@ def edge_detail(db: Session, scope: Scope, source: str, target: str) -> dict[str
     if table:
         metrics = task_metrics(db, scope, table)
         out["target_tasks"] = {k: metrics[k] for k in ("tasks", "completed", "failed", "blocked", "retried")}
-    # Recent items only for the signed-in account's own jobs: never another account's titles.
-    if scope.user_id is not None:
-        recent = sorted((r for r in rows if r[0] is not None and r[1]), key=lambda r: r[1], reverse=True)[:10]
-        jobs = _job_labels(db, [r[0] for r in recent], scope.user_id)
-        out["recent"] = [{"job_id": r[0], "at": _iso(r[1]), **jobs.get(r[0], {})} for r in recent]
+    recent = sorted((r for r in rows if r[0] is not None and r[1]), key=lambda r: r[1], reverse=True)[:10]
+    jobs = _job_labels(db, [r[0] for r in recent], scope.user_id)
+    out["recent"] = [{"job_id": r[0], "at": _iso(r[1]), **jobs.get(r[0], {})} for r in recent]
     return out
 
 
@@ -864,66 +808,15 @@ def _job_labels(db: Session, job_ids: list[int], user_id: int) -> dict[int, dict
     return {r[0]: {"title": r[1], "company": r[2]} for r in rows}
 
 
-# ───────────── node detail and model history ─────────────
+# ───────────── node detail ─────────────
 
 def node_detail(db: Session, scope: Scope, node_id: str) -> dict[str, Any] | None:
     node = topo.node(node_id)
-    if node is None or not node.implemented:
+    if node is None:
         return None
-    summary = graph(db, scope)["nodes"][node_id]
     rows = llm_rows(db, scope, node.llm_stages) if node.llm_stages else []
-    recs = _node_recommendations(node, _recommendations(db, scope.viewer_id))
-    out = {"node": node.public(), "scope": scope.public(), **summary, "recommendations": recs,
-           "routing": routing_detail(rows, summary["assignments"]) if node.is_ai else None,
-           "performance": _performance(rows, scope) if node.is_ai else None,
-           "recent": _recent_activity(db, scope, node, rows)}
-    if node.external:
-        ext = external_rows(db, scope, node.external)
-        out["external_operations"] = [{"provider": p, "operation": o, **external_monitoring.health(g)}
-                                      for (p, o), g in _group(ext, lambda r: (r.provider, r.operation)).items()][:12]
-    if node.id == "jd_recovery":
-        out["fetch_methods"] = dict(Counter(r[0] or "NONE" for r in db.execute(_owned(
-            select(JobDescriptionFetchTask.fetch_method).where(JobDescriptionFetchTask.created_at >= scope.start,
-                                                               JobDescriptionFetchTask.created_at <= scope.end)
-            .limit(EDGE_ROW_LIMIT), JobDescriptionFetchTask.user_id, scope.user_id)).all()))
-    if node.id == "reviewer":
-        out["quality"] = _review_quality(db, scope)
-    if node.id == "application_inbox":
-        out["quality"] = _inbox_quality(db, scope)
-    return out
-
-
-def _group(items: Iterable[Any], key) -> dict[Any, list[Any]]:
-    groups: dict[Any, list[Any]] = defaultdict(list)
-    for item in items:
-        groups[key(item)].append(item)
-    return groups
-
-
-def routing_detail(rows: list[Any], worker_assignments: list[dict[str, Any]]) -> dict[str, Any]:
-    """How requests were actually routed: requested vs answered models, router tiers, fallback and escalation.
-
-    Router tiers are counted only from requests that went to the auto router and recorded a tier; when none did,
-    `tiers_recorded` is false and the UI says so instead of guessing."""
-    auto = [r for r in rows if r.model_mode == "AUTO_ROUTER" and r.configured_model == "AUTO_ROUTER"]
-    tiers = Counter(r.routing_tier for r in auto if r.routing_tier)
-    primary = [r for r in rows if llm_telemetry.by_backup(r) is False]
-    return {
-        "modes": dict(Counter(r.model_mode or "UNRECORDED" for r in rows)),
-        "configured": dict(Counter(r.configured_model for r in rows if r.configured_model).most_common(8)),
-        "requested": dict(Counter(r.requested_model for r in rows if r.requested_model).most_common(8)),
-        "actual": dict(Counter(r.model for r in rows if r.model).most_common(8)),
-        "actual_unknown": sum(1 for r in rows if not r.model),
-        "auto_router_requests": len(auto), "tiers_recorded": bool(tiers),
-        "tiers": [{"tier": t, "requests": n, "share": _rate(n, sum(tiers.values()))} for t, n in tiers.most_common()],
-        "routing_causes": dict(Counter(r.routing_cause for r in rows if r.routing_cause).most_common(8)),
-        "primary_requests": len(primary), "fallback_requests": sum(llm_telemetry.by_backup(r) is True for r in rows),
-        "fallback_unknown": sum(llm_telemetry.by_backup(r) is None for r in rows),
-        "escalations": sum(bool(r.escalated) for r in rows),
-        "escalation_reasons": dict(Counter(r.escalation_reason for r in rows if r.escalated and r.escalation_reason)),
-        "config_versions": sorted({r.config_version for r in rows if r.config_version is not None}, reverse=True)[:10],
-        "assignments": worker_assignments,
-    }
+    return {"node": node.public(), "scope": scope.public(), **graph(db, scope)["nodes"][node_id],
+            "recent": _recent_activity(db, scope, node, rows)}
 
 
 def llm_card(r: Any) -> dict[str, Any]:
@@ -942,8 +835,6 @@ def llm_card(r: Any) -> dict[str, Any]:
 
 
 def _recent_activity(db: Session, scope: Scope, node: topo.Node, rows: list[Any]) -> dict[str, Any]:
-    if scope.all_accounts:
-        return _activity_aggregate(db, scope, node, rows)
     out: dict[str, Any] = {
         "successes": [llm_card(r) for r in rows if r.status == "SUCCEEDED"][:RECENT_LIMIT],
         "failures": [llm_card(r) for r in rows if r.status == "FAILED"][:RECENT_LIMIT],
@@ -956,158 +847,10 @@ def _recent_activity(db: Session, scope: Scope, node: topo.Node, rows: list[Any]
                                           table.finished)
                                    .where(m.status.in_(table.failed + table.blocked), table.finished >= scope.start)
                                    .order_by(table.finished.desc()).limit(RECENT_LIMIT), m.user_id, scope.user_id)).all()
-        out["failed_tasks"] = [{"task_id": r[0], "job_id": None if scope.all_accounts else r[1], "status": r[2],
+        out["failed_tasks"] = [{"task_id": r[0], "job_id": r[1], "status": r[2],
                                 "error_category": r[3], "error": _safe_error(r[4]), "attempts": r[5],
                                 "at": _iso(r[6])} for r in failed]
     return out
-
-
-def _activity_aggregate(db: Session, scope: Scope, node: topo.Node, rows: list[Any]) -> dict[str, Any]:
-    """The every-account view of a node's recent activity: counts and distributions only. No call, request, task or
-    job of another account is ever listed, not even with its ids blanked."""
-    out: dict[str, Any] = {
-        "aggregate_only": True,
-        "calls": {"succeeded": sum(r.status == "SUCCEEDED" for r in rows),
-                  "failed": sum(r.status == "FAILED" for r in rows),
-                  "retried": sum(bool((r.retry_count or 0) > 0 or r.structured_output_retry_count or r.escalated)
-                                 for r in rows)},
-        "failures_by_error": dict(Counter(r.error_type or "UNKNOWN" for r in rows if r.status == "FAILED")),
-        "calls_by_model": dict(Counter(r.model or "unknown" for r in rows))}
-    table = TASK_BY_NODE.get(node.id)
-    if table:
-        m = table.model
-        counts = db.execute(_owned(select(m.error_category, func.count())
-                                   .where(m.status.in_(table.failed + table.blocked), table.finished >= scope.start)
-                                   .group_by(m.error_category), m.user_id, scope.user_id)).all()
-        out["failed_tasks_by_category"] = {(c.value if c is not None and hasattr(c, "value") else c or "UNKNOWN"): n
-                                           for c, n in counts}
-    return out
-
-
-def _review_quality(db: Session, scope: Scope) -> dict[str, Any]:
-    """Reviewer outcomes the variants already store: decisions and scores. Not a model quality score."""
-    rows = db.execute(_owned(select(ResumeVariant.reviewer_score, ResumeVariant.reviewer_notes).where(
-        ResumeVariant.created_at >= scope.start, ResumeVariant.created_at <= scope.end,
-        ResumeVariant.reviewer_score.is_not(None)).limit(EDGE_ROW_LIMIT), ResumeVariant.user_id, scope.user_id)).all()
-    decisions = Counter((r[1] or {}).get("decision") or "UNRECORDED" for r in rows)
-    scores = [float(r[0]) for r in rows if r[0] is not None]
-    return {"reviewed": len(rows), "decisions": dict(decisions), "pass_rate": _rate(decisions.get("PASS", 0), len(rows)),
-            "retailor_rate": _rate(decisions.get("RETAILOR", 0), len(rows)),
-            "median_score": percentile(scores, 50), "low_sample": len(rows) < LOW_SAMPLE}
-
-
-def _inbox_quality(db: Session, scope: Scope) -> dict[str, Any]:
-    """How often a person corrected what the inbox worker concluded (stored per event)."""
-    ev = ApplicationCommunicationEvent
-    rows = db.execute(_owned(select(ev.classification_method, ev.user_corrected, ev.stage_decision).where(
-        ev.created_at >= scope.start, ev.created_at <= scope.end).limit(EDGE_ROW_LIMIT), ev.user_id,
-        scope.user_id)).all()
-    return {"events": len(rows), "corrected": sum(bool(r[1]) for r in rows),
-            "correction_rate": _rate(sum(bool(r[1]) for r in rows), len(rows)),
-            "methods": dict(Counter(r[0] for r in rows)), "stage_decisions": dict(Counter(r[2] for r in rows)),
-            "low_sample": len(rows) < LOW_SAMPLE}
-
-
-def _assignment_at(snapshot: dict[str, Any], worker_type: str) -> dict[str, Any]:
-    """The orchestration-relevant part of one worker's configuration in a version snapshot. Nothing else is read:
-    snapshots also hold generation settings and (redacted) deployment parameters this view never needs."""
-    config = (snapshot.get("workers") or {}).get(worker_type) or {}
-    if config.get("mode") == "AUTO_ROUTER":  # history stays as it was: the LiteLLM auto router chose the model
-        return {"mode": "AUTO_ROUTER", "assignment": "AUTO_ROUTER", "model": None,
-                "fallback_model": config.get("fallback_model") or None, "enabled": config.get("enabled", True),
-                "note": "the LiteLLM auto router (no longer used) chose the model"}
-    model, configured, note = model_resolution.resolve_model(snapshot, worker_type)
-    return {"mode": config.get("mode"), "assignment": configured, "model": model,
-            "fallback_model": config.get("fallback_model") or None, "enabled": config.get("enabled", True),
-            "note": note}
-
-
-def _performance(rows: list[Any], scope: Scope) -> dict[str, Any]:
-    """Per actual model, per configuration version and over time: the same blocks Monitoring compares models with,
-    for this stage's requests only. Raw rows in, aggregates out; nothing here calls a model or LiteLLM."""
-    series = "hour" if (scope.end - scope.start) <= timedelta(days=2) else "day"
-    return {"models": model_performance.compare(rows, "model", scope.start, scope.end),
-            "config_versions": model_performance.compare(rows, "config_version", scope.start, scope.end)["groups"],
-            "series": model_performance.compare(rows, series, scope.start, scope.end)["groups"],
-            "series_by": series, "rows_truncated": len(rows) >= LLM_ROW_LIMIT}
-
-
-def model_history(db: Session, scope: Scope, node_id: str) -> dict[str, Any] | None:
-    """Per worker: when its assignment changed (from applied configuration versions) and how calls went while
-    each assignment was active, plus a table by the model that actually answered. Observed, never causal."""
-    node = topo.node(node_id)
-    if node is None or not node.implemented:
-        return None
-    key = ("history", scope.viewer_id, scope.user_id, node_id, scope.range_name)
-    return _cached(key, HISTORY_CACHE_SECONDS, lambda: _build_history(db, scope, node))
-
-
-def _build_history(db: Session, scope: Scope, node: topo.Node) -> dict[str, Any]:
-    versions = db.execute(select(AIConfigVersion.version_number, AIConfigVersion.created_at,
-                                 AIConfigVersion.changed_by, AIConfigVersion.source,
-                                 AIConfigVersion.change_summary, AIConfigVersion.configuration_snapshot)
-                          .where(AIConfigVersion.user_id == scope.viewer_id)
-                          .order_by(AIConfigVersion.version_number.desc()).limit(CONFIG_VERSION_LIMIT)).all()
-    versions = list(reversed(versions))
-    now = utcnow()
-    retention = get_settings().llm_telemetry_retention_days
-    since = now - timedelta(days=retention) if retention > 0 else datetime(1970, 1, 1)
-    # Always the viewer's own calls: the periods come from the viewer's configuration versions, and another account's
-    # calls binned into them would describe assignments that account never had.
-    all_rows = llm_rows(db, Scope(scope.viewer_id, scope.viewer_id, since, now), node.llm_stages) \
-        if node.llm_stages else []
-    workers = []
-    for worker_type in node.workers:
-        periods: list[dict[str, Any]] = []
-        changes: list[dict[str, Any]] = []
-        previous = None
-        for v in versions:
-            current = _assignment_at(v[5] or {}, worker_type)
-            if previous is None or current != previous:
-                if periods:
-                    periods[-1]["ended_at"] = _iso(v[1])
-                    periods[-1]["to_version"] = v[0] - 1
-                periods.append({**current, "from_version": v[0], "to_version": None, "started_at": _iso(v[1]),
-                                "ended_at": None, "changed_by": v[2], "source": v[3]})
-                if previous is not None:
-                    changes.append({"version": v[0], "at": _iso(v[1]), "changed_by": v[2], "source": v[3],
-                                    "summary": v[4], "from": previous, "to": current})
-            previous = current
-        # Direct-provider rows carry no worker type; the prompt names the worker that sent them.
-        mine = [r for r in all_rows if (r.worker_type or worker_for_prompt(r.prompt_name)) == worker_type] \
-            if len(node.workers) > 1 else all_rows
-        for p in periods:
-            start = datetime.fromisoformat(p["started_at"])
-            end = datetime.fromisoformat(p["ended_at"]) if p["ended_at"] else now
-            group = [r for r in mine if start <= r.created_at < end]
-            p["observed"] = {k: v for k, v in llm_metrics(group).items()
-                             if k in ("requests", "success_rate", "failure_rate", "p95_latency_ms", "avg_input_tokens",
-                                      "avg_output_tokens", "schema_failure_rate", "fallback_rate", "estimated_cost",
-                                      "unpriced_requests", "low_sample")}
-            p["observed_models"] = dict(Counter(r.model for r in group if r.model).most_common(4))
-            p["current"] = p["ended_at"] is None
-        by_model = []
-        for model, group in _group(mine, lambda r: r.model or "unknown").items():
-            stats = llm_metrics(group)
-            by_model.append({"model": model, "first_seen": _iso(min(r.created_at for r in group)),
-                             "last_seen": _iso(max(r.created_at for r in group)),
-                             **{k: stats[k] for k in ("requests", "success_rate", "p50_latency_ms", "p95_latency_ms",
-                                                      "avg_input_tokens", "avg_output_tokens", "schema_failure_rate",
-                                                      "fallback_rate", "estimated_cost", "unpriced_requests",
-                                                      "low_sample")}})
-        by_model.sort(key=lambda m: m["last_seen"] or "", reverse=True)
-        workers.append({"worker_type": worker_type, "label": worker_label(worker_type),
-                        "periods": list(reversed(periods)), "changes": list(reversed(changes)),
-                        "by_actual_model": by_model})
-    gateway = gateway_state(db, scope.viewer_id)["mode"] == "litellm"
-    return {"node_id": node.id, "scope": scope.public(), "workers": workers, "versions_considered": len(versions),
-            "gateway_mode": gateway,
-            "mode_note": None if gateway else "Direct provider mode: configuration versions do not choose this "
-                                               "worker's model right now (Settings stage models do); the table by "
-                                               "answering model is what telemetry recorded.",
-            "telemetry_since": _iso(since) if retention > 0 else None,
-            "note": "Observed metrics over the period each assignment was active. Sample sizes are shown; "
-                    "a difference between periods is an observation, not proof that one model is better."}
 
 
 # ───────────── jobs: where a packet is and how it got there ─────────────
@@ -1292,6 +1035,13 @@ def locate(f: JobFacts) -> Position:
 
 def _stage_since(f: JobFacts, stage: str) -> datetime | None:
     return next((e.occurred_at for e in f.stage_events if e.kind == "stage" and e.detail == stage), None)
+
+
+def _group(items: Iterable[Any], key) -> dict[Any, list[Any]]:
+    groups: dict[Any, list[Any]] = defaultdict(list)
+    for item in items:
+        groups[key(item)].append(item)
+    return groups
 
 
 def _llm_summary(rows: list[Any]) -> dict[str, Any] | None:
@@ -1510,13 +1260,10 @@ def search_jobs(db: Session, user_id: int, q: str, limit: int = 20) -> list[dict
 # ───────────── live packets ─────────────
 
 def live(db: Session, scope: Scope) -> dict[str, Any]:
-    """What is in flight right now: active task rows, as packets. Cheap: active rows only, bounded.
-
-    The admin's every-account view gets node counts across accounts but packets only from their own account."""
+    """What is in flight right now: active task rows, as packets. Cheap: active rows only, bounded."""
     now = utcnow()
     counts = live_counts(db, scope.user_id, now)
-    owner = scope.viewer_id
-    settings = get_settings()
+    owner = scope.user_id
     found: dict[int, dict[str, Any]] = {}
 
     def add(job_id: int, node_id: str, activity: str, since: datetime | None, attempt: int | None, limit: int | None,
@@ -1583,6 +1330,20 @@ def _attach_models(db: Session, items: list[dict[str, Any]], user_id: int) -> No
 
 
 # ───────────── the trace: one job, every source, in order ─────────────
+
+REVIEW_SCAN_LIMIT = 200  # open NEEDS_REVIEW messages read to find the ones naming this application
+
+
+def _review_messages(db: Session, application_id: int, user_id: int) -> list[Any]:
+    """Messages waiting for a person that name this application among their candidates. An ambiguous message is
+    linked to no application (application_inbox.matching never guesses), so this is the only way to find it."""
+    return [m for m in db.execute(select(ApplicationEmailMessage.id, ApplicationEmailMessage.match_candidates,
+                                         ApplicationEmailMessage.received_at, ApplicationEmailMessage.match_score)
+                                  .where(ApplicationEmailMessage.user_id == user_id,
+                                         ApplicationEmailMessage.match_status == "NEEDS_REVIEW")
+                                  .order_by(ApplicationEmailMessage.id.desc()).limit(REVIEW_SCAN_LIMIT)).all()
+            if any(c.get("application_id") == application_id for c in (m.match_candidates or []))]
+
 
 def job_trace(db: Session, job_id: int, user_id: int) -> dict[str, Any] | None:
     """Workflow transitions, task lifecycle, packet milestones, LLM calls, external calls and log lines for one job,
@@ -1658,9 +1419,7 @@ def job_trace(db: Session, job_id: int, user_id: int) -> dict[str, Any] | None:
             add(r[1], "inbox", f"EMAIL_{r[2]}", f"Email {r[2].replace('_', ' ').lower()}",
                 node="inbox_review" if r[2] == "NEEDS_REVIEW" else "application_inbox", status=r[2],
                 message_id=r[0], match_score=r[3])
-        from app.services.journey import review_messages
-
-        for r in review_messages(db, app.id, user_id):
+        for r in _review_messages(db, app.id, user_id):
             add(r.received_at, "inbox", "EMAIL_NEEDS_REVIEW", "Email waiting for review (not matched)",
                 node="inbox_review", status="NEEDS_REVIEW", message_id=r.id, match_score=r.match_score)
     for t in db.scalars(select(ApplicationExecutionTask).where(ApplicationExecutionTask.job_id == job.id,
@@ -1705,7 +1464,7 @@ def job_trace(db: Session, job_id: int, user_id: int) -> dict[str, Any] | None:
                      .order_by(ExternalAPIRequestLog.created_at.desc()).limit(JOB_TELEMETRY_LIMIT)).all()
     for r in ext:
         trace_ids.add(r[9])
-        node = next((n for n in topo.NODES if n.implemented and _matches(n, r)), None)
+        node = next((n for n in topo.NODES if _matches(n, r)), None)
         add(r[1], "external", "EXTERNAL_CALL", f"{r[2]} {r[3]}", node=node.id if node else None, status=r[4],
             external={"id": r[0], "provider": r[2], "operation": r[3], "http_status_code": r[5], "latency_ms": r[6],
                       "error_type": r[7], "retry_count": r[8], "trace_id": r[9], "host": r[10]})

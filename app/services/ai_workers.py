@@ -24,7 +24,7 @@ DEFAULT_TIERS = (
 class Worker:
     worker_type: str
     label: str
-    prompts: tuple[str, ...]  # app.prompts names this worker sends; empty = reserved for a future prompt
+    prompts: tuple[str, ...]  # app.prompts names this worker sends; empty for an embedding worker
     # Machine-facing workers parse the answer as typed JSON: a model that cannot return JSON reliably is unusable.
     structured_output_required: bool
     # Smallest context a model should give this worker (tokens). A smaller known window is a warning.
@@ -55,8 +55,6 @@ WORKERS: dict[str, Worker] = {w.worker_type: w for w in (
                        "different jobs (never scores or ranks)"),
     Worker("RANKER", "Ranker", ("ranking",), True, 8192, "TIER", PRIMARY_REASONING, "rank",
            description="Scores how well a job fits the candidate"),
-    Worker("RESUME_MATCHER", "Resume Matcher", (), True, 8192, "TIER", PRIMARY_REASONING,
-           description="Matches resume evidence to job requirements"),
     # The Tailor answers with a typed patch (app.prompts.contracts.TailoringResult) that is validated claim by claim.
     Worker("TAILOR", "Tailor", ("tailoring", "cover_letter"), True, 8192, "TIER", PRIMARY_REASONING, "tailor",
            description="Presents verified experience for a job (a patch of the resume) and writes the cover letter"),
@@ -82,8 +80,6 @@ WORKERS: dict[str, Worker] = {w.worker_type: w for w in (
                                           "verified evidence (labelled as generated)"),
     Worker("AI_OPTIMIZATION", "AI Optimization", ("ai_optimization",), True, 16384, "TIER", DEEP_REVIEW,
            description="The AI Optimization Advisor's analysis (advice only)"),
-    Worker("JOB_NORMALIZATION", "Job Normalization", (), True, 4096, "TIER", FAST,
-           description="Normalises scraped job fields"),
     Worker("EVIDENCE_EXTRACTION", "Evidence Extraction", ("evidence_extraction",), True, 8192, "TIER",
            PRIMARY_REASONING, "tailor", description="Extracts verifiable claims from the master resume"),
     # Candidate knowledge retrieval (app.services.embeddings / rag_index): embeds verified evidence and saved answers
@@ -107,7 +103,7 @@ MONITORING_STAGE = {"RESUME_PARSER": "RESUME_PARSER", "EVIDENCE_EXTRACTION": "RE
                     "AI_OPTIMIZATION": "ADVISOR"}
 
 # Quality-escalation conditions a worker policy may use (app.services.model_resolution.escalation_reason).
-ESCALATION_CONDITIONS = ("LOW_CONFIDENCE", "SCHEMA_FAILURE", "AMBIGUOUS", "FATAL_REQUIREMENT_UNCERTAIN", "MANUAL")
+ESCALATION_CONDITIONS = ("LOW_CONFIDENCE", "SCHEMA_FAILURE")
 
 
 def worker_for_prompt(prompt_name: str | None) -> str | None:

@@ -1,14 +1,14 @@
-"""What each AI worker's own requests say about its model: how much context it uses, which models have done best
-for it, which others are worth trying, and the exact change that would switch to one.
+"""What each AI worker's own requests say about its model: which models have done best for it, which others are worth
+trying, and the exact change that would switch to one.
 
-AI Orchestration → Models & routing → Workers shows this beside each worker. Read-only and deterministic: no model
+AI Orchestration → Models & routing → Workers shows this under Insights. Read-only and deterministic: no model
 is asked anything. A suggestion is a recommendation; a person applies it through the normal draft → validate →
 apply path (one PUT to the worker, built here as `apply`), which still refuses anything invalid.
 
 Where the evidence comes from, strongest first:
 
 * the worker's own requests (`best`): models with at least MIN_SAMPLES requests for this worker, ordered by the
-  score Reliability already uses (app.services.model_health.score);
+  score in app.services.model_health;
 * the account's other workers (`OTHER_WORKERS`): a model this worker has not tried enough, judged on how it did
   elsewhere in the account. Latency is left out there: it depends on the other worker's prompts;
 * every account on this server (`PLATFORM`): see platform_model_stats, the one deliberate cross-account read;
@@ -77,7 +77,6 @@ MIN_SUCCESS_PCT = 90.0  # below this a model is not "doing well", whatever it is
 MIN_SCHEMA_PCT = 90.0
 COMPARABLE_SHARE = 0.5  # another worker's request counts when it is at least this share of this worker's average
 MAX_REFUSALS = 500
-NEAR_LIMIT_PCT = 80
 PLATFORM_MIN_SAMPLES = 50
 PLATFORM_CACHE_SECONDS = 3600.0
 
@@ -109,7 +108,7 @@ def _rows(db: Session, user_id: int, since: Any) -> list[Any]:
 
 
 def _stats(items: list[Any], baseline_p95: int | None = None) -> dict[str, Any]:
-    """One model's figures over some requests, with the score Reliability orders candidates by."""
+    """One model's figures over some requests, with the score that ranks them."""
     summary = model_market._summary(items)
     health = model_health.summarize([{"status": r.status, "error_type": r.error_type, "latency_ms": r.latency_ms,
                                       "fallback_used": r.fallback_used} for r in items])
@@ -130,21 +129,6 @@ def _measured(items: list[Any]) -> dict[str, Any]:
             "p90_output_tokens": model_market._percentile(outs, 90)}
 
 
-def _average(values: list[int]) -> int | None:
-    return round(sum(values) / len(values)) if values else None
-
-
-def _context(items: list[Any], window: int | None, model: str | None) -> dict[str, Any]:
-    """What the worker's answered requests sent: the provider's own input count, else our estimate."""
-    sent = [r.input_tokens or r.estimated_context_tokens for r in items if r.status == "SUCCEEDED"]
-    sent = [int(v) for v in sent if v]
-    average, p90 = _average(sent), model_market._percentile(sent, 90)
-    return {"samples": len(sent), "avg_input_tokens": average, "p90_input_tokens": p90, "window": window,
-            "model": model,
-            "utilization_pct": round(100 * average / window, 1) if average and window else None,
-            "near_limit": bool(p90 and window and 100 * p90 / window >= NEAR_LIMIT_PCT)}
-
-
 # ───────────── which models a worker may be given ─────────────
 
 def _usable(db: Session, user_id: int, snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -159,7 +143,9 @@ def _usable(db: Session, user_id: int, snapshot: dict[str, Any]) -> dict[str, di
         row = known.get(name)
         if not model.get("enabled") or model.get("model_type") == "EMBEDDING":
             continue
-        if row is not None and (row.present_in_litellm is False or row.health_status == "UNHEALTHY"):
+        if row is not None and row.health_status == "UNHEALTHY":
+            continue
+        if row is not None and row.present_in_litellm is False and snapshot.get("route") != "openrouter":
             continue
         out[name] = model
     return out
@@ -357,19 +343,15 @@ def _report(db: Session, user_id: int, snapshot: dict[str, Any], *, now: Any = N
         by_pair[(row.worker_type, row.requested_model)].append(row)
         by_model[row.requested_model][row.worker_type].append(row)
 
-    models = snapshot.get("models") or {}
     usable = _usable(db, user_id, snapshot)
     facts = _facts(db, user_id, since, by_model)
     platform = _platform_safely()
     measured = {"workers": {w: _measured(items) for w, items in by_worker.items()}}
     workers: dict[str, Any] = {}
     for worker_type, worker in WORKERS.items():
-        config = (snapshot.get("workers") or {}).get(worker_type) or {}
         current = model_resolution.resolve_model(snapshot, worker_type)[0]
-        window = config.get("context_window") or (models.get(current) or {}).get("context_window")
         items = by_worker.get(worker_type, [])
-        entry: dict[str, Any] = {"requests": len(items), "current": current,
-                                 "context": _context(items, window, current), "best": [], "suggestions": []}
+        entry: dict[str, Any] = {"requests": len(items), "current": current, "best": [], "suggestions": []}
         workers[worker_type] = entry
         if worker.capability != "CHAT":
             continue  # one fixed embedding model, no backups: nothing to rank or switch

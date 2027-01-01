@@ -13,7 +13,7 @@ Adding a stage
    its LLM requests are recorded under (`llm_stages`, app.models.LLM_STAGES). Telemetry is matched by these.
 4. Name the third-party calls it makes (`external`: provider, and an operation prefix when the provider is shared).
 5. Add the edges it takes part in. A count on an edge must come from a stored fact (`measure` says which).
-6. Leave `implemented=False` for a stage that is designed but not built yet: it is listed, never drawn as live.
+6. Add it once it runs: a stage that is only planned is not listed.
 
 Nothing here reads the database, and the frontend never hard-codes a stage: it renders whatever this returns.
 """
@@ -68,7 +68,6 @@ class Node:
     screen: str | None = None
     # Its queue in Running workers (app.services.workers kind), when it has one.
     workers_tab: str | None = None
-    implemented: bool = True
 
     @property
     def primary_type(self) -> str:
@@ -174,8 +173,6 @@ NODES: tuple[Node, ...] = (
          "(LangGraph), keeps only what the resume's own text states, and extracts verifiable evidence the Ranker and "
          "Tailor may cite.", "support", (5, -1), workers=("RESUME_PARSER", "EVIDENCE_EXTRACTION"),
          llm_stages=("RESUME_PARSER",), monitoring_tab="llm", screen="settings", workers_tab="resume_parsing"),
-    Node("compensation", "Compensation", (DET,), "Reads salary from structured posting fields only; the "
-         "description is never mined.", "support", (0, -1), screen="discovery"),
     Node("ai_advisor", "AI Optimization Advisor", (AI, ASYNC), "Analyses LLM telemetry and recommends; it never "
          "changes a model, a route or a setting.", "support", (6, -1), workers=("AI_OPTIMIZATION",),
          llm_stages=("ADVISOR",), monitoring_tab="advisor"),
@@ -233,19 +230,12 @@ NODES: tuple[Node, ...] = (
     Node("submission_confirmation", "Submission confirmation", (DET, OUTCOME), "After the application worker's one "
          "authorized Submit click, the site's own evidence (a successful request to the site, the form gone, its "
          "confirmation) decides CONFIRMED; anything less is UNCERTAIN and waits for you. Never retried, never "
-         "guessed.", "support", (1, -2), workers_tab="application", screen="approvals"),
+         "guessed.", "support", (0, -1), workers_tab="application", screen="approvals"),
     # Email the matcher could not place with confidence (application_inbox.matching): linked to no application until
     # a person decides. A person's correction always wins over the classifier.
     Node("inbox_review", "Email review", (HUMAN,), "Emails the inbox could not match to one application with "
          "confidence, and classifications it was unsure of, wait here for you; your correction overrides the "
          "model's.", "outcome", (0, 2), monitoring_tab="inbox", screen="tracker"),
-    # Planned (docs/architecture/agentic-roadmap.md Phase 7 follow-ups): drawn as planned, never measured.
-    Node("ats_correction_memory", "ATS answer memory", (DET, HUMAN), "Planned: keep the corrections you approve on "
-         "application forms as verified answers, without promoting generated text into facts. Not built yet.",
-         "support", (2, -2), implemented=False),
-    Node("eval_feedback", "Evaluation feedback", (DET,), "Planned: feed offline evaluation results and your "
-         "corrections back to worker configuration as recommendations. Today evaluation runs offline "
-         "(scripts/agent_eval.py) and changes nothing.", "support", (6, 1), implemented=False),
     Node("interview_insights", "Interview preparation", (AI,), "Writes interview preparation from the posting, the "
          "fit analysis and verified evidence, always labelled as generated (never as questions the company asks).",
          "support", (4, 2), workers=("INTERVIEW_INSIGHTS",), llm_stages=("INTERVIEW_INSIGHTS",),
@@ -288,7 +278,6 @@ EDGES: tuple[Edge, ...] = (
     Edge("resume_parser", "ranker", "verified evidence", kind="support"),
     Edge("resume_parser", "retrieval_index", "verified evidence", kind="support"),
     Edge("retrieval_index", "ranker", "retrieval", kind="support"),
-    Edge("compensation", "discovery", "salary enrichment", kind="support"),
     Edge("qualification", "domain_filter", "admits first", kind="support"),
     Edge("qualification", "ranker", "hands to ranking", kind="support"),
     Edge("preparation", "tailor", "hands to tailoring", kind="support"),
@@ -327,7 +316,7 @@ def node_for_worker(worker_type: str | None) -> Node | None:
 
 
 def node_for_llm_stage(stage: str | None) -> Node | None:
-    return next((n for n in NODES if n.implemented and stage and stage in n.llm_stages), None)
+    return next((n for n in NODES if stage and stage in n.llm_stages), None)
 
 
 def node_for_state(state: str | None) -> Node | None:
@@ -359,17 +348,9 @@ def validate() -> list[str]:
 
 
 def public() -> dict[str, Any]:
-    """The whole topology as the API returns it: node types, lanes, nodes and edges. Static, safe to cache.
-
-    Planned stages are listed separately (`reserved`, with their grid position) and are never measured or given a
-    status: the canvas draws them as planned, so a stage that does not run never looks as if it does."""
-    nodes = [n for n in NODES if n.implemented]
-    ids = {n.id for n in nodes}
-    return {"node_types": NODE_TYPES, "lanes": list(LANES),
-            "nodes": [n.public() for n in nodes],
-            "edges": [e.public() for e in EDGES if e.source in ids and e.target in ids],
-            "reserved": [{"id": n.id, "label": n.label, "description": n.description, "lane": n.lane,
-                          "position": list(n.position), "planned": True} for n in NODES if not n.implemented]}
+    """The whole topology as the API returns it: node types, lanes, nodes and edges. Static, safe to cache."""
+    return {"node_types": NODE_TYPES, "lanes": list(LANES), "nodes": [n.public() for n in NODES],
+            "edges": [e.public() for e in EDGES]}
 
 
 __all__ = ["NODES", "EDGES", "NODE_TYPES", "Node", "Edge", "ExternalMatch", "node", "edge", "node_for_worker",

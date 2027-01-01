@@ -1,8 +1,7 @@
-"""Phase 7: one application journey correlated end to end from stored facts, and the rules that keep it honest.
+"""Corrections people make, traces that carry their job, and the reliability figures Monitoring reports.
 
-The journey is a read model (app.services.journey), so these tests write business and telemetry rows directly, as the
-workers and the instrumentation layer would, and read the API back. Nothing calls a model, LiteLLM, Gmail or a site.
-SQLite or TEST_DATABASE_URL; every test uses fresh accounts.
+Rows are written directly, as the workers and the instrumentation layer would. Nothing calls a model, LiteLLM, Gmail or
+a site. SQLite or TEST_DATABASE_URL; every test uses fresh accounts.
 """
 from __future__ import annotations
 
@@ -34,7 +33,6 @@ from app.models import (
 )
 from app.services import (  # noqa: F401  (registers the stage guard)
     application_execution,
-    journey,
     llm,
     model_performance,
     monitoring,
@@ -167,85 +165,6 @@ def seed_journey(uid: int, *, gmail: str = "MATCHED") -> dict[str, int]:
         return {"job": job.id, "application": application.id, "message": msg.id, "packet": packet.id}
 
 
-def test_one_synthetic_application_is_correlated_end_to_end(signed_in):
-    uid = make_user(SessionLocal)
-    ids = seed_journey(uid)
-    out = signed_in(uid).get(f"/api/orchestration/jobs/{ids['job']}/journey").json()
-    assert [s["stage"] for s in out["stages"]] == list(journey.STAGES)
-    by = {s["stage"]: s for s in out["stages"]}
-    assert all(s["status"] == "DONE" for s in out["stages"]), {k: v["status"] for k, v in by.items()}
-    assert by["discovery"]["board"] == "greenhouse"
-    assert by["retrieval"]["retrieval_ms_max"] == 37 and by["retrieval"]["modes"] == {"on": 1}
-    # Actual vs configured: the model that answered, from telemetry; the fallback is the gateway's own fact.
-    calls = {c["stage"]: c for c in by["model"]["calls"]}
-    assert calls["RANKER"]["actual_model"] == "ollama/gpt-oss:20b" and calls["RANKER"]["fallback_used"] is None
-    assert calls["TAILOR"]["actual_model"] == "openai/gpt-4.1-mini" and calls["TAILOR"]["fallback_used"] is True
-    assert calls["TAILOR"]["configured_model"] == "tailor-main"
-    assert by["packet"]["digest_prefix"] == "d" * 12 and by["packet"]["approved_packet_id"] == ids["packet"]
-    assert by["execution"]["mode"] == "GUARDED_AUTO" and by["execution"]["execution_stage"] == "CONFIRMED"
-    assert by["confirmation"]["evidence"] == "verified_browser" and by["confirmation"]["form_gone"] is True
-    assert by["confirmation"]["confirmation_id"] == "AC-12345"
-    assert by["gmail_outcome"]["matched_message_ids"] == [ids["message"]]
-    assert by["gmail_outcome"]["events"][0]["event_type"] == "APPLICATION_REJECTION"
-    assert by["gmail_outcome"]["events"][0]["decided_by"] == "classifier"
-    assert out["trace_ids"] == ["a" * 32]
-    # The rejection is the recruiter's, beside the journey and attributed to nothing.
-    assert out["recruiter_outcome"] == {"stage": "rejected", "status": "applied", "attributed_to_model": False}
-    text = json.dumps(out)
-    for private in PRIVATE:
-        assert private not in text
-
-
-def test_cost_counts_each_call_once_and_unknown_stays_unknown():
-    uid = make_user(SessionLocal)
-    ids = seed_journey(uid)
-    with SessionLocal() as db:
-        db.info["user_id"] = uid
-        cost = journey.journey(db, ids["job"], uid)["cost"]
-    # The ranker's $0.02 is on its LLM row and on the external row it points at: counted once. The embedding's
-    # external row has no LLM row: counted. The tailoring call reported no cost: unpriced, not $0.
-    assert cost["llm_cost"] == pytest.approx(0.02) and cost["external_cost"] == pytest.approx(0.0001)
-    assert cost["cost"] == pytest.approx(0.0201)
-    assert cost["external_rows_linked_to_llm"] == 1 and cost["unpriced"] == 1
-
-
-def test_a_job_with_no_telemetry_is_unknown_not_zero():
-    uid = make_user(SessionLocal)
-    with SessionLocal() as db:
-        db.info["user_id"] = uid
-        job = Job(user_id=uid, source="test", source_ref=uuid.uuid4().hex, title="Backend Engineer", company="Initech")
-        db.add(job)
-        db.commit()
-        out = journey.journey(db, job.id, uid)
-    assert out["unknown_stages"] == [s for s in journey.STAGES if s != "discovery"]
-    assert out["cost"]["cost"] is None and out["cost"]["unpriced"] == 0
-    assert out["recruiter_outcome"]["stage"] is None
-
-
-def test_another_account_cannot_see_the_journey(signed_in):
-    owner, other = make_user(SessionLocal), make_user(SessionLocal)
-    ids = seed_journey(owner)
-    assert signed_in(other).get(f"/api/orchestration/jobs/{ids['job']}/journey").status_code == 404
-    with SessionLocal() as db:
-        db.info["user_id"] = other
-        assert journey.journey(db, ids["job"], other) is None
-    # The other account's own (empty) feedback numbers are not the owner's.
-    fb = signed_in(other).get("/api/monitoring/feedback").json()
-    assert fb["samples"] == 0 and fb["recruiter_outcome"]["submitted"] == 0
-
-
-def test_an_ambiguous_email_waits_for_review_and_is_never_this_applications_outcome():
-    uid = make_user(SessionLocal)
-    ids = seed_journey(uid, gmail="NEEDS_REVIEW")
-    with SessionLocal() as db:
-        db.info["user_id"] = uid
-        gmail = {s["stage"]: s for s in journey.journey(db, ids["job"], uid)["stages"]}["gmail_outcome"]
-        app_row = db.get(Application, ids["application"])
-    assert gmail["status"] == "NEEDS_REVIEW" and gmail["review_message_ids"] == [ids["message"]]
-    assert gmail["matched_message_ids"] == [] and gmail["events"] == []
-    assert app_row.stage == "rejected"  # untouched by the ambiguous message (seeded by the tracker, not by email)
-
-
 def test_a_persons_correction_overrides_the_classifier():
     uid = make_user(SessionLocal)
     ids = seed_journey(uid)
@@ -256,11 +175,8 @@ def test_a_persons_correction_overrides_the_classifier():
         event.corrections = [{"field": "event_type", "old": "APPLICATION_REJECTION", "new": "INTERVIEW_INVITATION",
                               "at": utcnow().isoformat()}]
         db.commit()
-        gmail = {s["stage"]: s for s in journey.journey(db, ids["job"], uid)["stages"]}["gmail_outcome"]
         from app.services.agent_eval import feedback
         rates = feedback.report(db, uid)
-    e = gmail["events"][0]
-    assert (e["event_type"], e["decided_by"], e["classifier_event_type"]) == ("INTERVIEW_INVITATION", "person", "APPLICATION_REJECTION")
     assert rates["by_signal"]["inbox"] == {"corrected": 1, "samples": 1, "rate": 1.0}
     # The correction sets classification_method USER as the service does; the corrected result still counts.
     with SessionLocal() as db:
@@ -324,42 +240,6 @@ def test_retrieval_timing_reaches_the_call_but_never_the_prompt():
     ctx.retrieval = {"retrieval_ms": 12, "retrieval_mode": "on"}
     assert ctx.call_stats()["retrieval_ms"] == 12 and "retrieval" not in ctx.to_dict()
     assert "retrieval" not in json.dumps(ctx.selected_payload(), default=str)
-
-
-def test_the_journey_compares_configuration_as_monitoring_does():
-    """The answering model group is what a configured deployment alias is compared with; the auto router's choice
-    and an unknown side are not a mismatch (review: codex P1)."""
-    uid = make_user(SessionLocal)
-    t = utcnow() - timedelta(minutes=10)
-    with SessionLocal() as db:
-        db.info["user_id"] = uid
-        job = Job(user_id=uid, source="test", source_ref=uuid.uuid4().hex, title="Backend Engineer", company="Acme")
-        db.add(job)
-        db.flush()
-        db.add_all([llm_row(uid, job.id, t),  # ranker-main answered through ollama/gpt-oss:20b: as configured
-                    llm_row(uid, job.id, t + timedelta(seconds=1), stage="TAILOR", configured_model="AUTO_ROUTER",
-                            model_group="tier-1"),
-                    llm_row(uid, job.id, t + timedelta(seconds=2), stage="REVIEWER", model_group="ranker-backup")])
-        db.commit()
-        calls = {c["stage"]: c for c in
-                 {s["stage"]: s for s in journey.journey(db, job.id, uid)["stages"]}["model"]["calls"]}
-    assert calls["RANKER"]["matches_configuration"] is True
-    assert calls["TAILOR"]["matches_configuration"] is None
-    assert calls["REVIEWER"]["matches_configuration"] is False
-
-
-def test_a_submission_recorded_after_an_aborted_intent_is_the_confirmation():
-    """An intent aborted before the click never hides the submission the person recorded afterwards (codex P1)."""
-    uid = make_user(SessionLocal)
-    ids = seed_journey(uid)
-    with SessionLocal() as db:
-        db.info["user_id"] = uid
-        db.query(SubmissionIntent).filter_by(job_id=ids["job"]).update({"status": "ABORTED", "evidence": None})
-        db.query(Application).filter_by(id=ids["application"]).update({"submitted_via": "apply_kit"})
-        db.commit()
-        stage = {s["stage"]: s for s in journey.journey(db, ids["job"], uid)["stages"]}["confirmation"]
-    assert (stage["status"], stage["evidence"], stage["submitted_via"]) == ("DONE", "reported", "apply_kit")
-    assert stage["confirmation_id"] == "AC-12345"
 
 
 def test_only_an_edit_of_a_parsed_posting_counts_as_a_parser_correction():

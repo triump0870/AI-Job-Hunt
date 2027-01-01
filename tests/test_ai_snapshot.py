@@ -115,3 +115,21 @@ def test_rolling_back_to_a_version_that_used_the_auto_router(account):
     assert out["status"] == "APPLIED" and out["version"] == number + 2
     assert account.get("")["draft"]["workers"]["INBOX_CLASSIFIER"]["mode"] == "TIER"
     assert account.get(f"/versions/{version_id}")["snapshot"]["workers"]["INBOX_CLASSIFIER"]["mode"] == "AUTO_ROUTER"
+
+
+def test_retired_workers_and_conditions_are_dropped_from_any_snapshot():
+    """Two workers never sent a request and three conditions never fired. Old versions still name them: reading one
+    leaves them out, so a diff shows no change and a rollback cannot bring them back."""
+    def policy(*conditions):
+        return {"model": "big", "tier": None, "conditions": list(conditions), "confidence_threshold": 0.8}
+
+    before = {"schema": 2, "models": {}, "tiers": {}, "routing": {}, "workers": {
+        "RESUME_MATCHER": worker(), "JOB_NORMALIZATION": worker(), "PLAIN": worker(),
+        "MIXED": worker(escalation=policy("LOW_CONFIDENCE", "AMBIGUOUS", "MANUAL")),
+        "DEAD": worker(escalation=policy("FATAL_REQUIREMENT_UNCERTAIN"))}}
+    saved = copy.deepcopy(before)
+    after = ai_snapshot.upgrade(before)
+    assert set(after["workers"]) == {"PLAIN", "MIXED", "DEAD"} and before == saved
+    assert after["workers"]["MIXED"]["escalation"] == policy("LOW_CONFIDENCE")
+    assert after["workers"]["DEAD"]["escalation"] is None and after["workers"]["PLAIN"] == worker()
+    assert ai_snapshot.upgrade(after) is after

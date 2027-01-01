@@ -398,7 +398,7 @@ def test_gateway_models_land_on_their_platform_with_your_measurements(web, monke
     snapshot = {"workers": {"RANKER": {"mode": "FIXED", "primary_model": "groq/openai/gpt-oss-120b",
                                        "fallback_model": "beam:cloud"}},
                 "models": {"groq/openai/gpt-oss-120b": {}, "beam:cloud": {}}}
-    monkeypatch.setattr(model_resolution, "active_snapshot", lambda uid: (1, snapshot))
+    monkeypatch.setattr(model_resolution, "active_snapshot", lambda uid, route=None: (1, snapshot))
     with SessionLocal() as db:
         db.add_all([AIModel(user_id=user_id, litellm_model_name="groq/openai/gpt-oss-120b", provider="groq",
                             underlying_model="openai/gpt-oss-120b", display_name="Groq 120b"),

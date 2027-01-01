@@ -513,3 +513,50 @@ def test_0075_leaves_every_model_where_it_was(tmp_path):
 
 def test_0075_on_postgresql(migration_engine):
     _check_0075(migration_engine)
+
+
+# ───────────── migration 0076 ─────────────
+
+def _check_0076(engine):
+    """What was there is the LiteLLM setup; a second one fits beside it, and a downgrade removes only that."""
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0075")
+        user = _insert(connection, "users", email="routes@example.com")
+        _insert(connection, "model_tiers", user_id=user, name="FAST", litellm_model_name="fast", enabled=True)
+        _insert(connection, "worker_model_configs", user_id=user, worker_type="RANKER", model_mode="TIER",
+                tier_name="FAST", enabled=True)
+        _insert(connection, "ai_config_versions", user_id=user, version_number=1, configuration_snapshot="{}",
+                source="USER", changed_by="test")
+    tables = _migration_module("0076_ai_routes").TABLES
+
+    def routes(connection):
+        return [[r[0] for r in connection.execute(text(f"SELECT route FROM {t} ORDER BY route"))] for t in tables]
+
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0076")
+        assert routes(connection) == [["litellm"]] * 3
+        _insert(connection, "model_tiers", user_id=user, name="FAST", enabled=True, route="openrouter")
+        _insert(connection, "worker_model_configs", user_id=user, worker_type="RANKER", model_mode="FIXED",
+                enabled=True, route="openrouter")
+        _insert(connection, "ai_config_versions", user_id=user, version_number=2, configuration_snapshot="{}",
+                source="USER", changed_by="test", route="openrouter")
+        assert routes(connection) == [["litellm", "openrouter"]] * 3
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        _insert(connection, "worker_model_configs", user_id=user, worker_type="RANKER", model_mode="FIXED",
+                enabled=True, route="openrouter")
+    with engine.begin() as connection:
+        command.downgrade(alembic_config(connection), "0075")
+        assert connection.execute(text("SELECT tier_name FROM worker_model_configs")).scalars().all() == ["FAST"]
+        assert connection.execute(text("SELECT version_number FROM ai_config_versions")).scalars().all() == [1]
+        command.upgrade(alembic_config(connection), "0076")
+        assert routes(connection) == [["litellm"]] * 3
+
+
+def test_0076_gives_each_route_its_own_setup(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'local.db'}")
+    _check_0076(engine)
+    engine.dispose()
+
+
+def test_0076_on_postgresql(migration_engine):
+    _check_0076(migration_engine)

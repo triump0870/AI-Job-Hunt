@@ -6,7 +6,12 @@
                         └─► refused: nothing changes, version N stays active, the audit says why
     Roll back ──► an old snapshot becomes the draft and is applied as a *new* version (history is immutable)
 
-A model is served by the account's LiteLLM or by a saved connection (app.services.ai_connections).
+Each route — LiteLLM, or OpenRouter directly — has its own setup: its own workers, tiers and versions, made only of its
+own models (model_resolution.ROUTES). Everything here works on the setup of the route in use unless told otherwise, so
+switching route swaps the whole setup and never mixes two.
+
+On the LiteLLM route a model is served by the account's LiteLLM or by a saved connection (app.services.ai_connections),
+the same one for the whole setup.
 
 Nothing here changes LiteLLM: Job Hunt OS lists its models and sends it requests, and LiteLLM is configured in
 LiteLLM. Workers never read the draft; app.services.model_resolution reads only the latest version. Every attempt to
@@ -174,6 +179,26 @@ def connection_ids(db: Session, user_id: int) -> set[int]:
                                                         AIConnection.removed_at.is_(None))).all())
 
 
+def current_route(db: Session, user_id: int) -> str:
+    """The route whose setup the account's workers use now (model_resolution.ROUTES). Read-only."""
+    from app.services.ai_config import resolve as resolve_ai_config
+    from app.services.user_settings import ai_overrides
+
+    return model_resolution.route_of(resolve_ai_config(get_settings(), ai_overrides(db, user_id))["llm_provider"])
+
+
+def _served(row: AIModel, route: str) -> bool:
+    return model_resolution.on_route(row.litellm_model_name, {
+        "provider": row.provider, "underlying_model": row.underlying_model, "connection_id": row.connection_id,
+        "model_type": row.model_type, "source": row.source, "present_in_litellm": row.present_in_litellm}, route)
+
+
+def _foreign(db: Session, user_id: int, route: str) -> set[str]:
+    """Catalog models that belong to another route than this one."""
+    return {m.litellm_model_name for m in db.scalars(select(AIModel).where(AIModel.user_id == user_id)).all()
+            if not _served(m, route)}
+
+
 def catalog_ready(db: Session, user_id: int) -> bool:
     """Whether catalog models can be asked at all: LiteLLM has an address, or a connection is saved. Read-only."""
     return bool(gateway_settings(db, user_id)[0]) or bool(connection_ids(db, user_id))
@@ -249,7 +274,7 @@ def api_for(db: Session, user_id: int, service: str = "admin") -> LiteLLMAPI:
     url, key = base_url(conn), api_key(db, conn)
     db.commit()
     if not url:
-        raise AIConfigError("Add the LiteLLM base URL first (AI Orchestration → Models → LiteLLM connection)")
+        raise AIConfigError("Add the LiteLLM base URL first (AI Orchestration → Models & routing → Settings)")
     return LiteLLMAPI(url, key, user_id=user_id, service=service)
 
 
@@ -298,15 +323,147 @@ def _locked_connection(db: Session, user_id: int) -> LiteLLMConnection:
 
 # ───────────── seeding (the migration from .env and saved stage models) ─────────────
 
-def ensure_seeded(db: Session, user_id: int) -> bool:
-    """Create the account's AI configuration once, from its existing settings. True when this call created it.
+def _seeded(db: Session, user_id: int, route: str) -> bool:
+    return db.scalar(select(AIConfigVersion.id).where(AIConfigVersion.user_id == user_id,
+                                                      AIConfigVersion.route == route).limit(1)) is not None
+
+
+def _next_version(db: Session, user_id: int) -> int:
+    """Versions are numbered per account, across its routes, so a number names one configuration."""
+    return int(db.scalar(select(func.max(AIConfigVersion.version_number))
+                         .where(AIConfigVersion.user_id == user_id)) or 0) + 1
+
+
+def ensure_seeded(db: Session, user_id: int, route: str | None = None) -> bool:
+    """Create the setup of a route (by default the one in use) if the account has none. True when this call did."""
+    route = route or current_route(db, user_id)
+    if _seeded(db, user_id, route):
+        return False
+    return _seed_openrouter(db, user_id) if route == model_resolution.OPENROUTER else _seed_litellm(db, user_id)
+
+
+def route_changed(db: Session, user_id: int) -> None:
+    """The account's AI provider changed: its workers use the new route's setup from the next request, and a screen
+    that still shows the old one can save nothing over it. Commits."""
+    _bump(db, user_id, None)
+    db.commit()
+    model_resolution.invalidate(user_id)
+    ensure_seeded(db, user_id)
+
+
+def _seed_openrouter(db: Session, user_id: int) -> bool:
+    """The OpenRouter setup, from what the account's workers really use on that route today, so nothing changes model
+    by having a setup of its own: an assignment to an OpenRouter model and its OpenRouter backups, else the stage model
+    from Settings, else nothing — such a worker follows the default model. Worker settings that never applied there
+    (temperature, limits, escalation) stay blank. OpenRouter models leave the LiteLLM setup, which cannot serve them."""
+    from app.services.ai_config import resolve as resolve_ai_config
+    from app.services.user_settings import ai_overrides
+
+    litellm, openrouter = model_resolution.ROUTES
+    ensure_seeded(db, user_id, litellm)
+    connection_for(db, user_id)
+    try:
+        mixed = snapshot_of(active_version(db, user_id, litellm))
+        ours = {m.litellm_model_name for m in db.scalars(select(AIModel).where(
+            AIModel.user_id == user_id, AIModel.enabled.is_(True), AIModel.removed_at.is_(None))).all()
+            if _served(m, openrouter)}
+        ai = resolve_ai_config(get_settings(), {**ai_overrides(db, user_id), "llm_provider": openrouter})
+        known = set(db.scalars(select(AIModel.litellm_model_name).where(AIModel.user_id == user_id)).all())
+        imported: list[dict[str, Any]] = []
+        stamp = {"created_at": utcnow(), "updated_at": utcnow()}
+        tiers = {**{name: {"description": text} for name, text, _env in DEFAULT_TIERS}, **(mixed.get("tiers") or {})}
+        for name, tier in tiers.items():
+            model = tier.get("model") if tier.get("model") in ours and tier.get("enabled", True) else None
+            db.add(ModelTier(user_id=user_id, route=openrouter, name=name, description=tier.get("description") or "",
+                             litellm_model_name=model, enabled=True, **stamp))
+        for worker in WORKERS.values():
+            config = (mixed.get("workers") or {}).get(worker.worker_type) or {}
+            assigned = model_resolution.resolve_model(mixed, worker.worker_type)[0]
+            mode, primary, tier, backups = "FIXED", None, None, []
+            if worker.capability == "CHAT" and assigned in ours:
+                mode, primary, tier = config.get("mode") or "TIER", config.get("primary_model"), config.get("tier")
+                backups = [b for b in dict.fromkeys((config.get("fallback_model"),
+                                                     *(config.get("secondary_models") or [])))
+                           if b in ours and b != assigned]
+                if mode != "FIXED":
+                    primary, tier = None, tier or model_resolution.DEFAULT_TIER
+            elif worker.legacy_stage and ai["stage_models"].get(worker.legacy_stage) not in (None, "", ai["model"]):
+                stage_model = ai["stage_models"][worker.legacy_stage]
+                primary = assigned = model_resolution.OPENROUTER_PREFIX + stage_model
+                if primary not in known:
+                    known.add(primary)
+                    db.add(AIModel(user_id=user_id, litellm_model_name=primary, display_name=stage_model,
+                                   provider=openrouter, underlying_model=stage_model, source="OPENROUTER",
+                                   model_type="CUSTOM", **stamp))
+            if primary or tier:
+                imported.append({"path": f"workers.{worker.worker_type}.primary_model", "after": assigned})
+            db.add(WorkerModelConfig(user_id=user_id, route=openrouter, worker_type=worker.worker_type,
+                                     model_mode=mode, primary_model=primary, tier_name=tier,
+                                     fallback_model=backups[0] if backups else None,
+                                     secondary_models=backups[1:] or None,
+                                     use_structured_output=worker.capability == "CHAT",
+                                     enabled=not worker.optional, **stamp))
+        db.flush()
+        number = _next_version(db, user_id)
+        summary = "OpenRouter setup created from the models your workers use there"
+        db.add(AIConfigVersion(user_id=user_id, route=openrouter, version_number=number,
+                               configuration_snapshot=draft_snapshot(db, user_id, openrouter), changed_by="system",
+                               source="MIGRATION", change_summary=summary, changes=imported, created_at=utcnow()))
+        audit(db, user_id, "SEED", source="MIGRATION", actor="system", version_number=number, changes=imported)
+        db.flush()
+        _take_openrouter_out(db, user_id)
+        db.commit()
+    except IntegrityError:  # another request seeded this route at the same time
+        db.rollback()
+        return False
+    model_resolution.invalidate(user_id)
+    return True
+
+
+def _take_openrouter_out(db: Session, user_id: int) -> None:
+    """Models only OpenRouter serves leave the LiteLLM setup, as a new version of it. A worker that was on one goes
+    back to its default tier. Does not commit."""
+    litellm = model_resolution.LITELLM
+    gone, dropped = _foreign(db, user_id, litellm), []
+    for tier in db.scalars(select(ModelTier).where(ModelTier.user_id == user_id, ModelTier.route == litellm)).all():
+        if tier.litellm_model_name in gone:
+            dropped.append(tier.litellm_model_name)
+            tier.litellm_model_name = None
+    for row in db.scalars(select(WorkerModelConfig).where(WorkerModelConfig.user_id == user_id,
+                                                          WorkerModelConfig.route == litellm)).all():
+        worker = WORKERS.get(row.worker_type)
+        if row.primary_model in gone:
+            dropped.append(row.primary_model)
+            row.primary_model = None
+            if row.model_mode == "FIXED" and worker is not None and not worker.optional:
+                row.model_mode, row.tier_name = "TIER", row.tier_name or worker.default_tier
+        backups = [b for b in (row.fallback_model, *(row.secondary_models or [])) if b]
+        kept = [b for b in backups if b not in gone]
+        if kept != backups:
+            dropped += [b for b in backups if b in gone]
+            row.fallback_model, row.secondary_models = (kept[0] if kept else None), kept[1:] or None
+        if (row.escalation or {}).get("model") in gone:
+            dropped.append(row.escalation["model"])
+            row.escalation = None
+    if not dropped:
+        return
+    db.flush()
+    before, after = snapshot_of(active_version(db, user_id, litellm)), draft_snapshot(db, user_id, litellm)
+    number = _next_version(db, user_id)
+    db.add(AIConfigVersion(user_id=user_id, route=litellm, version_number=number, configuration_snapshot=after,
+                           changed_by="system", source="MIGRATION", created_at=utcnow(),
+                           changes=redact_value(diff(before, after)),
+                           change_summary="OpenRouter models moved to the OpenRouter setup: "
+                                          + ", ".join(sorted(set(dropped)))[:1900]))
+
+
+def _seed_litellm(db: Session, user_id: int) -> bool:
+    """The LiteLLM setup, once, from the account's existing settings.
 
     Nothing an install relies on is discarded: stage models saved in Settings and RANK_MODEL / TAILOR_MODEL /
     REVIEW_MODEL / FOLLOWUP_MODEL keep working in direct-provider mode exactly as before, and in LiteLLM gateway
     mode they become the matching workers' FIXED assignments. The result is recorded as version 1 (MIGRATION).
     """
-    if db.scalar(select(AIConfigVersion.id).where(AIConfigVersion.user_id == user_id).limit(1)) is not None:
-        return False
     from app.services.ai_config import resolve as resolve_ai_config
     from app.services.user_settings import ai_overrides
 
@@ -318,7 +475,8 @@ def ensure_seeded(db: Session, user_id: int) -> bool:
         for name, description, env_name in DEFAULT_TIERS:
             model = (getattr(settings, env_name, None) or "").strip() or None
             tiers[name] = model
-            if db.scalar(select(ModelTier.id).where(ModelTier.user_id == user_id, ModelTier.name == name)) is None:
+            if db.scalar(select(ModelTier.id).where(ModelTier.user_id == user_id, ModelTier.name == name,
+                                                    ModelTier.route == model_resolution.LITELLM)) is None:
                 db.add(ModelTier(user_id=user_id, name=name, description=description, litellm_model_name=model,
                                  enabled=True, created_at=utcnow(), updated_at=utcnow()))
             if model:
@@ -331,7 +489,8 @@ def ensure_seeded(db: Session, user_id: int) -> bool:
                       "followup": settings.followup_model}
         referenced = {m for m in tiers.values() if m}
         existing = set(db.scalars(select(WorkerModelConfig.worker_type)
-                                  .where(WorkerModelConfig.user_id == user_id)).all())
+                                  .where(WorkerModelConfig.user_id == user_id,
+                                         WorkerModelConfig.route == model_resolution.LITELLM)).all())
         for worker in WORKERS.values():
             if worker.worker_type in existing:
                 continue
@@ -356,14 +515,15 @@ def ensure_seeded(db: Session, user_id: int) -> bool:
             db.add(AIModel(user_id=user_id, display_name=name, litellm_model_name=name, source="SEED",
                            model_type="CUSTOM", created_at=utcnow(), updated_at=utcnow()))
         db.flush()
-        snapshot = draft_snapshot(db, user_id)
+        snapshot = draft_snapshot(db, user_id, model_resolution.LITELLM)
+        number = _next_version(db, user_id)
         summary = "Initial AI model configuration" + (
             f" imported from existing settings: {', '.join(i['path'] + '=' + str(i['after']) for i in imported)}"
             if imported else " from defaults")
-        db.add(AIConfigVersion(user_id=user_id, version_number=1, configuration_snapshot=snapshot,
+        db.add(AIConfigVersion(user_id=user_id, version_number=number, configuration_snapshot=snapshot,
                                changed_by="system", source="MIGRATION", change_summary=summary[:2000],
                                changes=imported, created_at=utcnow()))
-        audit(db, user_id, "SEED", source="MIGRATION", actor="system", version_number=1, changes=imported)
+        audit(db, user_id, "SEED", source="MIGRATION", actor="system", version_number=number, changes=imported)
         db.commit()
     except IntegrityError:  # another request seeded this account at the same time
         db.rollback()
@@ -426,30 +586,42 @@ def routing_snapshot(row: AIRoutingConfig | None) -> dict[str, Any]:
     return {"send_metadata": True if row is None else row.send_metadata}
 
 
-def draft_snapshot(db: Session, user_id: int) -> dict[str, Any]:
-    """The desired configuration, in the same shape a version stores."""
-    models = db.scalars(select(AIModel).where(AIModel.user_id == user_id, AIModel.removed_at.is_(None))
+def draft_snapshot(db: Session, user_id: int, route: str | None = None) -> dict[str, Any]:
+    """The desired configuration of a route (by default the one in use), in the same shape a version stores. It holds
+    that route's models only."""
+    route = route or current_route(db, user_id)
+    every = db.scalars(select(AIModel).where(AIModel.user_id == user_id, AIModel.removed_at.is_(None))
                         .order_by(AIModel.litellm_model_name)).all()
-    tiers = db.scalars(select(ModelTier).where(ModelTier.user_id == user_id).order_by(ModelTier.name)).all()
-    workers = db.scalars(select(WorkerModelConfig).where(WorkerModelConfig.user_id == user_id)
+    elsewhere = _foreign(db, user_id, route)
+    models = {m.litellm_model_name: model_snapshot(m) for m in every if m.litellm_model_name not in elsewhere}
+    for entry in models.values():  # a model on both routes keeps its fallbacks of each apart
+        entry["fallback_models"] = [m for m in entry["fallback_models"] if m not in elsewhere]
+    tiers = db.scalars(select(ModelTier).where(ModelTier.user_id == user_id, ModelTier.route == route)
+                       .order_by(ModelTier.name)).all()
+    workers = db.scalars(select(WorkerModelConfig).where(WorkerModelConfig.user_id == user_id,
+                                                         WorkerModelConfig.route == route)
                          .order_by(WorkerModelConfig.worker_type)).all()
     routing = db.scalar(select(AIRoutingConfig).where(AIRoutingConfig.user_id == user_id))
-    return {"schema": ai_snapshot.SCHEMA,
-            "models": {m.litellm_model_name: model_snapshot(m) for m in models},
-            "tiers": {t.name: {"description": t.description, "model": t.litellm_model_name, "enabled": t.enabled}
-                      for t in tiers},
-            "workers": {w.worker_type: worker_snapshot(w) for w in workers},
-            "routing": routing_snapshot(routing)}
+    return ai_snapshot.upgrade({
+        "schema": ai_snapshot.SCHEMA,
+        "route": route,
+        "models": models,
+        "tiers": {t.name: {"description": t.description, "model": t.litellm_model_name, "enabled": t.enabled}
+                  for t in tiers},
+        "workers": {w.worker_type: worker_snapshot(w) for w in workers},
+        "routing": routing_snapshot(routing)})
 
 
-def active_version(db: Session, user_id: int) -> AIConfigVersion | None:
-    return db.scalar(select(AIConfigVersion).where(AIConfigVersion.user_id == user_id)
+def active_version(db: Session, user_id: int, route: str | None = None) -> AIConfigVersion | None:
+    """The latest applied configuration of a route, by default the one in use."""
+    route = route or current_route(db, user_id)
+    return db.scalar(select(AIConfigVersion).where(AIConfigVersion.user_id == user_id, AIConfigVersion.route == route)
                      .order_by(AIConfigVersion.version_number.desc()).limit(1))
 
 
 def snapshot_of(version: AIConfigVersion | None) -> dict[str, Any]:
     """A version's configuration in the current snapshot shape, whatever shape it was written in."""
-    return ai_snapshot.upgrade(version.configuration_snapshot) if version else {}
+    return {**ai_snapshot.upgrade(version.configuration_snapshot), "route": version.route} if version else {}
 
 
 def _flatten(value: Any, prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
@@ -478,8 +650,8 @@ def _label(path: tuple[str, ...]) -> str:
 def diff(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
     """Every configured value that differs, plus each worker whose *effective* model changes as a result."""
     before, after = ai_snapshot.upgrade(before), ai_snapshot.upgrade(after)
-    left, right = _flatten({k: v for k, v in (before or {}).items() if k != "schema"}), \
-        _flatten({k: v for k, v in (after or {}).items() if k != "schema"})
+    left, right = _flatten({k: v for k, v in (before or {}).items() if k not in ("schema", "route")}), \
+        _flatten({k: v for k, v in (after or {}).items() if k not in ("schema", "route")})
     changes = []
     for path in sorted(set(left) | set(right)):
         if not path or left.get(path) == right.get(path):
@@ -610,11 +782,35 @@ def _validate_embedder(base: str, config: dict[str, Any], model: str | None, mod
                              "discovery, test the model, or set its embedding dimensions"))
 
 
+def _one_place(chains: dict[str, model_resolution.ResolvedWorker], errors: list[dict[str, str]]) -> None:
+    """One setup, one place that serves it: LiteLLM, or one saved connection. Two never stand in for each other."""
+    used = {base: worker.places() for base, worker in chains.items()}
+    counts: dict[int | None, int] = {}
+    for places in used.values():
+        for place in places.values():
+            counts[place] = counts.get(place, 0) + 1
+    if len(counts) < 2:
+        return
+    home = max(counts, key=lambda place: (counts[place], place is None))
+    for base, places in used.items():
+        for name, place in places.items():
+            if place != home:
+                errors.append(_issue(f"{base}.primary_model", f"{name} is served by "
+                                     f"{'LiteLLM' if place is None else 'a saved connection'}, but the rest of this "
+                                     f"setup by {'LiteLLM' if home is None else 'another connection'}. Serve every "
+                                     "model from one place"))
+
+
 def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway: bool = True,
-             connection_ready: bool = True, connections: set[int] | None = None) -> dict[str, Any]:
+             connection_ready: bool = True, connections: set[int] | None = None,
+             foreign: set[str] | None = None) -> dict[str, Any]:
     """Errors block an Apply; warnings are shown and allowed. Hard blocks only where correctness requires them.
 
-    `connection_ready`: LiteLLM has an address. `connections`: the saved connections that can serve a model."""
+    `connection_ready`: LiteLLM has an address. `connections`: the saved connections that can serve a model.
+    `foreign`: catalog models of another route, which this setup may not name."""
+    openrouter = snapshot.get("route") == model_resolution.OPENROUTER
+    gateway = gateway and not openrouter
+    foreign = foreign or set()
     connections = connections or set()
     errors: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -628,6 +824,16 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
         if not name:
             return None
         entry = models.get(name)
+        if name in foreign or (openrouter and entry is None):
+            errors.append(_issue(path, f"{what.capitalize()} {name} "
+                                 + ("is not one of your OpenRouter models, and this route uses only those"
+                                    if openrouter else "is an OpenRouter model LiteLLM does not serve; this route uses "
+                                                       "only LiteLLM's models")))
+            return None
+        if openrouter:
+            if not entry.get("enabled", True):
+                errors.append(_issue(path, f"{what.capitalize()} {name} is disabled"))
+            return entry
         served_by = (entry or {}).get("connection_id")
         if served_by is not None:
             if served_by not in connections:
@@ -649,9 +855,7 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
             return None
         if entry is not None and not entry.get("enabled", True):
             errors.append(_issue(path, f"{what.capitalize()} {name} is disabled"))
-        # A model synced from OpenRouter is called directly on the direct route; it needs LiteLLM only on the gateway.
-        if live.known and name not in live.names and (
-                gateway or not model_resolution.is_openrouter_model(name, entry)):
+        if live.known and name not in live.names:
             errors.append(_issue(path, f"{what.capitalize()} {name} is not served by LiteLLM"))
         return entry
 
@@ -686,6 +890,7 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
 
     fallback_edges = _router_fallback_edges(live.router_settings)
     resolved: dict[str, str | None] = {}
+    chains: dict[str, model_resolution.ResolvedWorker] = {}
     for worker_type, config in (snapshot.get("workers") or {}).items():
         base = f"workers.{worker_type}"
         worker = WORKERS.get(worker_type)
@@ -697,7 +902,7 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
             continue
         if not config.get("enabled", True):
             continue
-        if mode == "FIXED" and not config.get("primary_model"):
+        if mode == "FIXED" and not config.get("primary_model") and not openrouter:
             errors.append(_issue(f"{base}.primary_model", "FIXED mode needs a primary model"))
         if mode == "TIER" and config.get("tier") and config["tier"] not in tiers:
             errors.append(_issue(f"{base}.tier", f"Tier {config['tier']} does not exist"))
@@ -706,11 +911,14 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
         if worker is not None and worker.capability == "EMBEDDING":
             _validate_embedder(base, config, model, models, check_model, errors, warnings)
             continue
+        if model is None and openrouter and not _configured:
+            model = ""  # nobody assigned one: it follows the default model
         if model is None:
-            (errors if gateway else warnings).append(
+            (errors if gateway or openrouter else warnings).append(
                 _issue(f"{base}.mode", f"{label(worker_type)} has no usable model ({note or 'nothing assigned'})"))
             continue
         entry = check_model(f"{base}.primary_model" if mode == "FIXED" else f"{base}.tier", model)
+        chains[base] = model_resolution.resolve(snapshot, worker_type)
         caps = entry or {}
         if caps.get("model_type") == "EMBEDDING":
             errors.append(_issue(f"{base}.primary_model" if mode == "FIXED" else f"{base}.tier",
@@ -765,7 +973,7 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
             elif caps.get("supports_reasoning") is None:
                 warnings.append(_issue(f"{base}.reasoning_effort", f"It is not known whether {model} supports "
                                        "reasoning effort, so it will not be sent until discovery confirms it"))
-        if worker and worker.structured_output_required:
+        if worker and worker.structured_output_required and model:
             if not config.get("use_structured_output", True):
                 warnings.append(_issue(f"{base}.use_structured_output", f"{label(worker_type)} parses typed JSON; "
                                        "turning structured output off makes schema failures more likely"))
@@ -798,6 +1006,7 @@ def validate(snapshot: dict[str, Any], *, live: LiveState | None = None, gateway
             if "LOW_CONFIDENCE" in (policy.get("conditions") or ()) and threshold is None:
                 errors.append(_issue(f"{base}.escalation", "LOW_CONFIDENCE needs a confidence threshold"))
 
+    _one_place(chains, errors)
     if resolved.get("REVIEWER") and resolved.get("REVIEWER") == resolved.get("TAILOR"):
         warnings.append(_issue("workers.REVIEWER", "Reviewer and Tailor use the same model; a different model "
                                "family gives a more independent review (optional)"))
@@ -873,13 +1082,17 @@ def update_worker(db: Session, user_id: int, worker_type: str, changes: dict[str
     ensure_seeded(db, user_id)
     if worker_type not in WORKERS:
         raise NotFound(f"Unknown worker {worker_type}")
+    route = current_route(db, user_id)
     conn = _bump(db, user_id, expected_revision)
     row = db.scalar(select(WorkerModelConfig).where(WorkerModelConfig.user_id == user_id,
+                                                    WorkerModelConfig.route == route,
                                                     WorkerModelConfig.worker_type == worker_type))
     if row is None:
         worker = WORKERS[worker_type]
-        row = WorkerModelConfig(user_id=user_id, worker_type=worker_type, model_mode=worker.default_mode,
-                                tier_name=None if worker.optional else worker.default_tier,
+        unassigned = worker.optional or route == model_resolution.OPENROUTER
+        row = WorkerModelConfig(user_id=user_id, route=route, worker_type=worker_type,
+                                model_mode="FIXED" if unassigned else worker.default_mode,
+                                tier_name=None if unassigned else worker.default_tier,
                                 use_structured_output=worker.capability == "CHAT",
                                 created_at=utcnow(), updated_at=utcnow())
         db.add(row)
@@ -926,9 +1139,11 @@ def upsert_tier(db: Session, user_id: int, name: str, changes: dict[str, Any],
     if not TIER_NAME.match(name):
         raise AIConfigError("Tier names are upper-case letters, digits and underscores (e.g. FAST)")
     conn = _bump(db, user_id, expected_revision)
-    row = db.scalar(select(ModelTier).where(ModelTier.user_id == user_id, ModelTier.name == name))
+    route = current_route(db, user_id)
+    row = db.scalar(select(ModelTier).where(ModelTier.user_id == user_id, ModelTier.route == route,
+                                            ModelTier.name == name))
     if row is None:
-        row = ModelTier(user_id=user_id, name=name, description="", enabled=True, created_at=utcnow(),
+        row = ModelTier(user_id=user_id, route=route, name=name, description="", enabled=True, created_at=utcnow(),
                         updated_at=utcnow())
         db.add(row)
     if "litellm_model_name" in changes:
@@ -941,21 +1156,6 @@ def upsert_tier(db: Session, user_id: int, name: str, changes: dict[str, Any],
     db.commit()
     return {"tier": {"name": row.name, "description": row.description, "model": row.litellm_model_name,
                      "enabled": row.enabled}, "draft_revision": conn.draft_revision}
-
-
-def delete_tier(db: Session, user_id: int, name: str, expected_revision: int | None = None) -> dict[str, Any]:
-    ensure_seeded(db, user_id)
-    in_use = db.scalars(select(WorkerModelConfig.worker_type).where(
-        WorkerModelConfig.user_id == user_id, WorkerModelConfig.tier_name == name)).all()
-    if in_use:
-        raise AIConfigError(f"Tier {name} is used by {', '.join(label(w) for w in in_use)}")
-    conn = _bump(db, user_id, expected_revision)
-    deleted = db.execute(delete(ModelTier).where(ModelTier.user_id == user_id, ModelTier.name == name)).rowcount
-    if not deleted:
-        db.rollback()
-        raise NotFound(f"Tier {name} does not exist")
-    db.commit()
-    return {"deleted": name, "draft_revision": conn.draft_revision}
 
 
 def update_model(db: Session, user_id: int, name: str, changes: dict[str, Any],
@@ -989,15 +1189,20 @@ def update_model(db: Session, user_id: int, name: str, changes: dict[str, Any],
                 clean[k] = bool(v) if k in CAPABILITIES else _number(v, k, int)
             row.overrides = clean or None
         elif key == "fallback_models":
+            elsewhere = _foreign(db, user_id, current_route(db, user_id))
+            others = [m for m in row.fallback_models or [] if m in elsewhere]  # its fallbacks on the other route
             if value in (None, ""):
-                row.fallback_models = None
+                row.fallback_models = others or None
                 continue
             if not isinstance(value, (list, tuple)) or len(value) > MAX_MODEL_FALLBACKS:
                 raise AIConfigError(f"Fallback models: a list of up to {MAX_MODEL_FALLBACKS} model names")
             names = [m for m in (_clean_model_name(v, "Fallback model") for v in value) if m]
             if name in names:
                 raise AIConfigError("A model cannot fall back to itself")
-            row.fallback_models = list(dict.fromkeys(names)) or None
+            if elsewhere.intersection(names):
+                raise AIConfigError(f"{', '.join(sorted(elsewhere.intersection(names)))}: not on the route in use, so "
+                                    "it cannot be a fallback here")
+            row.fallback_models = [*dict.fromkeys(names), *others] or None
         elif key == "rest_seconds":
             row.rest_seconds = None if value in (None, "") else _number(value, "rest_seconds", int)
         else:
@@ -1013,8 +1218,12 @@ def drop_backup_uses(db: Session, user_id: int, name: str) -> list[str]:
     model, a tier and escalation are left alone. Returns what changed, worded like
     `model_references`."""
     out: list[str] = []
-    workers = db.scalars(select(WorkerModelConfig).where(WorkerModelConfig.user_id == user_id)).all()
+    route = current_route(db, user_id)
+    workers = db.scalars(select(WorkerModelConfig).where(WorkerModelConfig.user_id == user_id,
+                                                         WorkerModelConfig.route == route)).all()
     for row in sorted(workers, key=lambda w: w.worker_type):
+        if row.worker_type in ai_snapshot.RETIRED_WORKERS:
+            continue
         backups = [b for b in (row.fallback_model, *(row.secondary_models or [])) if b]
         if name not in backups:
             continue
@@ -1062,7 +1271,13 @@ def remove_model(db: Session, user_id: int, name: str, expected_revision: int | 
     conn = _bump(db, user_id, expected_revision)
     dropped = drop_backup_uses(db, user_id, name)
     db.flush()
-    references = model_references(draft_snapshot(db, user_id), name)
+    route = current_route(db, user_id)
+    references = model_references(draft_snapshot(db, user_id, route), name)
+    for other in model_resolution.ROUTES:  # a model both routes serve
+        if other != route:
+            references += [f"{use} in the other route's setup"
+                           for use in model_references(draft_snapshot(db, user_id, other), name)
+                           if not use.endswith("'s fallbacks")]
     if references:
         db.rollback()  # a refused removal keeps its backups too
         raise ConfigConflict(f"{name} is still used by: {', '.join(references)}. Change those first.",
@@ -1090,12 +1305,15 @@ def restore_model(db: Session, user_id: int, name: str, expected_revision: int |
 def write_snapshot_to_draft(db: Session, user_id: int, snapshot: dict[str, Any]) -> None:
     """Make a stored snapshot the draft again (roll back). Discovered facts about models are left as they are."""
     snapshot = ai_snapshot.upgrade(snapshot)
+    route = snapshot.get("route") or current_route(db, user_id)
+    elsewhere = _foreign(db, user_id, route)
     _bump(db, user_id, None)
     workers = {w.worker_type: w for w in db.scalars(select(WorkerModelConfig)
-                                                    .where(WorkerModelConfig.user_id == user_id)).all()}
+                                                    .where(WorkerModelConfig.user_id == user_id,
+                                                           WorkerModelConfig.route == route)).all()}
     for worker_type, config in (snapshot.get("workers") or {}).items():
-        row = workers.get(worker_type) or WorkerModelConfig(user_id=user_id, worker_type=worker_type,
-                                                            created_at=utcnow())
+        row = workers.get(worker_type) or WorkerModelConfig(user_id=user_id, route=route,
+                                                            worker_type=worker_type, created_at=utcnow())
         row.model_mode, row.primary_model, row.tier_name = config.get("mode") or "TIER", config.get("primary_model"), \
             config.get("tier")
         for name in ("fallback_model", "secondary_models", "temperature", "max_output_tokens", "context_window",
@@ -1106,13 +1324,14 @@ def write_snapshot_to_draft(db: Session, user_id: int, snapshot: dict[str, Any])
         row.enabled = config.get("enabled", True)
         row.updated_at = utcnow()
         db.add(row)
-    tiers = {t.name: t for t in db.scalars(select(ModelTier).where(ModelTier.user_id == user_id)).all()}
+    tiers = {t.name: t for t in db.scalars(select(ModelTier).where(ModelTier.user_id == user_id,
+                                                                       ModelTier.route == route)).all()}
     wanted = snapshot.get("tiers") or {}
     for name, row in tiers.items():
         if name not in wanted:
             db.delete(row)
     for name, tier in wanted.items():
-        row = tiers.get(name) or ModelTier(user_id=user_id, name=name, created_at=utcnow())
+        row = tiers.get(name) or ModelTier(user_id=user_id, route=route, name=name, created_at=utcnow())
         row.description, row.litellm_model_name, row.enabled = tier.get("description") or "", tier.get("model"), \
             tier.get("enabled", True)
         row.updated_at = utcnow()
@@ -1138,7 +1357,8 @@ def write_snapshot_to_draft(db: Session, user_id: int, snapshot: dict[str, Any])
         row.model_type = entry.get("model_type") or "CUSTOM"
         row.overrides = entry.get("overrides") or None
         row.removed_at = None  # rolling back to a version that had it brings it back
-        row.fallback_models = list(entry.get("fallback_models") or []) or None
+        others = [m for m in row.fallback_models or [] if m in elsewhere]
+        row.fallback_models = [*(entry.get("fallback_models") or []), *others] or None
         row.rest_seconds = entry.get("rest_seconds")
         if row.id is None or moved:  # served from elsewhere again: what was known about it there comes back too
             for key in ("provider", "underlying_model", "max_context_window", *OVERRIDABLE):
@@ -1153,13 +1373,6 @@ def write_snapshot_to_draft(db: Session, user_id: int, snapshot: dict[str, Any])
 
 # ───────────── preview, apply, roll back ─────────────
 
-def _gateway_on(db: Session, user_id: int) -> bool:
-    from app.services.ai_config import resolve as resolve_ai_config
-    from app.services.user_settings import ai_overrides
-
-    return resolve_ai_config(get_settings(), ai_overrides(db, user_id))["llm_provider"] == "litellm"
-
-
 @dataclass
 class _Checked:
     """A validated draft: what was checked, and against which revision and version."""
@@ -1169,6 +1382,7 @@ class _Checked:
     report: dict[str, Any]
     revision: int
     version: int
+    route: str
 
 
 def _check(db: Session, user_id: int, live: LiveState | None) -> _Checked:
@@ -1177,18 +1391,21 @@ def _check(db: Session, user_id: int, live: LiveState | None) -> _Checked:
     SQLite has one writer, and telemetry for the LiteLLM calls made here is written from its own session, so no
     transaction (and certainly no row lock) may be held across network I/O.
     """
-    ensure_seeded(db, user_id)
+    route = current_route(db, user_id)
+    ensure_seeded(db, user_id, route)
     conn = connection_for(db, user_id)
-    active = active_version(db, user_id)
-    draft, before = draft_snapshot(db, user_id), snapshot_of(active)
+    active = active_version(db, user_id, route)
+    draft, before = draft_snapshot(db, user_id, route), snapshot_of(active)
     revision, version = conn.draft_revision, active.version_number if active else 0
-    gateway, url, key = _gateway_on(db, user_id), base_url(conn), api_key(db, conn)
-    connections = connection_ids(db, user_id)
+    gateway, url, key = gateway_status(db, user_id)["gateway_enabled"], base_url(conn), api_key(db, conn)
+    connections, foreign = connection_ids(db, user_id), _foreign(db, user_id, route)
     db.commit()  # end the read transaction before talking to LiteLLM
+    if route == model_resolution.OPENROUTER:
+        live = LiveState()  # nothing of LiteLLM's applies here
     live = live or load_live_from(url, key, user_id)
     report = validate(draft, live=live, gateway=gateway, connection_ready=bool(url),
-                      connections=connections)
-    return _Checked(draft, diff(before, draft), report, revision, version)
+                      connections=connections, foreign=foreign)
+    return _Checked(draft, diff(before, draft), report, revision, version, route)
 
 
 def preview(db: Session, user_id: int, live: LiveState | None = None) -> dict[str, Any]:
@@ -1221,13 +1438,14 @@ def apply(db: Session, user_id: int, *, actor: str | None = None, source: str = 
 
     # The connection row is the account's lock: nothing may have moved while the draft was being validated.
     conn = _locked_connection(db, user_id)
-    current = active_version(db, user_id)
+    current = active_version(db, user_id, checked.route)
     if conn.draft_revision != checked.revision or (current.version_number if current else 0) != checked.version:
         db.rollback()
         raise ConfigConflict("The configuration changed while it was being validated; preview again")
-    number = checked.version + 1
+    number = _next_version(db, user_id)
     text = summary or (f"Restored v{restored_from}" if restored_from else _summary(checked.changes))
-    db.add(AIConfigVersion(user_id=user_id, version_number=number, configuration_snapshot=checked.draft,
+    db.add(AIConfigVersion(user_id=user_id, route=checked.route, version_number=number,
+                           configuration_snapshot=checked.draft,
                            changed_by=actor[:320], source=source, change_summary=text[:2000],
                            changes=redact_value(checked.changes), restored_from_version=restored_from,
                            created_at=utcnow()))
@@ -1264,6 +1482,8 @@ def restore(db: Session, user_id: int, version_id: int, *, actor: str | None = N
                                                      AIConfigVersion.id == version_id))
     if target is None:
         raise NotFound("That configuration version does not exist")
+    if target.route != current_route(db, user_id):
+        raise AIConfigError(f"v{target.version_number} belongs to your other route. Switch route first to restore it.")
     saved = draft_snapshot(db, user_id)
     write_snapshot_to_draft(db, user_id, snapshot_of(target))
     db.commit()
@@ -1318,17 +1538,10 @@ def version_dict(row: AIConfigVersion, include_snapshot: bool = False) -> dict[s
 
 def versions(db: Session, user_id: int, limit: int = 50) -> list[dict[str, Any]]:
     ensure_seeded(db, user_id)
-    rows = db.scalars(select(AIConfigVersion).where(AIConfigVersion.user_id == user_id)
+    rows = db.scalars(select(AIConfigVersion).where(AIConfigVersion.user_id == user_id,
+                                                    AIConfigVersion.route == current_route(db, user_id))
                       .order_by(AIConfigVersion.version_number.desc()).limit(limit)).all()
     return [version_dict(r) for r in rows]
-
-
-def audit_entries(db: Session, user_id: int, limit: int = 100) -> list[dict[str, Any]]:
-    rows = db.scalars(select(AIConfigAuditEntry).where(AIConfigAuditEntry.user_id == user_id)
-                      .order_by(AIConfigAuditEntry.created_at.desc(), AIConfigAuditEntry.id.desc()).limit(limit)).all()
-    return [{"id": r.id, "action": r.action, "source": r.source, "actor": r.actor, "result": r.result,
-             "version": r.version_number, "changes": r.changes, "sync_result": r.sync_result, "error": r.error,
-             "created_at": _iso(r.created_at)} for r in rows]
 
 
 def usage_by_model(db: Session, user_id: int, snapshot: dict[str, Any]) -> dict[str, list[str]]:
@@ -1349,7 +1562,9 @@ def overview(db: Session, user_id: int) -> dict[str, Any]:
     conn = connection_for(db, user_id)
     active = active_version(db, user_id)
     draft = draft_snapshot(db, user_id)
-    every = db.scalars(select(AIModel).where(AIModel.user_id == user_id).order_by(AIModel.litellm_model_name)).all()
+    route = draft["route"]
+    every = [m for m in db.scalars(select(AIModel).where(AIModel.user_id == user_id)
+                                   .order_by(AIModel.litellm_model_name)).all() if _served(m, route)]
     models = [m for m in every if m.removed_at is None]
     removed = [{"name": m.litellm_model_name, "removed_at": _iso(m.removed_at)}
                for m in every if m.removed_at is not None]
@@ -1361,13 +1576,16 @@ def overview(db: Session, user_id: int) -> dict[str, Any]:
     return {
         "gateway_enabled": ai["llm_provider"] == "litellm", "llm_provider": ai["llm_provider"],
         "gateway": gateway_status(db, user_id),
+        "route": route,  # whose setup this is
+        # Whether the workers use it: another direct provider has no catalog and uses the models in Settings.
+        "route_in_use": ai["llm_provider"] in model_resolution.ROUTES,
         "connection": connection_public(db, conn),
         "active_version": active.version_number if active else 0,
         "draft": draft, "active": snapshot_of(active),
         "pending_changes": diff(snapshot_of(active), draft),
         "workers": [{"worker_type": w.worker_type, "label": w.label, "description": w.description,
                      "structured_output_required": w.structured_output_required,
-                     "min_context_tokens": w.min_context_tokens, "has_prompt": bool(w.prompts),
+                     "min_context_tokens": w.min_context_tokens,
                      "capability": w.capability, "optional": w.optional,
                      "trims_prompt": w.worker_type in TRIMMED_WORKERS,
                      "config": draft["workers"].get(w.worker_type),
@@ -1383,7 +1601,4 @@ def overview(db: Session, user_id: int) -> dict[str, Any]:
         "removed_models": removed,
         "request_size": model_capacity.report(db, user_id, draft),  # requests too big for their model, and fixes
         "tiers": draft["tiers"],
-        "options": {"model_modes": list(MODEL_MODES), "reasoning_efforts": list(REASONING_EFFORTS),
-                    "model_types": list(MODEL_TYPES), "escalation_conditions": list(ESCALATION_CONDITIONS),
-                    "limits": {k: list(v) for k, v in LIMITS.items()}},
     }

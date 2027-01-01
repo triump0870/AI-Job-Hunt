@@ -12,11 +12,11 @@ Profile, preference, AI and worker-setting saves refresh the workspace summary s
 
 The UI saves changed fields only. Pending chip input is committed before saving, including locations with commas. Valid numeric zero values count toward completeness. Making a resume active warns before replacing unsaved resume text. Uploads, saved text and file deletes never change the active resume: saved text becomes a new, inactive version, an upload is inactive unless it is the first resume, and deleting a file keeps its version (and any draft). Parsing evidence requires saved text. Advanced AI overrides and master text are collapsible.
 
-`app/static/ai_models.js` owns the AI models section (LiteLLM connection, model registry, tiers, worker
-assignments, preview/apply, version history; see the README's "LiteLLM & AI Model Configuration"). It
-loads after `settings.js`, registers its renderer and actions in settings' tables, and talks only to
-`/api/settings/ai`. Its edits are saved to the draft configuration immediately and reach workers only through
-Preview → Apply; the direct-provider editor above lives under its Advanced tab.
+`app/static/ai_models.js` owns AI Orchestration → Models & routing (workers, models and tiers, route and
+connection, version history; see the README's "LiteLLM & AI Model Configuration"). It loads after `settings.js`,
+registers its renderer and actions in settings' tables, and talks only to `/api/settings/ai`. A change is saved to the
+draft and applied at once, as one version that can be rolled back; the direct-provider editor above is in its Settings
+tab.
 
 `app/static/resume_data.js` owns the Resumes section: the list of resumes (each with its file, data progress and
 target roles) and the review, editing and verification of one resume's data below it (see the README's "Resume Data &
@@ -30,7 +30,7 @@ All routes require the existing signed-in session and same-origin write protecti
 | Route | Behavior |
 | --- | --- |
 | `PATCH /api/profile` | Supplied fields only; merge supplied `search_preferences` entries. Returns the updated profile. Empty strings and lists explicitly clear fields. `master_resume: null` is invalid. |
-| `PATCH /api/settings` | Supplied AI and approval settings only. Stage models merge by stage; a blank stage removes its override. Blank provider/model and `require_free: null` restore inheritance. Returns the same settings representation as GET. |
+| `PATCH /api/settings` | Supplied AI and approval settings only. A new provider switches to that route's own AI setup. Stage models merge by stage (OpenRouter reads them only when its setup is first created); a blank stage removes its override. Blank provider/model and `require_free: null` restore inheritance. Returns the same settings representation as GET. |
 | `PUT /api/preferences` | Now preserves omitted preference fields, including stored warning/email flags. Existing complete payloads retain their behavior. |
 | `POST /api/auth/password` | Takes `current_password`, `new_password`, and `confirm_password`; returns `{ "ok": true }` and a new session cookie. |
 

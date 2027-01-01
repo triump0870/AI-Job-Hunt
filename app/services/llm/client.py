@@ -30,7 +30,6 @@ from app.services.llm.errors import (
     LLMSchemaError,
     error_type,
     from_provider,
-    provider_down,
     rate_limited,
     standing_failure,
     try_a_backup,
@@ -142,6 +141,11 @@ class LLMClient:
     def _config(self) -> dict[str, Any]:
         return resolve_ai_config(self.settings, self.overrides)
 
+    @property
+    def default_model(self) -> str:
+        """The model a worker nobody assigned one follows on a direct route."""
+        return self._config()["model"]
+
     def _timeout(self) -> int:
         return int(getattr(self.settings, "llm_request_timeout_seconds", 120) or 120)
 
@@ -159,7 +163,7 @@ class LLMClient:
         contract failure gets one retry with a schema correction; the retry is never escalated a second time.
 
         The call runs under the trace already open, narrowed to the job or application it is for (same trace id), so
-        the gateway's external-call row carries that job too and the job's journey finds it (orchestration.journey).
+        the gateway's external-call row carries that job too.
         """
         call = call or LLMCall()
         with _workflow_trace(call):
@@ -187,33 +191,46 @@ class LLMClient:
         """The provider and model a stage would use."""
         config = self._config()
         if config["llm_provider"] == "litellm":
-            return "litellm", model_resolution.get(self.user_id, STAGE_WORKERS.get(task)).model or ""
+            return "litellm", model_resolution.get(self.user_id, STAGE_WORKERS.get(task),
+                                                   model_resolution.LITELLM).model or ""
         route = self._direct_route(config, STAGE_WORKERS.get(task))
         return config["llm_provider"], route.model if route else config["stage_models"].get(task) or config["model"]
 
     def _direct_route(self, config: dict[str, Any], worker_type: str | None) -> model_resolution.DirectRoute | None:
-        """On the direct OpenRouter route, the worker's assignment when it is a model synced from OpenRouter."""
+        """On the direct OpenRouter route, what the worker's OpenRouter setup says it asks; None on another provider or
+        for work with no worker. A setup that names something OpenRouter cannot serve is refused, never replaced."""
         if config["llm_provider"] != "openrouter" or self.user_id is None or not worker_type:
             return None
         try:
-            return model_resolution.openrouter_route(self.user_id, worker_type)
-        except Exception:  # an unreadable configuration keeps the Settings model, as before
-            log.warning("could not read the model assignment for %s; using the Settings model", worker_type,
+            route = model_resolution.openrouter_route(self.user_id, worker_type, config["model"])
+        except model_resolution.WrongRoute as exc:
+            raise LLMConfigError(f"{worker_label(worker_type)}: {exc}. Choose another model in AI Orchestration → "
+                                 "Models & routing.") from exc
+        except Exception:  # an unreadable configuration follows the default model, which is on the same route
+            log.warning("could not read the model assignment for %s; using the default model", worker_type,
                         exc_info=True)
             return None
+        if not route.worker.enabled:
+            raise LLMConfigError(f"{worker_label(worker_type)} is switched off in AI Orchestration → Models & routing")
+        return route
 
     def route_for(self, worker_type: str) -> dict[str, Any]:
         """Where this worker's next request goes, without calling anything: the route (LITELLM or a direct provider),
         the model, the configured assignment and, through LiteLLM, the model failover has moved it from (if any)."""
         config = self._config()
         if config["llm_provider"] == "litellm":
-            primary = model_resolution.get(self.user_id, worker_type)
+            primary = model_resolution.get(self.user_id, worker_type, model_resolution.LITELLM)
             resolved = failover.apply(primary, self.user_id)
             connection = self.connections.get(resolved.connection_of(resolved.model))
             return {"route": connection.preset.upper() if connection else "LITELLM", "model": resolved.model, "primary": primary.model, "mode": resolved.mode,
                     "configured": resolved.configured, "failed_over_from": resolved.failed_over_from,
                     "backups": resolved.chain()}
-        route = self._direct_route(config, worker_type)
+        try:
+            route = self._direct_route(config, worker_type)
+        except LLMConfigError:  # nothing will be sent: show what is assigned, as it is
+            wrong = model_resolution.get(self.user_id, worker_type, model_resolution.OPENROUTER)
+            return {"route": "OPENROUTER", "model": wrong.model, "primary": wrong.model, "mode": wrong.mode,
+                    "configured": wrong.configured, "failed_over_from": None, "backups": []}
         if route is not None:
             return {"route": "OPENROUTER", "model": route.model, "primary": route.model, "mode": route.worker.mode,
                     "configured": route.worker.configured, "failed_over_from": None, "backups": list(route.backups)}
@@ -365,7 +382,8 @@ class LLMClient:
         """One logical request: the worker's model, its backups while a model does not answer, then — only when its
         escalation policy says so — one escalated request to a stronger model. Each is its own telemetry row."""
         worker_type = call.worker_type or worker_for_prompt(prompt_name) or STAGE_WORKERS.get(task)
-        resolved = call.resolved or model_resolution.get(self.user_id, worker_type)
+        resolved = call.resolved or model_resolution.get(self.user_id, worker_type, model_resolution.LITELLM)
+        self._refuse_mixed(resolved)
         self._refuse_paid(resolved)
         # What the request will take off a per-minute token window (app.services.token_pacing): a model whose window
         # cannot take it this minute moves behind its backups, like a resting one.
@@ -405,22 +423,31 @@ class LLMClient:
                     pass
                 raise
         reason = (None if call.no_escalation
-                  else model_resolution.escalation_reason(resolved, data=first.data, manual=call.escalate))
+                  else model_resolution.escalation_reason(resolved, data=first.data))
         if reason is None:
             return first
         target = failover.escalation_target(resolved, self.user_id, tokens_needed=need)
-        if target is None and reason != "MANUAL":
+        if target is None:
             return self._keep_first(first, resolved, call, reason, "RATE_LIMITED")
         try:
-            return self._ask([target or resolved.escalation.model], system, user, resolved, call, prompt_name,
+            return self._ask([target], system, user, resolved, call, prompt_name,
                              prompt_version, escalation=reason,
                              previous_confidence=model_resolution.confidence_of(first.data))
         except Exception as escalated:
             # A valid first answer is kept when the second opinion could not be had (invariant 9: preserve good
-            # results). A person's MANUAL escalation, or our own configuration error, is reported instead.
-            if reason == "MANUAL" or isinstance(escalated, LLMConfigError):
+            # results). Our own configuration error is reported instead.
+            if isinstance(escalated, LLMConfigError):
                 raise
             return self._keep_first(first, resolved, call, reason, error_type(escalated), target)
+
+    @staticmethod
+    def _refuse_mixed(resolved: Any) -> None:
+        """One request stays in one place: LiteLLM, or one saved connection. Validation refuses a mixed setup; one that
+        got here anyway (an old version, say) sends nothing."""
+        if len(set(resolved.places().values())) > 1:
+            raise LLMConfigError(f"{worker_label(resolved.worker_type)} mixes models served by LiteLLM and by saved "
+                                 "connections. Choose models served from one place in AI Orchestration → Models & "
+                                 "routing.")
 
     def _refuse_paid(self, resolved: Any) -> None:
         """The free-only guard, over every model this request could reach on an OpenRouter connection, backups and
@@ -469,19 +496,15 @@ class LLMClient:
         timeout or an outage. An answer that arrived but is bad ends it: a backup is no second opinion.
 
         Everything shares one time limit, so a worker's lease covers it: each model's timeout and retries, doubled when
-        there are backups. When a provider cannot be reached or refuses its key, every model behind it is skipped, and
-        a backup that another connection serves is asked. An escalated request comes with one model: it has already been judged, so it gets no silent
-        fallback to a weaker one."""
+        there are backups. One place serves them all, so when it cannot be reached or refuses its key, no backup is
+        asked. An escalated request comes with one model: it has already been judged, so it gets no silent fallback to a
+        weaker one."""
         timeout = resolved.timeout_seconds or self._timeout()
         retries = resolved.retry_count if resolved.retry_count is not None else self._retries()
         deadline = time.monotonic() + min(MAX_REQUEST_SECONDS,
                                           timeout * (retries + 1) * (2 if len(models) > 1 else 1))
         failures: list[Exception] = []
-        down: set[int | None] = set()  # connections that cannot answer at all; None is the account's LiteLLM
         for position, model in enumerate(models):
-            served_by = resolved.connection_of(model)
-            if served_by in down:
-                continue
             for attempt in range(retries + 1):
                 left = deadline - time.monotonic()
                 if failures and left < MIN_ATTEMPT_SECONDS:
@@ -495,11 +518,7 @@ class LLMClient:
                     failures.append(exc)
                     again = attempt < retries and try_again(exc)
                     if not again and not try_a_backup(exc):
-                        elsewhere = any(resolved.connection_of(m) not in {*down, served_by}
-                                        for m in models[position + 1:])
-                        if not (provider_down(exc) and elsewhere):
-                            raise
-                        down.add(served_by)
+                        raise
                     if not position and isinstance(exc, RateLimitedCooldown) and not failover.enabled(self.user_id):
                         raise  # with failover off a resting model is waited for, never replaced
                     if not again:
@@ -557,7 +576,7 @@ class LLMClient:
         base, key = self.gateway or (None, None)
         if not base:
             raise from_provider(ProviderError(NOT_CONFIGURED, "LiteLLM gateway mode is on but no LiteLLM base URL is "
-                                              "configured: add it in AI Orchestration → Models → LiteLLM connection"))
+                                              "configured: add it in AI Orchestration → Models & routing → Settings"))
         return providers.LiteLLM(base, key, self.user_id)
 
     def _catalog_request(self, system: str, user: str, model: str | None, resolved: Any, attempt: Attempt,

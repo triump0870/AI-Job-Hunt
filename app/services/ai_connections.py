@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.models import AIConnection, AIModel
 from app.security import decrypt_secret, encrypt_secret
 from app.services import ai_model_config as config
-from app.services import model_health, model_market
+from app.services import model_health, model_market, model_resolution
 from app.services.external_api import RateLimitedCooldown
 from app.services.llm.providers.base import AUTH, UNREACHABLE, ProviderError
 from app.services.llm.providers.connections import (
@@ -143,7 +143,7 @@ def remove(db: Session, user_id: int, connection_id: int) -> dict[str, Any]:
     row = _row(db, user_id, connection_id)
     used = set(db.scalars(select(AIModel.litellm_model_name).where(
         AIModel.user_id == user_id, AIModel.removed_at.is_(None), AIModel.connection_id == row.id)).all())
-    active = config.snapshot_of(config.active_version(db, user_id)).get("models") or {}
+    active = config.snapshot_of(config.active_version(db, user_id, model_resolution.LITELLM)).get("models") or {}
     used |= {name for name, entry in active.items() if entry.get("connection_id") == row.id}
     if used:
         raise config.ConfigConflict(f"{row.name} still serves {', '.join(sorted(used))}. Move or remove those models "

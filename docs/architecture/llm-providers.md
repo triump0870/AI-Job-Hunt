@@ -55,6 +55,13 @@ the draft and applies with it; rolling back moves it back. A connection's own ad
 Accounts use this when the gateway route is on (`llm_provider` = `litellm`, a name that is now too narrow). A LiteLLM
 address is not required once a connection is saved.
 
+## One route, one place
+
+A request never mixes sources. `ModelTier`, `WorkerModelConfig` and `AIConfigVersion` carry a `route` (`litellm` or
+`openrouter`), and `model_resolution.active_route` picks the setup in use. `ai_model_config.validate` refuses a model of
+the other route, and a LiteLLM setup served by more than one place. At runtime `direct_route_for` raises `WrongRoute`
+and `LLMClient._refuse_mixed` raises `LLMConfigError`: neither falls back to another model.
+
 ## Retries and backups
 
 `client.py` asks one model at a time; an adapter is never told about backups on the LiteLLM route. `errors.py` holds
@@ -65,8 +72,8 @@ the two decisions:
 | Timeout, outage (5xx) | yes, up to the worker's retries | yes |
 | Rate limited, or its cooldown is running | no | yes |
 | Request too large, model missing, refused | no | yes |
-| Provider unreachable | yes | only one that another connection serves |
-| Key refused | no | only one that another connection serves |
+| Provider unreachable | yes | no: one place serves them all |
+| Key refused | no | no |
 | An answer that arrived but was bad | no | no |
 
 When nothing answers, the first failure that waiting can cure is raised, so the task is retried. All of it shares one

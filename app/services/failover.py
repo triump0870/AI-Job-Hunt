@@ -4,8 +4,8 @@
     failover.apply       → the same worker with the chain re-ordered by route health, or unchanged
 
 A worker keeps its configured primary while that route is healthy. When it is resting (a 429 — its own or its
-provider's — or failures beyond the account's thresholds, see app.services.model_health) the request goes to the best
-healthy model in the chain, chosen by the account's routing algorithm.
+provider's — or repeated failures, see app.services.model_health) the request goes to the first healthy backup, in the
+configured order.
 
 * A model rested for errors stays at the end as a last resort.
 * A rate-limited model is dropped from the chain while anything else can answer: calling it can only be refused again,
@@ -64,19 +64,7 @@ def enabled(user_id: int | None) -> bool:
         return True
 
 
-def _key(algorithm: str, user_id: int, worker_type: str, model: str, position: int) -> tuple[float, int]:
-    """Sort key among healthy candidates; lower is better, configured order breaks ties."""
-    score, stats = model_health.route_score(user_id, model, worker_type)
-    if algorithm == "LATENCY":
-        return (stats.get("p95_ms") if stats.get("p95_ms") is not None else float("inf"), position)
-    if algorithm == "LEAST_ERRORS":
-        return (float(stats.get("failure_pct") or 0.0), position)
-    if algorithm == "WEIGHTED":
-        return (-(score if score is not None else 50.0), position)
-    return (0.0, position)  # PRIORITY: the configured order
-
-
-def order(worker: ResolvedWorker, user_id: int, cfg: dict[str, Any], tokens_needed: int | None = None) -> list[str]:
+def order(worker: ResolvedWorker, user_id: int, tokens_needed: int | None = None) -> list[str]:
     chain = [worker.model, *worker.chain()]
     # Rate limited: the model's own rest, or its provider's.
     capped = {m for m in chain if limited(worker, user_id, m)}
@@ -84,11 +72,7 @@ def order(worker: ResolvedWorker, user_id: int, cfg: dict[str, Any], tokens_need
                and not _waiting(user_id, m, tokens_needed)]
     if len(capped) < len(chain):  # something else can answer: a rate-limited model is not called at all
         chain = [m for m in chain if m not in capped]
-    if worker.model in healthy:  # the primary keeps its place; a resting backup moves behind the healthy ones
-        return [*healthy, *(m for m in chain if m not in healthy)]
-    rest = [m for m in chain if m not in healthy]
-    ranked = sorted(healthy, key=lambda m: _key(cfg["algorithm"], user_id, worker.worker_type, m, chain.index(m)))
-    return [*ranked, *rest]
+    return [*healthy, *(m for m in chain if m not in healthy)]  # the configured order, resting ones last
 
 
 def limited(worker: ResolvedWorker, user_id: int | None, model: str | None) -> datetime | None:
@@ -146,10 +130,9 @@ def apply(worker: ResolvedWorker, user_id: int | None, *, tokens_needed: int | N
             return worker
         if not model_health.states(user_id) and not _waiting(user_id, worker.model, tokens_needed):
             return worker
-        cfg = _config(user_id)
-        if not cfg["enabled"]:
+        if not _config(user_id)["enabled"]:
             return worker
-        ordered = order(worker, user_id, cfg, tokens_needed)
+        ordered = order(worker, user_id, tokens_needed)
         if ordered == [worker.model, *worker.chain()]:
             return worker
         if ordered[0] == worker.model:  # only the backups were reordered: no failover, nothing to note
