@@ -42,8 +42,7 @@ Country = Annotated[str, Field(description="Country code from Settings → Outre
 CompanyRef = Annotated[int | str, Field(description="An outreach company_id, or the company's name")]
 JobIds = Annotated[list[int], Field(description="Job IDs from list_jobs_for_tailoring or list_jobs_for_review")]
 Providers = Annotated[str | list[str] | None, Field(description=(
-    "Platforms, e.g. openrouter, groq, ollama (cloud and local), ollama_cloud, ollama_local, openai, anthropic, "
-    "gemini, gateway"))]
+    "Model authors: the first part of an OpenRouter id, e.g. qwen, openai, deepseek"))]
 
 
 def run_tool(sessions: SessionFactory, user_id: int, name: str, handler: Callable[..., dict[str, Any]],
@@ -434,8 +433,8 @@ def build_server(user_id: int, sessions: SessionFactory | None = None) -> MCPSer
     def list_model_sources(
             refresh: Annotated[bool, Field(description="Fetch every catalog again now instead of using the cache")] = False,
     ) -> dict[str, Any]:
-        """The model catalogs the suggestions draw on (OpenRouter, LiteLLM price list, Artificial Analysis, Groq,
-        Ollama Cloud, local Ollama): configured or not, how many models each listed, when, and any error."""
+        """The model catalogs the suggestions draw on (OpenRouter's model lists, Artificial Analysis
+        benchmarks): configured or not, how many models each listed, when, and any error."""
         return call("list_model_sources", refresh=refresh)
 
     @server.tool()
@@ -449,16 +448,16 @@ def build_server(user_id: int, sessions: SessionFactory | None = None) -> MCPSer
             needs_tools: Annotated[bool, Field(description="Exclude models known not to support tool calls")] = False,
             needs_reasoning: Annotated[bool, Field(description="Exclude models known not to reason")] = False,
             max_input_cost_per_million: Annotated[float | None, Field(description="USD per 1M input tokens")] = None,
-            in_gateway_only: Annotated[bool, Field(description="Only models your LiteLLM gateway already serves")] = False,
+            in_catalog_only: Annotated[bool, Field(description="Only models already in your catalog")] = False,
             limit: Annotated[int, Field(description="Maximum models (default 20, at most 50)")] = 20,
     ) -> dict[str, Any]:
-        """Models on offer across platforms with price per 1M tokens, context window, capabilities, benchmark speed
-        and quality where known, and — for your gateway's models — health, which workers use them and what your own
-        requests measured. Your gateway's models first, then cheapest. Unknown figures are null."""
+        """OpenRouter's models with price per 1M tokens, context window, capabilities, benchmark speed
+        and quality where known, and — for the models in your catalog — health, which workers use them and what your own
+        requests measured. Yours first, then cheapest. Unknown figures are null."""
         return call("search_models", query=query, provider=provider, free_only=free_only, min_context=min_context,
                     needs_structured_output=needs_structured_output, needs_tools=needs_tools,
                     needs_reasoning=needs_reasoning, max_input_cost_per_million=max_input_cost_per_million,
-                    in_gateway_only=in_gateway_only, limit=limit)
+                    in_catalog_only=in_catalog_only, limit=limit)
 
     @server.tool()
     def suggest_models(
@@ -475,7 +474,7 @@ def build_server(user_id: int, sessions: SessionFactory | None = None) -> MCPSer
             needs_tools: Annotated[bool, Field(description="Require tool calling")] = False,
             needs_reasoning: Annotated[bool, Field(description="Require a reasoning model")] = False,
             max_cost_per_request: Annotated[float | None, Field(description="USD per request, at the typical size")] = None,
-            in_gateway_only: Annotated[bool, Field(description="Only models your LiteLLM gateway already serves")] = False,
+            in_catalog_only: Annotated[bool, Field(description="Only models already in your catalog")] = False,
             limit: Annotated[int, Field(description="How many suggestions (default 5, at most 10)")] = 5,
     ) -> dict[str, Any]:
         """The top models for a worker or use case, ranked deterministically by the objective over cost per request,
@@ -485,16 +484,15 @@ def build_server(user_id: int, sessions: SessionFactory | None = None) -> MCPSer
                     provider=provider, exclude_provider=exclude_provider, free_only=free_only,
                     min_context=min_context, needs_structured_output=needs_structured_output,
                     needs_tools=needs_tools, needs_reasoning=needs_reasoning,
-                    max_cost_per_request=max_cost_per_request, in_gateway_only=in_gateway_only, limit=limit)
+                    max_cost_per_request=max_cost_per_request, in_catalog_only=in_catalog_only, limit=limit)
 
     @server.tool()
     def get_model_details(
             model_id: Annotated[str, Field(description=(
-                "An id from search_models or suggest_models (platform/model, e.g. openrouter/openai/gpt-oss-120b), "
-                "or one of your gateway model names"))],
+                "An OpenRouter id from search_models or suggest_models, e.g. openai/gpt-oss-120b"))],
     ) -> dict[str, Any]:
-        """Everything known about one model on every platform that serves it, including OpenRouter's live
-        per-provider price, uptime and latency, and your gateway's health and measurements for it."""
+        """Everything known about one model (or every variant of it), including OpenRouter's live per-provider
+        price, uptime and latency, and your own health and measurements for it."""
         return call("get_model_details", model_id=model_id)
 
     # ───────────── recruiter outreach (app.mcp.outreach_tools) ─────────────

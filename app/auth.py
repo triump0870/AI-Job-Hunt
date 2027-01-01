@@ -115,15 +115,12 @@ def claim_existing_data(db: Session, user_id: int) -> None:
         db.execute(update(model).where(*conditions).values(user_id=user_id).execution_options(synchronize_session=False))
 
     settings = get_settings()
-    env_keys = {"openrouter": settings.openrouter_api_key, "openai": settings.openai_api_key,
-                "anthropic": settings.anthropic_api_key, "gemini": settings.gemini_api_key,
-                "apify": settings.apify_api_token}
+    env_keys = {"openrouter": settings.openrouter_api_key, "apify": settings.apify_api_token}
     if not settings.secret_key or not any(env_keys.values()):
         return
     row = db.scalar(select(AppSetting).where(AppSetting.user_id == user_id))
     if row is None:
-        row = AppSetting(user_id=user_id, llm_provider=settings.llm_provider,
-                         model=getattr(settings, f"{settings.llm_provider}_model", "") or "")
+        row = AppSetting(user_id=user_id, llm_provider=settings.llm_provider, model=settings.openrouter_model)
         db.add(row)
     for name, value in env_keys.items():
         if value and not getattr(row, KEY_COLUMNS[name]):

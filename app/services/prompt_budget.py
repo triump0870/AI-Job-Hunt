@@ -5,7 +5,7 @@
     → fit(render, steps, budget)               render, measure, drop one item, render again …
     → the prompt that fits, and a Trim record  (what was removed, tokens before and after)
 
-The budget exists for providers that refuse a request larger than a per-minute token allowance (Groq's TPM / ITPM):
+The budget exists for providers that refuse a request larger than a per-minute token allowance (TPM / ITPM):
 the context window alone only refuses such a request (LLMContextOverflowError), it never shrinks it.
 
 Rules:
@@ -66,24 +66,18 @@ class Trim:
 
 
 def prompt_tokens(prompt: Any) -> int:
-    """The estimate the gateway's overflow check makes (app.services.llm.client._catalog_request)."""
+    """The estimate the context-window check makes (app.services.llm.client)."""
     return estimate_tokens(prompt.system) + estimate_tokens(prompt.user)
 
 
 def budget_for(db: Session, user_id: int | None, worker_type: str) -> int | None:
-    """The worker's prompt token budget in the account's active configuration. None when the account does not send
-    through the LiteLLM gateway (worker configuration applies only there, like its context window), when no budget
-    is set, or when the configuration cannot be read: that never blocks a request, the prompt is sent untrimmed."""
+    """The worker's prompt token budget in the account's active configuration. None when none is set, or when the
+    configuration cannot be read: that never blocks a request, the prompt is sent untrimmed."""
     from app.services import model_resolution
-    from app.services.ai_config import resolve as resolve_ai_config
-    from app.services.user_settings import ai_overrides
-    from app.settings import get_settings
 
     if user_id is None:
         return None
     try:
-        if resolve_ai_config(get_settings(), ai_overrides(db, user_id))["llm_provider"] != "litellm":
-            return None
         budget = model_resolution.get(user_id, worker_type).prompt_token_budget
     except Exception:  # fails open, like the rest of resolution's telemetry
         log.warning("prompt token budget of %s could not be read", worker_type, exc_info=True)

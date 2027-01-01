@@ -10,12 +10,10 @@ let ui, context, fetchMock, routes;
 const response = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
 
 const worker = (type, label, config, model, extra = {}) => ({ worker_type: type, label, description: `${label} work`, structured_output_required: true, min_context_tokens: 8192, config: { mode: 'TIER', tier: 'PRIMARY_REASONING', use_structured_output: true, enabled: true, escalation: null, ...config }, resolved: { model, assignment: config.tier || config.primary_model, note: null }, ...extra });
-const model = (name, extra = {}) => ({ name, display_name: name, enabled: true, model_type: 'CUSTOM', provider: 'ollama_chat', underlying_model: name, supports_structured_output: true, supports_tools: true, supports_reasoning: null, supports_vision: null, context_window: 24576, max_context_window: 131072, max_output_tokens: null, managed: false, present_in_litellm: true, health_status: 'UNKNOWN', used_by: [], ...extra });
+const model = (name, extra = {}) => ({ name, display_name: name, enabled: true, model_type: 'CUSTOM', supports_structured_output: true, supports_tools: true, supports_reasoning: null, supports_vision: null, context_window: 24576, max_context_window: 131072, max_output_tokens: null, health_status: 'UNKNOWN', used_by: [], ...extra });
 function overview() {
   return {
-    gateway_enabled: true, llm_provider: 'litellm', active_version: 4,
-    gateway: { gateway_enabled: true, direct_provider: 'openrouter', direct_label: 'OpenRouter', direct_model: 'openrouter/free', direct_ready: true, litellm_ready: true, litellm_base_url: 'http://localhost:4000' },
-    connection: { base_url: 'http://localhost:4000', base_url_saved: 'http://localhost:4000', base_url_env: null, api_key_configured: true, api_key_hint: '…3456', status: 'CONNECTED', litellm_version: '1.102.1', last_successful_sync_at: '2026-09-25T10:00:00', draft_revision: 7, secret_storage: true },
+    llm_provider: 'openrouter', default_model: 'openrouter/free', key_configured: true, draft_revision: 7, active_version: 4,
     draft: { workers: {} }, active: { workers: {} },
     pending_changes: [{ path: 'effective.REVIEWER', label: 'Reviewer · effective model', before: 'local-reasoning', after: 'local-deep', kind: 'effective' }],
     workers: [worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING' }, 'local-reasoning'), worker('REVIEWER', 'Reviewer', { mode: 'FIXED', primary_model: 'local-deep' }, 'local-deep', { min_context_tokens: 16384 }), worker('INBOX_CLASSIFIER', 'Inbox Classifier', { tier: 'FAST' }, 'local-fast')],
@@ -53,61 +51,34 @@ beforeEach(() => {
   context.fetch = fetchMock; context.confirm = confirm;
   ui.S.forms = {}; ui.S.busy = {};
   Object.assign(ui.AIM, { tab: 'overview', data: undefined, loading: false, error: '', drawer: null, versions: null, historyAll: false, tests: {}, more: {}, refs: {}, fbEdit: null, failed: null, orOpen: false, or: null, orPicked: null });
-  Object.assign(ui.D, { profile: { name: 'A', search_preferences: {} }, prefs: {}, settings: { ai: { saved: { stage_models: {} }, env: { llm_provider: 'openrouter', models: {}, stage_models: {} }, effective: {} }, configured: {}, keys: {} }, summary: { model: 'local-reasoning', application_mode: 'manual_approval', counts: {} } });
+  Object.assign(ui.D, { profile: { name: 'A', search_preferences: {} }, prefs: {}, settings: { ai: { saved: {}, env: { llm_provider: 'openrouter', model: 'openrouter/free' }, effective: {} }, configured: {}, keys: {} }, summary: { model: 'local-reasoning', application_mode: 'manual_approval', counts: {} } });
 });
 
 describe('AI Orchestration → Models & routing', () => {
-  it('keeps the direct provider form in Settings, open when the route is direct and folded away otherwise', async () => {
+  it('keeps the default model and free-only guard in Settings, and offers a provider only to leave mock mode', async () => {
     await open('settings');
-    expect(document.querySelector('#view details[data-settings-details="aim-direct"] summary').textContent)
-      .toContain('Direct provider · OpenRouter (used when the route is direct)');
-    expect(document.querySelector('#view .aim-direct-models')).toBeNull();
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), gateway_enabled: false, llm_provider: 'openrouter',
-      gateway: { ...overview().gateway, gateway_enabled: false } });
-    await open('settings');
-    const direct = document.querySelector('#view .aim-direct-models');
-    expect(direct.textContent).toContain('Model defaults');
-    expect(direct.querySelector('#ai-llm_provider')).not.toBeNull();
-    expect(document.querySelector('#view details[data-settings-details="aim-litellm"]')).not.toBeNull();  // LiteLLM kept for switching back
-    expect(direct.textContent).not.toContain('models per stage');  // a model per worker replaces them
+    const form = document.querySelector('#view #settings-editor');
+    expect(form.textContent).toContain('Model defaults');
+    expect(form.querySelector('#ai-model')).not.toBeNull(); expect(form.querySelector('#ai-require_free')).not.toBeNull();
+    expect(form.querySelector('#ai-llm_provider')).toBeNull();  // OpenRouter is the only provider
+    ui.D.settings.ai.saved.llm_provider = 'mock'; ui.render();
+    expect([...document.querySelectorAll('#ai-llm_provider option')].map(o => o.value)).toEqual(['', 'openrouter', 'mock']);
   });
-  describe('each route shows only its own setup', () => {
-    const onOpenRouter = () => ({ ...overview(), route: 'openrouter', route_in_use: true, gateway_enabled: false, llm_provider: 'openrouter', gateway: { ...overview().gateway, gateway_enabled: false } });
-    const tabs = () => [...document.querySelectorAll('#view .aim-ws-nav button')].map(b => b.dataset.tab);
-    it('offers the default model, no LiteLLM-only settings and no Embedder on OpenRouter', async () => {
-      routes['GET /api/settings/ai'] = onOpenRouter;
-      await open('workers');
-      const pick = document.querySelector('#view select[data-worker="RANKER"]');
-      expect(pick.options[0].textContent).toBe('Default model · openrouter/free');
-      expect(document.querySelector('#view [data-worker-row="EMBEDDER"]')).toBeNull();
-      expect(tabs()).toEqual(['workers', 'models', 'settings']);
-      ui.AIM.drawer = 'RANKER'; ui.render();
-      expect(document.querySelector('[data-settings-details="aim-generation"]')).toBeNull();
-      expect(document.querySelector('[data-settings-details="aim-escalation"]')).toBeNull();
-      expect(document.querySelector('#aiw-backup_0')).not.toBeNull();
-    });
-    it('saves a worker with no model as following the default', async () => {
-      routes['GET /api/settings/ai'] = onOpenRouter;
-      await open('workers');
-      const pick = document.querySelector('#view select[data-worker="RANKER"]');
-      pick.value = ''; pick.dispatchEvent(new Event('change', { bubbles: true }));
-      await flush(); await flush();
-      expect(body('PUT', '/api/settings/ai/workers/RANKER')).toMatchObject({ model_mode: 'FIXED', primary_model: null, tier_name: null });
-    });
-    it('adds models only from the route in use', async () => {
-      const heads = () => [...document.querySelectorAll('#view .aim-section-head button')].map(b => b.textContent);
-      await open('models');
-      expect(heads()).toEqual(['Sync from LiteLLM']);
-      routes['GET /api/settings/ai'] = onOpenRouter;
-      ui.AIM.data = undefined; await open('models');
-      expect(heads()).toEqual(['Add from OpenRouter']);
-    });
-    it('has only Settings for a provider with no list of models', async () => {
-      routes['GET /api/settings/ai'] = () => ({ ...onOpenRouter(), route: 'litellm', route_in_use: false, llm_provider: 'openai', gateway: { ...overview().gateway, gateway_enabled: false, direct_provider: 'openai', direct_label: 'OpenAI' } });
-      await open('workers');
-      expect(tabs()).toEqual(['settings']);
-      expect(document.querySelector('#view .aim-hist')).toBeNull();
-    });
+  it('shows a worker’s own default model, and saves a worker with no model as following it', async () => {
+    routes['GET /api/settings/ai'] = () => { const o = overview(); Object.assign(o.workers[0], { default_model: 'vendor/rank:free' }); return o; };
+    await open('workers');
+    const first = type => document.querySelector(`#view select[data-worker="${type}"]`).options[0].textContent;
+    expect(first('RANKER')).toBe('Default model · vendor/rank:free');  // the server set one for this worker
+    expect(first('REVIEWER')).toBe('Default model · openrouter/free');
+    const pick = document.querySelector('#view select[data-worker="RANKER"]');
+    pick.value = ''; pick.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush(); await flush();
+    expect(body('PUT', '/api/settings/ai/workers/RANKER')).toMatchObject({ model_mode: 'FIXED', primary_model: null });
+  });
+  it('asks for an OpenRouter key only while there is none', async () => {
+    await open(); expect(text()).not.toContain('needs an API key');
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), key_configured: false });
+    await open(); expect(text()).toContain('OpenRouter needs an API key first');
   });
   it('keeps provider settings off the Workers, Models and Reliability tabs', async () => {
     for (const tab of ['workers', 'models', 'reliability']) {
@@ -115,37 +86,10 @@ describe('AI Orchestration → Models & routing', () => {
       expect(document.querySelector('#view #ai-llm_provider'), tab).toBeNull();
     }
   });
-  it('chooses between LiteLLM and the direct provider in Settings → Route', async () => {
-    routes['PUT /api/settings/ai/gateway'] = sent => ({ ...overview().gateway, gateway_enabled: sent.enabled });
-    await open('settings');
-    const buttons = [...document.querySelectorAll('#view .aim-routes[aria-label="AI gateway"] button')];
-    expect(buttons.map(b => b.querySelector('.aim-route-text b').textContent)).toEqual(['LiteLLM gateway', 'OpenRouter (direct)']);
-    expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
-    expect(buttons.map(b => b.querySelector('em').textContent)).toEqual(['In use', 'Switch']);
-    expect(buttons.every(b => b.type === 'button')).toBe(true);  // inside the settings form: never a submit
-    confirm.mockReturnValueOnce(false);
-    buttons[1].click();  // cancelled: the route stays as it is
-    await flush();
-    expect(call('PUT', '/api/settings/ai/gateway')).toHaveLength(0);
-    expect(confirm.mock.calls.at(-1)[0]).toContain('Switch every AI worker to OpenRouter directly');
-    buttons[1].click();
-    await flush(); await flush(); await flush();
-    expect(body('PUT', '/api/settings/ai/gateway')).toEqual({ enabled: false });
-    expect(call('GET', '/api/settings/ai').length).toBeGreaterThan(1);  // the tab reloads to show the new route
-  });
-  it('says why a route cannot be chosen yet instead of only greying it out', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), gateway: { ...overview().gateway, direct_ready: false } });
-    await open('settings');
-    const direct = document.querySelectorAll('#view .aim-route')[1];
-    expect(direct.disabled).toBe(true);
-    expect(direct.textContent).toContain('Not ready');
-    expect(direct.textContent).toContain('Save an API key for OpenRouter in Settings → API keys first');
-  });
-  it('shows the connection and folds a long version history', async () => {
+  it('folds a long version history', async () => {
     const versions = Array.from({ length: 9 }, (_, i) => ({ id: 20 - i, version: 9 - i, changed_by: 'me', source: 'USER', summary: `Change ${9 - i}`, created_at: '2026-09-25T10:00:00' }));
     routes['GET /api/settings/ai/versions'] = () => ({ versions });
     await open('settings'); await flush(); await flush();
-    expect(text()).toContain('Connected');
     expect(document.querySelectorAll('#view ol.aim-hist li')).toHaveLength(6);
     expect(document.querySelector('#view ol.aim-hist li.on').textContent).toContain('Active');
     expect(document.querySelector('#view [data-act="aim-history-all"]').textContent).toBe('Show all 9 versions');
@@ -153,12 +97,12 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.querySelectorAll('#view [data-act="aim-restore"]')).toHaveLength(8);  // every version but the active one
     expect(call('GET', '/api/settings/ai/audit')).toHaveLength(0);
   });
-  it('shows the route, connection, version and each worker’s model and backups in one place', async () => {
+  it('shows the provider, version and each worker’s model and backups in one place', async () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), workers: [worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING', fallback_model: 'local-fast', secondary_models: ['local-deep'] }, 'local-reasoning'), ...overview().workers.slice(1)] });
     await open();
     expect(call('GET', '/api/settings/ai').length).toBe(1);
     expect(ui.AIM.tab).toBe('workers');
-    expect(text()).toContain('LiteLLM'); expect(text()).toContain('Connected'); expect(text()).toContain('Active v4');
+    expect(text()).toContain('OpenRouter'); expect(text()).toContain('Active v4');
     expect(text()).toContain('1 change is saved but not applied yet');  // a draft left from before: Apply now or Undo
     const ranker = document.querySelector('select[data-worker="RANKER"]');
     expect(ranker.value).toBe('tier:PRIMARY_REASONING');
@@ -231,21 +175,21 @@ describe('AI Orchestration → Models & routing', () => {
     const embedder = worker('EMBEDDER', 'Embedder', { mode: 'FIXED', primary_model: null, tier: null, enabled: false }, null,
       { capability: 'EMBEDDING', optional: true, structured_output_required: false, min_context_tokens: 0 });
     routes['GET /api/settings/ai'] = () => ({ ...overview(), workers: [...overview().workers, embedder],
-      models: [...overview().models, model('nomic-embed-text', { model_type: 'EMBEDDING', embedding_dimensions: 768 }),
-        model('qwen3-embedding:0.6b', { model_type: 'EMBEDDING', embedding_dimensions: 1024 })] });
+      models: [...overview().models, model('vendor/embed-small', { model_type: 'EMBEDDING', embedding_dimensions: 768 }),
+        model('vendor/embed-large', { model_type: 'EMBEDDING', embedding_dimensions: 1024 })] });
     routes['PUT /api/settings/ai/workers/EMBEDDER'] = () => ({ worker: {}, draft_revision: 8 });
     routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
     ui.A['aim-worker']({ dataset: { worker: 'EMBEDDER' } });
     const options = [...document.querySelectorAll('#aiw-target option')].map(o => o.textContent);
-    expect(options).toEqual(['Off (full-text retrieval only)', 'nomic-embed-text · 768 dims', 'qwen3-embedding:0.6b · 1024 dims']);
+    expect(options).toEqual(['Off (full-text retrieval only)', 'vendor/embed-small · 768 dims', 'vendor/embed-large · 1024 dims']);
     for (const id of ['aiw-backup_0', 'aiw-temperature', 'aiw-esc_target', 'aiw-use_structured_output', 'aiw-enabled']) {
       expect(document.getElementById(id)).toBeNull();
     }
-    ui.setF('aiw', 'target', 'model:qwen3-embedding:0.6b'); ui.render();
+    ui.setF('aiw', 'target', 'model:vendor/embed-large'); ui.render();
     expect(text()).toContain('Vector size: 1024 dimensions');
     await ui.A['aim-worker-save']({ dataset: { worker: 'EMBEDDER' } });
-    expect(body('PUT', '/api/settings/ai/workers/EMBEDDER')).toEqual({ revision: 7, model_mode: 'FIXED', primary_model: 'qwen3-embedding:0.6b',
+    expect(body('PUT', '/api/settings/ai/workers/EMBEDDER')).toEqual({ revision: 7, model_mode: 'FIXED', primary_model: 'vendor/embed-large',
       tier_name: null, fallback_model: null, secondary_models: [], escalation: null, enabled: true });
   });
 
@@ -290,9 +234,9 @@ describe('AI Orchestration → Models & routing', () => {
     await ui.A['aim-discard']();
     expect(call('POST', '/api/settings/ai/discard').length).toBe(1);
     expect(ui.AIM.failed).toBeNull(); expect(ui.S.forms.aiw).toBeUndefined();
-    routes['POST /api/settings/ai/apply'] = () => [{ detail: 'LiteLLM refused the deployment' }, 502];
+    routes['POST /api/settings/ai/apply'] = () => [{ detail: 'The database is locked' }, 502];
     await ui.A['aim-apply']();
-    expect(ui.AIM.failed.errors.map(e => e.text)).toEqual(['LiteLLM refused the deployment']);
+    expect(ui.AIM.failed.errors.map(e => e.text)).toEqual(['The database is locked']);
   });
   it('links each refused-save problem to where it is fixed, and names every worker a repeated warning is about', async () => {
     const issue = (path, subject, message) => ({ path, subject, message });
@@ -391,30 +335,14 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.getElementById('toast').textContent).toContain('now v5');
     expect(ui.AIM.failed).toBeNull();
   });
-  it('tags each model Local or Cloud on its card, in the pickers and in the backup chain, and leaves unknown untagged', async () => {
-    const models = [model('local-fast', { hosting: 'LOCAL' }), model('beam:cloud', { hosting: 'CLOUD' }), model('Groq', { provider: 'litellm', hosting: null })];
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models, workers: [worker('RANKER', 'Ranker', { mode: 'FIXED', primary_model: 'beam:cloud', fallback_model: 'local-fast', secondary_models: ['Groq'] }, 'beam:cloud')] });
-    await open();
-    const ranker = document.querySelector('select[data-worker="RANKER"]');
-    const labels = [...ranker.querySelectorAll('optgroup[label="Models"] option')].map(o => o.textContent);
-    expect(labels).toEqual(['local-fast · Local', 'beam:cloud · Cloud', 'Groq']);
-    expect(ranker.value).toBe('model:beam:cloud');  // the label changed, the value saved did not
-    const chain = [...ranker.closest('tr').querySelectorAll('.aim-chain li')];
-    expect(chain.map(li => li.querySelector('.aim-host')?.textContent ?? null)).toEqual(['Local', null]);
-    await open('models');
-    const tag = name => document.querySelector(`.aim-mcard[data-model="${name}"] .aim-mcard-tags .aim-host`);
-    expect(tag('local-fast').textContent).toBe('Local'); expect(tag('local-fast').classList.contains('local')).toBe(true);
-    expect(tag('beam:cloud').textContent).toBe('Cloud'); expect(tag('beam:cloud').classList.contains('cloud')).toBe(true);
-    expect(tag('Groq')).toBeNull();
-  });
   it('shows each model as a card: monogram, health, stats and the first workers that use it', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-reasoning', { health_status: 'HEALTHY', health_latency_ms: 90, used_by: ['RANKER', 'REVIEWER', 'INBOX_CLASSIFIER', 'TAILOR'] }), model('ollama_chat/qwen2.5', { enabled: false })] });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-reasoning', { health_status: 'HEALTHY', health_latency_ms: 90, used_by: ['RANKER', 'REVIEWER', 'INBOX_CLASSIFIER', 'TAILOR'] }), model('qwen/qwen-2.5', { enabled: false })] });
     await open('models');
     const [first, second] = document.querySelectorAll('.aim-mcard');
     expect(first.querySelector('.aim-mcard-mono').textContent).toBe('LR');
     expect(second.querySelector('.aim-mcard-mono').textContent).toBe('QW');  // letters only, and the provider prefix is not part of it
-    expect(second.querySelector('.aim-mcard-name').textContent).toBe('ollama_chat/qwen2.5');  // the whole name, never cut
-    expect(second.querySelector('.aim-mcard-path').textContent).toBe('ollama_chat/');
+    expect(second.querySelector('.aim-mcard-name').textContent).toBe('qwen/qwen-2.5');  // the whole name, never cut
+    expect(second.querySelector('.aim-mcard-path').textContent).toBe('qwen/');
     expect(second.querySelector('.aim-mcard-name').classList.contains('ellipsis')).toBe(false);
     expect(first.querySelector('.aim-mcard-path')).toBeNull();  // no provider path: nothing dimmed
     expect(first.querySelector('.aim-health').textContent).toBe('Healthy');
@@ -463,12 +391,12 @@ describe('AI Orchestration → Models & routing', () => {
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
     expect(document.querySelector('[data-act="aim-model-remove"][data-name="local-fast"]').textContent).toBe('Delete model');
     await ui.A['aim-model-remove']({ dataset: { name: 'local-fast' } });
-    expect(confirm.mock.calls.at(-1)[0]).toContain('Its provider keeps it');
+    expect(confirm.mock.calls.at(-1)[0]).toContain('You can restore it');
     expect(call('POST', '/api/settings/ai/apply')).toHaveLength(0);  // refused: nothing applied
     const card = [...document.querySelectorAll('.aim-mcard')].find(c => c.textContent.includes('local-fast'));
     expect(card.querySelector('[role="alert"]').textContent).toContain('Still used by: tier FAST, Ranker (backup 1)');
     await ui.A['aim-model-remove']({ dataset: { name: 'whisper' } });
-    expect(confirm.mock.calls.at(-1)[0]).toContain('Its provider keeps it');
+    expect(confirm.mock.calls.at(-1)[0]).toContain('You can restore it');
     expect(body('POST', '/api/settings/ai/models/whisper/remove')).toEqual({ revision: 7 });
     expect(document.getElementById('toast').textContent).toBe('whisper deleted · no longer a backup for Tailor · v5');
     confirm.mockReturnValueOnce(false);
@@ -479,28 +407,27 @@ describe('AI Orchestration → Models & routing', () => {
   });
 
   it('shows known, unknown and missing capabilities, and tests a model', async () => {
-    routes['POST /api/settings/ai/models/mystery/test'] = () => ({ success: true, latency_ms: 420, model_group: 'mystery', underlying_model: 'ollama_chat/x', structured_output: true });
+    routes['POST /api/settings/ai/models/mystery/test'] = () => ({ success: true, latency_ms: 420, structured_output: true });
     await open('models');
     expect(document.querySelector('[title="reasoning: unknown"]')).not.toBeNull();
     expect(document.querySelector('[title="reasoning: no"]')).not.toBeNull();
-    expect(text()).toContain('provider unknown');
     await ui.A['aim-model-test']({ dataset: { name: 'mystery' } });
     expect(ui.AIM.tests['model:mystery'].latency_ms).toBe(420);
     expect(text()).toContain('420 ms');
   });
 
   it('a failed model test shows a top notification and a one-line tooltip on the card, not a block', async () => {
-    const error = 'litellm.PaymentRequiredError: Ollama_chatException - {"error":"Add usage credits"} LiteLLM: model group \'mystery\' failed';
+    const error = 'OpenRouter request failed for model=mystery: Insufficient credits';
     routes['POST /api/settings/ai/models/mystery/test'] = () => ({ success: false, error });
     await open('models');
     await ui.A['aim-model-test']({ dataset: { name: 'mystery' } });
     const t = document.getElementById('toast');
     expect(t.className).toBe('toast bad at-top');
-    expect(t.querySelector('strong').textContent).toBe('mystery · Payment required');
+    expect(t.querySelector('strong').textContent).toBe('mystery · Out of credits');
     expect(t.querySelector('span').textContent).toBe(error);
     const line = document.querySelector('[data-model="mystery"] .aim-mcard-err');
     expect(line.dataset.tip).toBe(error);
-    expect(line.querySelector('b').textContent).toBe('Payment required');
+    expect(line.querySelector('b').textContent).toBe('Out of credits');
     expect(document.querySelector('[data-model="mystery"] .settings-error')).toBeNull();
     t.click();
     expect(t.hidden).toBe(true);
@@ -560,11 +487,11 @@ describe('AI Orchestration → Models & routing', () => {
 
   it('a refused switch is explained like any refused save', async () => {
     routes['PUT /api/settings/ai/workers/RANKER'] = () => ({ draft_revision: 8 });
-    routes['POST /api/settings/ai/apply'] = () => [{ detail: { message: 'The configuration is not valid', validation: { errors: [{ path: 'workers.RANKER.primary_model', message: 'mystery is not served by LiteLLM', subject: 'Ranker' }], warnings: [] } } }, 422];
+    routes['POST /api/settings/ai/apply'] = () => [{ detail: { message: 'The configuration is not valid', validation: { errors: [{ path: 'workers.RANKER.primary_model', message: 'mystery is not one of your OpenRouter models', subject: 'Ranker' }], warnings: [] } } }, 422];
     await withInsights();
     await ui.A['aim-insight-apply']({ dataset: { worker: 'RANKER', kind: 'suggestions', index: '0' } });
     expect(text()).toContain('Not saved.');
-    expect(text()).toContain('Ranker: mystery is not served by LiteLLM');
+    expect(text()).toContain('Ranker: mystery is not one of your OpenRouter models');
   });
 
 
@@ -609,19 +536,6 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.querySelector('[data-model="mystery"] .aim-mcard-err b').textContent).toBe('hover for details');
   });
 
-  it('never shows the saved key and sends a key only when one was typed', async () => {
-    routes['PUT /api/settings/ai/connection'] = () => ({});
-    routes['POST /api/settings/ai/test-connection'] = () => ({ reachable: true, authenticated: false, discovery: false, models: 0, latency_ms: 12, status: 'AUTH_FAILED', label: 'Authentication failed', error: 'LiteLLM refused the API key' });
-    await open('settings');
-    expect(document.getElementById('aim-conn-api_key').value).toBe('');
-    expect(document.getElementById('view').innerHTML).not.toContain('sk-');
-    ui.setF('aim-conn', 'base_url', 'http://litellm:4000');
-    await ui.A['aim-conn-save']();
-    expect(body('PUT', '/api/settings/ai/connection')).toEqual({ base_url: 'http://litellm:4000' });
-    await ui.A['aim-conn-test']();
-    expect(text()).toContain('LiteLLM refused the API key');
-  });
-
   it('lists version history and rolls back as a new version', async () => {
     routes['GET /api/settings/ai/versions'] = () => ({ versions: [{ id: 14, version: 4, changed_by: 'me', source: 'USER', summary: 'Reviewer', created_at: '2026-09-25T10:00:00' }, { id: 12, version: 2, changed_by: 'system', source: 'MIGRATION', summary: 'Initial', created_at: '2026-09-24T10:00:00' }] });
     routes['POST /api/settings/ai/versions/12/restore'] = () => ({ version: 5 });
@@ -644,11 +558,11 @@ describe('AI Orchestration → Models & routing', () => {
 });
 
 describe('Monitoring → model routing', () => {
-  it('shows per-worker inference share, escalation and auto router tiers', () => {
-    const html = ui.renderMonRouting({ requests: 30, workers: [{ worker_type: 'REVIEWER', requests: 10, inference_ms: 9000, inference_share: 0.6, escalation_rate: 0.2, fallback_rate: 0, schema_failure_rate: 0, p95_latency_ms: 5000, configured: [['DEEP_REVIEW', 10]], models: [['ollama_chat/qwen2.5:32b', 10]] }],
-      models: [{ model: 'ollama_chat/qwen2.5:32b', requests: 10, inference_ms: 9000, inference_share: 0.6, schema_failure_rate: 0.1, failure_rate: 0, p95_latency_ms: 5000, avg_confidence: 0.8 }],
-      auto_router: { requests: 20, tiers: [{ tier: 'SIMPLE', requests: 15, share: 0.75 }] }, escalations: [{ worker_type: 'REVIEWER', reason: 'LOW_CONFIDENCE', requests: 2 }], slowest_model: 'ollama_chat/qwen2.5:32b', most_schema_failures: null });
-    expect(html).toContain('Model routing'); expect(html).toContain('SIMPLE 75%'); expect(html).toContain('Reviewer 2× (LOW_CONFIDENCE)');
+  it('shows per-worker inference share, and escalation', () => {
+    const html = ui.renderMonRouting({ requests: 30, workers: [{ worker_type: 'REVIEWER', requests: 10, inference_ms: 9000, inference_share: 0.6, escalation_rate: 0.2, fallback_rate: 0, schema_failure_rate: 0, p95_latency_ms: 5000, configured: [['DEEP_REVIEW', 10]], models: [['qwen/qwen-2.5-72b', 10]] }],
+      models: [{ model: 'qwen/qwen-2.5-72b', requests: 10, inference_ms: 9000, inference_share: 0.6, schema_failure_rate: 0.1, failure_rate: 0, p95_latency_ms: 5000, avg_confidence: 0.8 }],
+      escalations: [{ worker_type: 'REVIEWER', reason: 'LOW_CONFIDENCE', requests: 2 }], slowest_model: 'qwen/qwen-2.5-72b', most_schema_failures: null });
+    expect(html).toContain('Model routing'); expect(html).toContain('Reviewer 2× (LOW_CONFIDENCE)');
     expect(ui.renderMonRouting({ requests: 0 })).toBe('');
   });
 });
@@ -659,13 +573,12 @@ describe('Settings → AI Models actions', () => {
     await open();
     expect([...document.querySelectorAll('#view .aim-ws-nav button b')].map(b => b.textContent)).toEqual(['Workers', 'Models', 'Reliability', 'Settings']);
     ui.A['aim-tab']({ dataset: { tab: 'models' } }); expect(ui.AIM.tab).toBe('models');
-    for (const [old, now] of [['overview', 'Workers'], ['routing', 'Models'], ['litellm', 'Settings'], ['advanced', 'Settings']]) {
+    for (const [old, now] of [['overview', 'Workers'], ['routing', 'Models'], ['advanced', 'Settings']]) {
       ui.A['aim-tab']({ dataset: { tab: old } });
       expect(document.querySelector('#view .aim-ws-nav [aria-selected="true"]').textContent).toContain(now);
     }
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), gateway_enabled: false, llm_provider: 'openrouter', pending_changes: [], connection: { ...overview().connection, status: 'UNKNOWN', base_url: null } });
-    await open();
-    expect(text()).toContain('Direct · OpenRouter'); expect(text()).not.toContain('Not tested');  // no LiteLLM status on the direct route
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), llm_provider: 'mock' });
+    await open(); expect(text()).toContain('Mock · no AI calls');
   });
   it('opens the drawer from a row, shows a worker on a tier and closes it', async () => {
     await open();
@@ -680,59 +593,50 @@ describe('Settings → AI Models actions', () => {
     expect(document.querySelector('.aim-drawer')).toBeNull();
   });
   it('runs a worker test and shows success and failure', async () => {
-    let answer = { success: true, answered_by: 'ollama_chat/gpt-oss:20b', latency_ms: 800, input_tokens: 40, output_tokens: 12, schema_ok: true, routing: { model_group: 'local-reasoning', routing_tier: 'MEDIUM', escalated: true, escalation_reason: 'LOW_CONFIDENCE' } };
+    let answer = { success: true, answered_by: 'openai/gpt-oss-20b', latency_ms: 800, input_tokens: 40, output_tokens: 12, schema_ok: true, routing: { escalated: true, escalation_reason: 'LOW_CONFIDENCE' } };
     routes['POST /api/settings/ai/workers/RANKER/test'] = () => answer;
     await open('workers');
     await ui.A['aim-worker-test']({ dataset: { worker: 'RANKER' } });
     expect(body('POST', '/api/settings/ai/workers/RANKER/test')).toEqual({ configuration: 'draft' });
-    expect(text()).toContain('group local-reasoning · tier MEDIUM · 800 ms · 40+12 tokens · schema ✓ · escalated (LOW_CONFIDENCE)');
-    answer = { success: false, error: 'LiteLLM is unreachable', schema_ok: null };
+    expect(text()).toContain('800 ms · 40+12 tokens · schema ✓ · escalated (LOW_CONFIDENCE)');
+    answer = { success: false, error: 'OpenRouter is unreachable', schema_ok: null };
     await ui.A['aim-worker-test']({ dataset: { worker: 'RANKER' } });
-    expect(text()).toContain('LiteLLM is unreachable');
+    expect(text()).toContain('OpenRouter is unreachable');
     answer = { success: false, schema_ok: false, model: 'local-reasoning' };
     await ui.A['aim-worker-test']({ dataset: { worker: 'RANKER' } });
     expect(text()).toContain('✗ model local-reasoning · schema ✗');
   });
 
-  it('changes models: enable, type, sync — each applied at once', async () => {
+  it('changes models: enable and disable, each applied at once', async () => {
     routes['PUT /api/settings/ai/models/local-fast'] = ok;
-    routes['POST /api/settings/ai/models/sync'] = () => ({ models: 5, added: ['new-one'] });
     routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast', { present_in_litellm: false, health_status: 'HEALTHY', health_latency_ms: 90 }), model('bad', { enabled: false, health_status: 'UNHEALTHY' })] });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast', { health_status: 'HEALTHY', health_latency_ms: 90 }), model('bad', { enabled: false, health_status: 'UNHEALTHY' })] });
     await open('models');
-    expect(text()).toContain('Not in LiteLLM'); expect(text()).toContain('Healthy'); expect(text()).toContain('Unhealthy');
-    expect(document.querySelector('[data-act-change="aim-model-embedding"]')).toBeNull();  // management sits behind ⋯
+    expect(text()).toContain('Healthy'); expect(text()).toContain('Unhealthy');
+    expect(text()).not.toContain('Delete model');  // management sits behind ⋯
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
-    expect(document.querySelector('[data-act-change="aim-model-embedding"]').dataset.name).toBe('local-fast');
     expect(text()).toContain('Delete model');
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
-    expect(document.querySelector('[data-act-change="aim-model-embedding"]')).toBeNull();
+    expect(text()).not.toContain('Delete model');
     await ui.A['aim-model-toggle']({ dataset: { name: 'local-fast', on: '' } });
     expect(body('PUT', '/api/settings/ai/models/local-fast')).toEqual({ revision: 7, enabled: false });
     expect(document.getElementById('toast').textContent).toBe('local-fast disabled · v5');
     routes['PUT /api/settings/ai/models/local-fast'] = () => ({ dropped: ['Ranker (backup 1)', 'Reviewer (backup 2)', 'Ranker (backup 3)', "local-deep's fallbacks"] });
     await ui.A['aim-model-toggle']({ dataset: { name: 'local-fast', on: '' } });
     expect(document.getElementById('toast').textContent).toBe("local-fast disabled · no longer a backup for Ranker, Reviewer, local-deep's fallbacks · v5");
-    routes['PUT /api/settings/ai/models/local-fast'] = ok;
-    await ui.A['aim-model-embedding']({ dataset: { name: 'local-fast' }, checked: true });
-    expect(body('PUT', '/api/settings/ai/models/local-fast')).toEqual({ revision: 7, model_type: 'EMBEDDING' });
-    await ui.A['aim-sync']();
-    expect(document.getElementById('toast').textContent).toBe('5 models discovered, 1 new · v5');
-    expect(call('POST', '/api/settings/ai/apply').length).toBe(4);
+    expect(call('POST', '/api/settings/ai/apply').length).toBe(2);
     routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [] });
     await open('models');
     expect(text()).toContain('No models yet');
   });
   it('finds OpenRouter models, by the chosen criteria, and adds only the ticked ones', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), gateway_enabled: false, llm_provider: 'openrouter', gateway: { ...overview().gateway, gateway_enabled: false },
-      models: [model('openrouter/vendor/cheap:free', { provider: 'openrouter', underlying_model: 'vendor/cheap:free', source: 'OPENROUTER', present_in_litellm: false })] });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('vendor/cheap:free')] });
     routes['GET /api/settings/ai/openrouter/models'] = () => ({ listed: 4, matching: 30, ranks: ['cheapest', 'newest'], models: [
       { model_id: 'vendor/mid', name: 'Mid', input_per_million: 1, output_per_million: 2, context_window: 128000 }, { model_id: 'vendor/free', name: 'Free', free: true }] });
-    routes['POST /api/settings/ai/models/sync-openrouter'] = () => ({ added: ['openrouter/vendor/mid'] });
+    routes['POST /api/settings/ai/models/sync-openrouter'] = () => ({ added: ['vendor/mid'] });
     const asked = () => fetchMock.mock.calls.map(([u]) => u).filter(u => u.startsWith('/api/settings/ai/openrouter/models?')).at(-1);
     await open('models');
     expect([...document.querySelectorAll('#view .aim-section-head button')].map(b => b.textContent)).toEqual(['Add from OpenRouter']);
-    expect(document.querySelector('#view [data-model="openrouter/vendor/cheap:free"]').textContent).not.toContain('Not in LiteLLM');  // this route does not need LiteLLM
     await ui.A['aim-or-toggle'](); await flush();
     expect(asked()).toContain('rank=cheapest&structured=true');
     expect(text()).toContain('$1.0 / $2.0'); expect(text()).toContain('Top 2 of 30');
@@ -740,6 +644,8 @@ describe('Settings → AI Models actions', () => {
     ui.setF('aim-or', 'rank', 'newest'); ui.setF('aim-or', 'free', true);
     await ui.A['aim-or-preview']();
     expect(asked()).toContain('rank=newest&free=true&structured=true');
+    ui.setF('aim-or', 'embedding', true); await ui.A['aim-or-preview']();
+    expect(asked()).toContain('free=true&embedding=true');  // an embedding model writes no JSON, so that is not asked
     ui.A['aim-or-pick']({ checked: true, dataset: { id: 'vendor/mid' } });
     expect(document.querySelector('[data-act="aim-or-add"]').textContent).toBe('Add 1 model');
     await ui.A['aim-or-add']();
@@ -753,21 +659,7 @@ describe('Settings → AI Models actions', () => {
     await open('models');
     expect(document.querySelector('select[data-tier="FAST"]').value).toBe('');  // off reads as not set
     await ui.A['aim-tier-model']({ dataset: { tier: 'FAST' }, value: 'local-reasoning' });
-    expect(body('PUT', '/api/settings/ai/tiers/FAST')).toEqual({ revision: 7, litellm_model_name: 'local-reasoning', enabled: true });
-  });
-
-  it('saves a key, removes it and shows where the connection stands', async () => {
-    routes['PUT /api/settings/ai/connection'] = ok;
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), connection: { ...overview().connection, secret_storage: false, base_url_saved: '', base_url_env: 'http://env:4000', last_error: 'old error', status: 'AUTH_FAILED' } });
-    await open('settings');
-    expect(text()).toContain('Key storage is unavailable'); expect(text()).toContain('Using the server default http://env:4000');
-    expect(text()).toContain('Authentication failed'); expect(text()).toContain('old error');
-    ui.setF('aim-conn', 'api_key', 'sk-new-key-1234');
-    await ui.A['aim-conn-save']();
-    expect(body('PUT', '/api/settings/ai/connection')).toEqual({ api_key: 'sk-new-key-1234' });
-    expect(ui.S.forms['aim-conn']).toBeUndefined();
-    await ui.A['aim-conn-key-remove']();
-    expect(body('PUT', '/api/settings/ai/connection')).toEqual({ api_key: '' });
+    expect(body('PUT', '/api/settings/ai/tiers/FAST')).toEqual({ revision: 7, model_name: 'local-reasoning', enabled: true });
   });
 
   it('says which version a save made, or that nothing changed', async () => {

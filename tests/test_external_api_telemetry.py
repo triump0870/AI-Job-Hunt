@@ -56,8 +56,8 @@ def responder(request: httpx.Request) -> httpx.Response:
         raise RuntimeError("the SDK exploded")
     if path.endswith("/limited"):
         return httpx.Response(429, headers={"x-ratelimit-remaining": "0", "retry-after": "45"}, json={"error": "slow down"})
-    if path.endswith("/limited-forwarded"):  # OpenRouter's reset in milliseconds, as the LiteLLM proxy forwards it
-        return httpx.Response(429, headers={"llm_provider-x-ratelimit-reset": str(OPENROUTER_RESET_MS)}, json={"error": "slow"})
+    if path.endswith("/limited-epoch"):  # OpenRouter's reset: a moment in milliseconds
+        return httpx.Response(429, headers={"x-ratelimit-reset": str(OPENROUTER_RESET_MS)}, json={"error": "slow"})
     if path.endswith("/missing"):
         return httpx.Response(404, json={"error": "no such actor"})
     if path.endswith("/broken"):
@@ -145,12 +145,12 @@ def test_every_kind_of_failure_is_classified(owner, path, error_type, status_cod
 def test_an_sdk_exception_is_recorded_and_still_raised(owner):
     """A vendor SDK that owns its transport is wrapped at its boundary; the exception reaches the caller intact."""
     with pytest.raises(RuntimeError, match="the SDK exploded"):
-        with external_api.external_operation("OPENAI", service="llm", operation="chat_completion",
+        with external_api.external_operation("VENDOR", service="llm", operation="chat_completion",
                                              user_id=owner) as call:
             call.note(model="gpt-test")
             raise RuntimeError("the SDK exploded")
     row = only()
-    assert row.provider == "OPENAI" and row.status == "FAILED" and row.error_type == "SDK_ERROR"
+    assert row.provider == "VENDOR" and row.status == "FAILED" and row.error_type == "SDK_ERROR"
     assert row.request_metadata == {"model": "gpt-test"} and "the SDK exploded" in row.error_message
 
 
@@ -162,10 +162,10 @@ def test_a_rate_limit_records_what_the_provider_said_about_it(owner):
     assert row.rate_limit_reset_at is not None and row.rate_limit_reset_at > utcnow()
 
 
-def test_an_epoch_reset_forwarded_by_litellm_is_recorded_as_that_moment(owner):
+def test_an_epoch_reset_is_recorded_as_that_moment(owner):
     """It used to be read as seconds from now, which overflowed and lost the row and the cooldown together."""
     with client(user_id=owner) as http:
-        http.get("https://api.apify.com/v2/limited-forwarded")
+        http.get("https://api.apify.com/v2/limited-epoch")
     row = only()
     assert row.http_status_code == 429
     assert row.rate_limit_reset_at == datetime.fromtimestamp(OPENROUTER_RESET_MS / 1000, UTC).replace(tzinfo=None)
@@ -173,18 +173,17 @@ def test_an_epoch_reset_forwarded_by_litellm_is_recorded_as_that_moment(owner):
         assert db.scalar(select(ProviderCooldown)) is not None
 
 
-@pytest.mark.parametrize("header", ["x-ratelimit-reset", "llm_provider-x-ratelimit-reset"])
 @pytest.mark.parametrize("value", ["1e300", "inf", "-inf", "nan", "soon"])
-def test_a_reset_that_is_not_a_date_is_unknown_and_never_raises(header, value):
+def test_a_reset_that_is_not_a_date_is_unknown_and_never_raises(value):
     at = utcnow()
-    reset = external_api._reset_at(httpx.Headers({header: value}), at, status=429)
+    reset = external_api._reset_at(httpx.Headers({"x-ratelimit-reset": value}), at, status=429)
     assert reset is None or reset == at
 
 
 @pytest.mark.parametrize(("value", "seconds"), [("45", 45), ("2m59.56s", 179.56), ("120ms", 0.12)])
-def test_a_forwarded_duration_still_counts_from_now(value, seconds):
+def test_a_duration_still_counts_from_now(value, seconds):
     at = utcnow()
-    assert external_api._reset_at(httpx.Headers({"llm_provider-x-ratelimit-reset": value}), at, status=429) == \
+    assert external_api._reset_at(httpx.Headers({"x-ratelimit-reset": value}), at, status=429) == \
         at + timedelta(seconds=seconds)
 
 

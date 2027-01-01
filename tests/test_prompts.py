@@ -43,7 +43,6 @@ from app.prompts.contracts import (
     describe_fields,
     diagnose,
     owned_fields,
-    response_format,
 )
 from app.prompts.tailoring import TailorPromptError
 from app.services.ai_workers import WORKERS
@@ -170,7 +169,7 @@ def test_every_production_prompt_has_a_version_and_a_typed_contract():
     # Every prompt a worker is registered for is built here, or is explicitly reserved.
     registered = {p for worker in WORKERS.values() for p in worker.prompts}
     assert registered - set(built) == set(prompts.RESERVED_PROMPTS)
-    for constant in ("AGENT_PROMPT_VERSION", "MCP_TAILORING_PROMPT_VERSION", "MCP_REVIEW_PROMPT_VERSION",
+    for constant in ("MCP_TAILORING_PROMPT_VERSION", "MCP_REVIEW_PROMPT_VERSION",
                      "MCP_APPLICATION_PROMPT_VERSION"):
         assert getattr(prompts, constant).startswith("v"), constant
 
@@ -222,16 +221,6 @@ def test_other_workers_reject_each_others_output():
     with pytest.raises(ValidationError):
         ReviewResult.model_validate({**review_shaped, **tailor_shaped})
     assert diagnose(ReviewResult, {**review_shaped, **tailor_shaped})[1] == "TAILOR"
-
-
-def test_contracts_become_strict_json_schemas_for_capable_providers():
-    schema = response_format(TailoringResult)
-    assert schema["type"] == "json_schema" and schema["json_schema"]["strict"] is True
-    body = schema["json_schema"]["schema"]
-    assert body["additionalProperties"] is False and set(body["required"]) == set(TailoringResult.model_fields)
-    assert "$ref" not in json.dumps(body) and "candidate_fit_score" not in json.dumps(body)
-    # A free-form field cannot be expressed in strict mode: the schema is still sent, not marked strict.
-    assert response_format(OUTPUT_CONTRACTS["resume_parser"])["json_schema"]["strict"] is False
 
 
 # ───────────── Ranker ─────────────
@@ -505,7 +494,7 @@ def _long_prompt_strings(source: str) -> list[str]:
 
 
 def test_backend_files_define_no_llm_prompts():
-    files = [*sorted((ROOT / "app").rglob("*.py")), *sorted((ROOT / "job_hunt_agent").rglob("*.py"))]
+    files = sorted((ROOT / "app").rglob("*.py"))
     offenders = {str(f.relative_to(ROOT)): hits for f in files
                  if "prompts" not in f.relative_to(ROOT).parts and "migrations" not in f.parts
                  and (hits := _long_prompt_strings(f.read_text()))}

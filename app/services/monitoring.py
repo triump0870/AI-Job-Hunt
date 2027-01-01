@@ -38,11 +38,10 @@ ROW_COLUMNS = (LLMRequestLog.id, LLMRequestLog.created_at, LLMRequestLog.user_id
                LLMRequestLog.selected_context_tokens, LLMRequestLog.context_reduction_percent,
                LLMRequestLog.raw_job_tokens, LLMRequestLog.selected_job_context_tokens,
                LLMRequestLog.job_context_reduction_percent, LLMRequestLog.requested_model, LLMRequestLog.worker_type,
-               LLMRequestLog.model_mode, LLMRequestLog.configured_model, LLMRequestLog.model_group,
-               LLMRequestLog.routing_tier, LLMRequestLog.routing_cause, LLMRequestLog.fallback_used,
+               LLMRequestLog.model_mode, LLMRequestLog.configured_model, LLMRequestLog.routing_cause,
                LLMRequestLog.failed_over_from,
                LLMRequestLog.escalated, LLMRequestLog.escalation_reason, LLMRequestLog.confidence,
-               LLMRequestLog.config_version, LLMRequestLog.litellm_call_id, LLMRequestLog.schema_enforcement,
+               LLMRequestLog.config_version, LLMRequestLog.generation_id, LLMRequestLog.schema_enforcement,
                LLMRequestLog.validation_failure_reason, LLMRequestLog.context_builder_version)
 
 
@@ -64,14 +63,13 @@ class MonitoringFilter:
     entity_id: int | None = None
     worker_type: str | None = None
     config_version: int | None = None
-    routing_tier: str | None = None
 
     def public(self) -> dict[str, Any]:
         return {"start": self.start.isoformat(), "end": self.end.isoformat(), "all_accounts": self.user_id is None,
                 "provider": self.provider, "model": self.model, "stage": self.stage,
                 "prompt_version": self.prompt_version, "status": self.status, "workflow_type": self.workflow_type,
                 "entity_id": self.entity_id, "worker_type": self.worker_type,
-                "config_version": self.config_version, "routing_tier": self.routing_tier}
+                "config_version": self.config_version}
 
 
 def time_range(name: str | None = None, start: datetime | None = None, end: datetime | None = None,
@@ -106,16 +104,12 @@ def _rate(part: int, whole: int) -> float | None:
 
 
 def off_configuration(r: Any) -> bool | None:
-    """Whether the request was answered by a model other than the one configured for it. None when that is not
-    known: no configured model recorded, the auto router (whose choice is the configuration), or no answer recorded.
-
-    Compared at the gateway's own level: the configured name is a deployment (model group), so the answering model
-    group is compared with it, and the provider's model name only when the gateway reported no group."""
-    configured = r.configured_model
-    actual = r.model_group or r.model
-    if not configured or not actual or configured == "AUTO_ROUTER" or r.status == "FAILED":
+    """Whether the request asked a model other than the one configured for its worker (a backup, or a failover while
+    that one rested). None when nothing was configured or no answer came. The model OpenRouter reports back is not
+    compared: it may be a dated name of the same model, or what a router such as openrouter/free picked."""
+    if not r.configured_model or not r.requested_model or r.configured_model == "AUTO_ROUTER" or r.status == "FAILED":
         return None
-    return actual != configured
+    return r.requested_model != r.configured_model
 
 
 def rows(db: Session, f: MonitoringFilter, columns: tuple = ROW_COLUMNS) -> list[Any]:
@@ -126,7 +120,7 @@ def rows(db: Session, f: MonitoringFilter, columns: tuple = ROW_COLUMNS) -> list
                           (LLMRequestLog.stage, f.stage), (LLMRequestLog.prompt_version, f.prompt_version),
                           (LLMRequestLog.status, f.status), (LLMRequestLog.workflow_type, f.workflow_type),
                           (LLMRequestLog.workflow_entity_id, f.entity_id), (LLMRequestLog.worker_type, f.worker_type),
-                          (LLMRequestLog.config_version, f.config_version), (LLMRequestLog.routing_tier, f.routing_tier)):
+                          (LLMRequestLog.config_version, f.config_version)):
         if value not in (None, ""):
             query = query.where(column == value)
     return db.execute(query.order_by(LLMRequestLog.created_at.desc()).limit(MAX_ROWS)).all()
@@ -298,18 +292,17 @@ def errors(items: list[Any]) -> dict[str, Any]:
                          for s in by_stage(items) if s["failed"]]}
 
 
-# ───────────── model routing (LiteLLM gateway mode) ─────────────
+# ───────────── model routing ─────────────
 
 def _share(part: float, whole: float) -> float | None:
     return round(part / whole, 4) if whole else None
 
 
 def routing(items: list[Any]) -> dict[str, Any]:
-    """How requests were routed: per worker and model, the auto router's tiers, escalation and fallback.
+    """How requests were routed: per worker and model, escalation and backups.
 
-    Answers: how often AUTO chooses each tier; how often a worker escalates and why; which model has the most
-    schema failures; which is slowest; how much inference time each worker and model consumes (wall-clock latency
-    is the measure available for local models). Only requests made in gateway mode carry a worker type.
+    Answers: how often a worker escalates and why; which model has the most schema failures; which is slowest; how
+    much inference time each worker and model consumes.
     """
     routed = [r for r in items if r.worker_type]
     total_time = sum(r.latency_ms or 0 for r in routed)
@@ -324,9 +317,9 @@ def routing(items: list[Any]) -> dict[str, Any]:
                 "schema_failure_rate": _rate(sum(r.structured_output_valid is False for r in group), len(checked)),
                 "escalations": sum(bool(r.escalated) for r in group),
                 "escalation_rate": _rate(sum(bool(r.escalated) for r in group), len(first)),
-                "fallbacks": sum(llm_telemetry.by_backup(r) is True for r in group),
-                "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) is True for r in group),
-                                       sum(llm_telemetry.by_backup(r) is not None for r in group)),
+                "fallbacks": sum(llm_telemetry.by_backup(r) for r in group),
+                "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) for r in group),
+                                       sum(r.status != "FAILED" for r in group)),
                 "failovers": sum(r.routing_cause == "FAILOVER" for r in group),
                 "failover_rate": _rate(sum(r.routing_cause == "FAILOVER" for r in group), len(group)),
                 "model_mismatch_rate": _rate(sum(compared), len(compared)), "model_mismatch_samples": len(compared),
@@ -344,8 +337,6 @@ def routing(items: list[Any]) -> dict[str, Any]:
         by_worker[r.worker_type].append(r)
         by_model[r.model or r.requested_model or "unknown"].append(r)
         by_pair[(r.worker_type, r.model or r.requested_model or "unknown")].append(r)
-    auto = [r for r in routed if r.model_mode == "AUTO_ROUTER" and r.configured_model == "AUTO_ROUTER"]
-    tiers = Counter(r.routing_tier or "UNKNOWN" for r in auto)
     reasons = Counter((r.worker_type, r.escalation_reason) for r in routed if r.escalated)
     workers = sorted(({"worker_type": w, **block(g),
                        "configured": Counter(r.configured_model for r in g if r.configured_model).most_common(3),
@@ -356,8 +347,6 @@ def routing(items: list[Any]) -> dict[str, Any]:
         "requests": len(routed), "inference_ms": total_time,
         "workers": workers, "models": models,
         "worker_models": [{"worker_type": w, "model": m, **block(g)} for (w, m), g in sorted(by_pair.items())],
-        "auto_router": {"requests": len(auto), "tiers": [{"tier": t, "requests": n, "share": _share(n, len(auto))}
-                                                         for t, n in tiers.most_common()]},
         "escalations": [{"worker_type": w, "reason": reason, "requests": n} for (w, reason), n in reasons.most_common()],
         "slowest_model": max(models, key=lambda m: m["p95_latency_ms"] or 0)["model"] if models else None,
         "most_schema_failures": max(models, key=lambda m: m["schema_failure_rate"] or 0)["model"]
@@ -369,14 +358,13 @@ def options(db: Session, f: MonitoringFilter) -> dict[str, list[str]]:
     """Values the filter selects can offer, from the whole range regardless of the other filters."""
     base = replace(f, provider=None, model=None, stage=None, prompt_version=None, status=None, workflow_type=None,
                    entity_id=None, worker_type=None,
-                   config_version=None, routing_tier=None)
+                   config_version=None)
     items = rows(db, base)
     return {"providers": sorted({r.provider for r in items}), "models": sorted({r.model for r in items if r.model}),
             "stages": list(LLM_STAGES), "prompt_versions": sorted({r.prompt_version for r in items if r.prompt_version}),
             "statuses": ["SUCCEEDED", "FAILED"],
             "worker_types": sorted({r.worker_type for r in items if r.worker_type}),
-            "config_versions": sorted({r.config_version for r in items if r.config_version is not None}, reverse=True),
-            "routing_tiers": sorted({r.routing_tier for r in items if r.routing_tier})}
+            "config_versions": sorted({r.config_version for r in items if r.config_version is not None}, reverse=True)}
 
 
 def dashboard(db: Session, f: MonitoringFilter) -> dict[str, Any]:
@@ -420,11 +408,11 @@ def request_row(r: Any) -> dict[str, Any]:
             "job_context_reduction_percent": r.job_context_reduction_percent,
             # Model routing: the worker, what it was configured to use, what it asked for and what answered.
             "worker_type": r.worker_type, "model_mode": r.model_mode, "configured_model": r.configured_model,
-            "requested_model": r.requested_model, "model_group": r.model_group, "routing_tier": r.routing_tier,
+            "requested_model": r.requested_model,
             "routing_cause": r.routing_cause, "failed_over_from": r.failed_over_from,
-            "fallback_used": r.fallback_used, "escalated": bool(r.escalated),
+            "fallback_used": llm_telemetry.by_backup(r), "escalated": bool(r.escalated),
             "escalation_reason": r.escalation_reason, "confidence": r.confidence, "config_version": r.config_version,
-            "litellm_call_id": r.litellm_call_id,
+            "generation_id": r.generation_id,
             # Structured output: how the contract was enforced and why an answer failed it.
             "schema_enforcement": r.schema_enforcement, "validation_failure_reason": r.validation_failure_reason,
             "context_builder_version": r.context_builder_version}
@@ -521,7 +509,7 @@ def advisor_aggregates(db: Session, user_id: int, start: datetime, end: datetime
         "errors": [e for e in errors(items)["by_type"] if e["requests"]],
         "context_buckets": context(items)["buckets"],
         "duplicate_successful_calls": [{"stage": stage, "extra_calls": n} for stage, n in duplicates.items()],
-        # Gateway mode only: per-worker routing, escalation and inference-time aggregates (see routing()).
+        # Per-worker routing, escalation and inference-time aggregates (see routing()).
         "routing": _advisor_routing(routing(items)),
         "outliers": {
             "largest_context": [outlier(r) for r in sorted((r for r in items if r.estimated_context_tokens),
@@ -541,7 +529,7 @@ def _advisor_routing(data: dict[str, Any]) -> dict[str, Any]:
                         for w in data["workers"]],
             "worker_models": [{"worker_type": x["worker_type"], "model": x["model"], **{k: x[k] for k in keep}}
                               for x in data["worker_models"]],
-            "auto_router_tiers": data["auto_router"]["tiers"], "escalations": data["escalations"]}
+            "escalations": data["escalations"]}
 
 
 def request_count(db: Session, user_id: int, start: datetime, end: datetime) -> int:
@@ -559,12 +547,10 @@ def prune(db: Session, now: datetime | None = None, retention_days: int | None =
 
     Daily totals (llm_usage_daily) are kept indefinitely; they hold counts, tokens, cost and latency only.
     """
-    from sqlalchemy import delete
+    from sqlalchemy import delete, update
 
     from app.models import LLMUsageDaily
     from app.settings import get_settings
-
-    from sqlalchemy import update
 
     debug_days = get_settings().llm_prompt_debug_retention_days
     cleared = 0

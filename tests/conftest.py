@@ -10,6 +10,13 @@ os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL", "sqlite:///./te
 os.environ["DOMAIN_CLASSIFIER_MODE"] = "off"  # a developer's .env must not change what these tests read
 os.environ["DOMAIN_CLASSIFIER_SHADOW_DAILY_LIMIT"] = "0"
 os.environ["LLM_PROVIDER"] = "mock"
+# No test reaches OpenRouter: the address cannot resolve, and tests/openrouter_fake.py answers where one is needed.
+os.environ["OPENROUTER_BASE_URL"] = "https://openrouter.invalid/api/v1"
+os.environ["OPENROUTER_MODEL"] = "openrouter/free"
+os.environ["OPENROUTER_REQUIRE_FREE"] = "true"
+for key in ("OPENROUTER_MODEL_RANK", "OPENROUTER_MODEL_TAILOR", "OPENROUTER_MODEL_REVIEW", "OPENROUTER_MODEL_FOLLOWUP",
+            "OPENROUTER_FALLBACK_MODELS"):
+    os.environ[key] = ""
 os.environ["SCHEDULER_ENABLED"] = "false"  # tests start schedulers explicitly
 os.environ["TAILOR_WORKER_ENABLED"] = "false"  # tests run tailoring tasks with tailor_tasks.run_pending
 # No automatic job-description recovery: nothing in the suite may queue a fetch of a real posting URL. The recovery
@@ -17,8 +24,7 @@ os.environ["TAILOR_WORKER_ENABLED"] = "false"  # tests run tailoring tasks with 
 os.environ["JD_FETCH_ENABLED"] = "false"
 os.environ["PLAYWRIGHT_HEADLESS"] = "true"
 os.environ["SECRET_KEY"] = "test-secret-key-for-encrypting-api-keys"
-for key in ("APIFY_API_TOKEN", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY",
-            "ADMIN_TOKEN", "JOBHUNT_MCP_TOKEN", "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET",
+for key in ("APIFY_API_TOKEN", "OPENROUTER_API_KEY", "ADMIN_TOKEN", "JOBHUNT_MCP_TOKEN", "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET",
             "GOOGLE_OAUTH_REDIRECT_URI"):
     os.environ[key] = ""
 # No real Gmail: the inbox tests turn the worker on and serve Google from tests/gmail_fake.py.
@@ -195,6 +201,6 @@ def pg_sessions(pg_engine):
     return sessionmaker(bind=pg_engine, autoflush=False)
 
 
-# LiteLLM gateway tests (tests/litellm_fake.py): `litellm` serves an in-process LiteLLM proxy through the
-# instrumented client, `account` is a freshly signed-up account with its LiteLLM key saved.
-from tests.litellm_fake import account, litellm  # noqa: E402,F401
+# `openrouter` serves an in-process OpenRouter through the instrumented client, `account` is a freshly signed-up account
+# with its key saved (tests/openrouter_fake.py).
+from tests.openrouter_fake import account, openrouter  # noqa: E402,F401

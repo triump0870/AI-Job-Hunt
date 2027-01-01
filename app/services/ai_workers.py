@@ -1,9 +1,8 @@
-"""The AI workers Job Hunt OS runs, what each needs from a model, and its default model assignment.
+"""The AI workers Job Hunt OS runs, and what each needs from a model.
 
 A worker is identified by the prompt it sends (app.prompts Prompt.name), so the LLM layer can resolve a worker's
-model centrally and no business service ever names a model. Defaults here are *configuration seeds*: they are
-copied into an account's WorkerModelConfig rows once (app.services.ai_model_config.ensure_seeded) and are edited
-there from then on. Nothing at request time reads DEFAULT_ASSIGNMENTS.
+model centrally and no business service ever names a model. Every worker starts with no model of its own
+(app.services.ai_model_config.ensure_seeded), so it follows the default model until a person gives it one.
 """
 from __future__ import annotations
 
@@ -11,12 +10,11 @@ from dataclasses import dataclass
 
 FAST, PRIMARY_REASONING, DEEP_REVIEW = "FAST", "PRIMARY_REASONING", "DEEP_REVIEW"
 
-# Default logical tiers. The models behind them are configuration: blank until mapped (or seeded from
-# LITELLM_TIER_FAST / _PRIMARY / _DEEP).
+# Default logical tiers. The models behind them are configuration: blank until mapped.
 DEFAULT_TIERS = (
-    (FAST, "Small, quick model for high-volume classification and extraction", "litellm_tier_fast"),
-    (PRIMARY_REASONING, "The main reasoning model for parsing, ranking and tailoring", "litellm_tier_primary"),
-    (DEEP_REVIEW, "A larger (ideally different-family) model for independent review", "litellm_tier_deep"),
+    (FAST, "Small, quick model for high-volume classification and extraction"),
+    (PRIMARY_REASONING, "The main reasoning model for parsing, ranking and tailoring"),
+    (DEEP_REVIEW, "A larger (ideally different-family) model for independent review"),
 )
 
 
@@ -29,9 +27,7 @@ class Worker:
     structured_output_required: bool
     # Smallest context a model should give this worker (tokens). A smaller known window is a warning.
     min_context_tokens: int
-    default_mode: str  # FIXED | TIER
-    default_tier: str  # the tier used in TIER mode
-    legacy_stage: str | None = None  # the pre-existing stage model (Settings / RANK_MODEL …) this worker inherits
+    default_stage: str | None = None  # OPENROUTER_MODEL_<STAGE> is this worker's default model when the server sets it
     description: str = ""
     # CHAT workers send prompts through LLMClient; EMBEDDING workers turn text into vectors (app.services.embeddings)
     # and may only be given an EMBEDDING model, which in turn no CHAT worker may use.
@@ -41,55 +37,55 @@ class Worker:
 
 
 WORKERS: dict[str, Worker] = {w.worker_type: w for w in (
-    Worker("RESUME_PARSER", "Resume Parser", ("resume_parser",), True, 8192, "TIER", PRIMARY_REASONING,
+    Worker("RESUME_PARSER", "Resume Parser", ("resume_parser",), True, 8192,
            description="Parses an uploaded resume into structured facts"),
-    Worker("JD_PARSER", "JD Parser", ("job_description_parser",), True, 8192, "TIER", PRIMARY_REASONING,
+    Worker("JD_PARSER", "JD Parser", ("job_description_parser",), True, 8192,
            description="Parses a job posting into structured requirements"),
     # Fallback only: picks the description out of blocks of a page that deterministic extraction could not settle.
-    Worker("JD_RECOVERY", "JD Recovery", ("job_description_recovery",), True, 8192, "TIER", FAST,
+    Worker("JD_RECOVERY", "JD Recovery", ("job_description_recovery",), True, 8192,
            description="Identifies which blocks of a fetched posting page are the job description (never writes it)"),
     # A cheap first read of jobs the deterministic rules could not settle (app.services.domain_classifier), before any
     # expensive matching. Recommends only: code checks a NO_MATCH's evidence, and MATCH and UNCERTAIN both go on.
-    Worker("DOMAIN_CLASSIFIER", "Domain Classifier", ("domain_classifier",), True, 4096, "TIER", FAST,
+    Worker("DOMAIN_CLASSIFIER", "Domain Classifier", ("domain_classifier",), True, 4096,
            description="Reads a posting's work and skills against yours, to spare a full resume match on clearly "
                        "different jobs (never scores or ranks)"),
-    Worker("RANKER", "Ranker", ("ranking",), True, 8192, "TIER", PRIMARY_REASONING, "rank",
+    Worker("RANKER", "Ranker", ("ranking",), True, 8192, "rank",
            description="Scores how well a job fits the candidate"),
     # The Tailor answers with a typed patch (app.prompts.contracts.TailoringResult) that is validated claim by claim.
-    Worker("TAILOR", "Tailor", ("tailoring", "cover_letter"), True, 8192, "TIER", PRIMARY_REASONING, "tailor",
+    Worker("TAILOR", "Tailor", ("tailoring", "cover_letter"), True, 8192, "tailor",
            description="Presents verified experience for a job (a patch of the resume) and writes the cover letter"),
-    Worker("REVIEWER", "Reviewer", ("review",), True, 16384, "TIER", DEEP_REVIEW, "review",
+    Worker("REVIEWER", "Reviewer", ("review",), True, 16384, "review",
            description="Independently reviews a tailored resume"),
     # Also drafts a job's application form on Job Insights (app.services.job_insights.application_form): the
     # questions the person pasted and the ones a form for the role is likely to ask. Personal ones are never drafted.
     Worker("APPLICATION_ANSWER", "Application Answer", ("application_question", "application_form"), True, 8192,
-           "TIER", PRIMARY_REASONING, description="Drafts answers to application form questions"),
+           description="Drafts answers to application form questions"),
     # The Application Inbox (app.services.application_inbox): extracts what a matched recruiting email says, and
     # helps decide which application an email belongs to when deterministic matching is unsure. Never moves a job.
     Worker("INBOX_CLASSIFIER", "Inbox Classifier", ("inbox", "application_inbox", "application_email_match"), True,
-           4096, "TIER", FAST, description="Classifies recruiter and application email"),
-    Worker("FOLLOWUP", "Follow-Up", ("followup",), False, 4096, "TIER", FAST, "followup",
+           4096, description="Classifies recruiter and application email"),
+    Worker("FOLLOWUP", "Follow-Up", ("followup",), False, 4096, "followup",
            description="Drafts follow-up messages"),
     # Job Insights (app.services.job_insights): synthesis and classification over research already fetched, so a
     # balanced model is enough; neither worker browses, and neither ever produces a salary.
-    Worker("COMPANY_INSIGHTS", "Company Insights", ("company_insights",), True, 16384, "TIER", PRIMARY_REASONING,
+    Worker("COMPANY_INSIGHTS", "Company Insights", ("company_insights",), True, 16384,
            description="Organises fetched company research: official values, employee-reported themes, reported "
                        "interview stages and questions, each citing its sources"),
-    Worker("INTERVIEW_INSIGHTS", "Interview Insights", ("interview_insights",), True, 16384, "TIER",
-           PRIMARY_REASONING, description="Writes interview preparation from the posting, the fit analysis and "
-                                          "verified evidence (labelled as generated)"),
-    Worker("AI_OPTIMIZATION", "AI Optimization", ("ai_optimization",), True, 16384, "TIER", DEEP_REVIEW,
+    Worker("INTERVIEW_INSIGHTS", "Interview Insights", ("interview_insights",), True, 16384,
+           description="Writes interview preparation from the posting, the fit analysis and verified evidence "
+                       "(labelled as generated)"),
+    Worker("AI_OPTIMIZATION", "AI Optimization", ("ai_optimization",), True, 16384,
            description="The AI Optimization Advisor's analysis (advice only)"),
-    Worker("EVIDENCE_EXTRACTION", "Evidence Extraction", ("evidence_extraction",), True, 8192, "TIER",
-           PRIMARY_REASONING, "tailor", description="Extracts verifiable claims from the master resume"),
+    Worker("EVIDENCE_EXTRACTION", "Evidence Extraction", ("evidence_extraction",), True, 8192, "tailor",
+           description="Extracts verifiable claims from the master resume"),
     # Candidate knowledge retrieval (app.services.embeddings / rag_index): embeds verified evidence and saved answers
     # so retrieval can find them by meaning. Sends no prompt; off until a person assigns an EMBEDDING model.
     # Phase 6: names the next step on an application page no deterministic adapter knows (browser-use backend).
     # Never writes an answer and has no action that submits; Python checks every step (app.services.browser_actions).
-    Worker("BROWSER_NAVIGATOR", "Browser Navigator", ("browser_navigation",), True, 16384, "TIER", PRIMARY_REASONING,
+    Worker("BROWSER_NAVIGATOR", "Browser Navigator", ("browser_navigation",), True, 16384,
            description="Chooses the next step on an application form (an element and an answer reference, never a "
                        "value); checked by Python before the browser acts"),
-    Worker("EMBEDDER", "Embedder", (), False, 0, "FIXED", PRIMARY_REASONING, capability="EMBEDDING", optional=True,
+    Worker("EMBEDDER", "Embedder", (), False, 0, capability="EMBEDDING", optional=True,
            description="Turns verified evidence and saved answers into vectors for retrieval (never generates text)"),
 )}
 EMBEDDING_WORKERS = tuple(w.worker_type for w in WORKERS.values() if w.capability == "EMBEDDING")

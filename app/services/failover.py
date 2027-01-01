@@ -4,7 +4,7 @@
     failover.apply       → the same worker with the chain re-ordered by route health, or unchanged
 
 A worker keeps its configured primary while that route is healthy. When it is resting (a 429 — its own or its
-provider's — or repeated failures, see app.services.model_health) the request goes to the first healthy backup, in the
+provider's free quota — or repeated failures, see app.services.model_health) the request goes to the first healthy backup, in the
 configured order.
 
 * A model rested for errors stays at the end as a last resort.
@@ -27,7 +27,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from app.services import backoff, failover_settings, model_health, token_pacing
+from app.services import backoff, failover_settings, model_health
 from app.services.model_resolution import ResolvedWorker
 
 log = logging.getLogger("jobhunt.failover")
@@ -64,12 +64,11 @@ def enabled(user_id: int | None) -> bool:
         return True
 
 
-def order(worker: ResolvedWorker, user_id: int, tokens_needed: int | None = None) -> list[str]:
+def order(worker: ResolvedWorker, user_id: int) -> list[str]:
     chain = [worker.model, *worker.chain()]
-    # Rate limited: the model's own rest, or its provider's.
+    # Rate limited: the model's own rest, or OpenRouter's shared free-model quota.
     capped = {m for m in chain if limited(worker, user_id, m)}
-    healthy = [m for m in chain if m not in capped and not model_health.resting(user_id, m, worker.worker_type)
-               and not _waiting(user_id, m, tokens_needed)]
+    healthy = [m for m in chain if m not in capped and not model_health.resting(user_id, m, worker.worker_type)]
     if len(capped) < len(chain):  # something else can answer: a rate-limited model is not called at all
         chain = [m for m in chain if m not in capped]
     return [*healthy, *(m for m in chain if m not in healthy)]  # the configured order, resting ones last
@@ -97,9 +96,9 @@ def held_seconds(worker: ResolvedWorker, user_id: int | None) -> int | None:
         return None
 
 
-def escalation_target(worker: ResolvedWorker, user_id: int | None, *, tokens_needed: int | None = None) -> str | None:
+def escalation_target(worker: ResolvedWorker, user_id: int | None) -> str | None:
     """The model a quality escalation goes to: the escalation model, else the first of its own fallbacks that is not
-    rate limited (nor waiting for its token window). None when all of them are: the caller keeps the first answer."""
+    rate limited. None when all of them are: the caller keeps the first answer."""
     policy = worker.escalation
     if policy is None or not policy.model:
         return None
@@ -107,7 +106,7 @@ def escalation_target(worker: ResolvedWorker, user_id: int | None, *, tokens_nee
         if user_id is None or backoff.bypassing() or not _config(user_id)["enabled"]:
             return policy.model
         for model in (policy.model, *policy.fallbacks):
-            if not limited(worker, user_id, model) and not _waiting(user_id, model, tokens_needed):
+            if not limited(worker, user_id, model):
                 return model
         return None
     except Exception:
@@ -115,33 +114,23 @@ def escalation_target(worker: ResolvedWorker, user_id: int | None, *, tokens_nee
         return policy.model
 
 
-def _waiting(user_id: int, model: str, tokens_needed: int | None) -> bool:
-    """Whether the model's per-minute token window cannot take this request until it resets (token_pacing)."""
-    return bool(tokens_needed) and token_pacing.waiting(user_id, token_pacing.model_key(model), tokens_needed) is not None
-
-
-def apply(worker: ResolvedWorker, user_id: int | None, *, tokens_needed: int | None = None) -> ResolvedWorker:
-    """The worker with its models ordered by health. The same object when nothing is resting.
-
-    `tokens_needed` (a gateway request's estimated prompt plus answer) also moves a model whose token window is
-    exhausted for this minute behind the others, until the window resets."""
+def apply(worker: ResolvedWorker, user_id: int | None) -> ResolvedWorker:
+    """The worker with its models ordered by health. The same object when nothing is resting."""
     try:
         if user_id is None or not worker.model or not worker.chain():
             return worker
-        if not model_health.states(user_id) and not _waiting(user_id, worker.model, tokens_needed):
+        if not model_health.states(user_id):
             return worker
         if not _config(user_id)["enabled"]:
             return worker
-        ordered = order(worker, user_id, tokens_needed)
+        ordered = order(worker, user_id)
         if ordered == [worker.model, *worker.chain()]:
             return worker
         if ordered[0] == worker.model:  # only the backups were reordered: no failover, nothing to note
             return replace(worker, fallback_model=ordered[1] if len(ordered) > 1 else None,
                            secondary_models=tuple(ordered[2:]), model_fallbacks=(),
                            capabilities={**worker.capabilities})
-        why = ("is waiting for its token window" if _waiting(user_id, worker.model, tokens_needed)
-               and not model_health.resting(user_id, worker.model, worker.worker_type) else "is resting")
-        note = f"failover: {worker.model} {why}; using {ordered[0]}"
+        note = f"failover: {worker.model} is resting; using {ordered[0]}"
         return replace(worker, model=ordered[0], fallback_model=ordered[1] if len(ordered) > 1 else None,
                        secondary_models=tuple(ordered[2:]), model_fallbacks=(), failed_over_from=worker.model,
                        note="; ".join(x for x in (worker.note, note) if x),

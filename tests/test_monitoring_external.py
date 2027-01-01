@@ -135,10 +135,10 @@ def test_the_filter_lists_hold_every_choice_in_the_range(owner):
 
     # The options are still only this account's, and only this range's.
     other = make_user(SessionLocal, email=f"other-{uuid.uuid4().hex[:8]}@example.com")
-    call_row(other, provider="GEMINI")
+    call_row(other, provider="ARTIFICIAL_ANALYSIS")
     call_row(owner, provider="EMAIL", when=utcnow() - timedelta(days=40))
     facets = client.get("/api/monitoring/external/filters?range=7d").json()
-    assert "GEMINI" not in facets["providers"] and "EMAIL" not in facets["providers"]
+    assert "ARTIFICIAL_ANALYSIS" not in facets["providers"] and "EMAIL" not in facets["providers"]
     assert facets["error_types"] == ["RATE_LIMIT"] and facets["status_codes"] == [200, 429]
     assert set(facets["all_error_types"]) >= {"TIMEOUT", "SERVER_ERROR"}, "every type is offered for a wider range"
 
@@ -409,18 +409,20 @@ def test_the_advisor_only_recommends(owner):
 
 # ───────────── LLM telemetry meets external telemetry ─────────────
 
-def test_an_llm_call_is_one_provider_call_with_two_views(owner, monkeypatch):
+def test_an_llm_call_is_one_provider_call_with_two_views(owner, openrouter):
     from app.services.llm import LLMClient
+    from tests.openrouter_fake import API_KEY, FAST
 
     with SessionLocal() as db:
         db.info["user_id"] = owner
         with tracing.trace("ranking", workflow_type="job", workflow_entity_id=5, user_id=owner) as ctx:
-            LLMClient(overrides={"llm_provider": "mock"}, user_id=owner).generate_json("system", "FIT_ANALYSIS\njob")
+            LLMClient(overrides={"llm_provider": "openrouter", "model": FAST}, keys={"openrouter": API_KEY},
+                      user_id=owner).generate_json("system", "FIT_ANALYSIS\njob")
 
     from app.models import LLMRequestLog
 
     with SessionLocal() as db:
-        external = db.scalar(select(ExternalAPIRequestLog).where(ExternalAPIRequestLog.provider == "MOCK"))
+        external = db.scalar(select(ExternalAPIRequestLog).where(ExternalAPIRequestLog.provider == "OPENROUTER"))
         llm = db.scalar(select(LLMRequestLog).order_by(LLMRequestLog.id.desc()))
     assert external is not None and external.service == "llm" and external.operation == "chat_completion"
     assert external.workflow == "ranking" and external.trace_id == ctx.trace_id
@@ -429,64 +431,54 @@ def test_an_llm_call_is_one_provider_call_with_two_views(owner, monkeypatch):
 
     detail = client.get(f"/api/monitoring/external/requests/{external.id}").json()
     assert detail["llm"]["stage"] == "OTHER" or detail["llm"]["stage"]
-    assert detail["llm"]["model"] == "mock"
+    assert detail["llm"]["model"] == FAST
 
 
-def test_rate_limits_count_only_outbound_calls_and_keep_last_reported_windows(owner, monkeypatch):
+def test_rate_limits_count_only_outbound_calls_and_keep_the_last_reported_quota(owner, monkeypatch):
     from app.services import provider_usage
 
     now = utcnow()
     monkeypatch.setattr(provider_usage, "utcnow", lambda: now)
     other = make_user(SessionLocal)
 
-    def record(seconds, provider="LITELLM", metadata=None, status=200, headers=None, user_id=owner):
+    def record(seconds, provider="OPENROUTER", metadata=None, status=200, headers=None, user_id=owner):
         at = now - timedelta(seconds=seconds)
         call = external_api.ExternalCall(provider=provider, user_id=user_id, metadata=metadata or {})
         external_api.persist(external_api.build_entry(call, started_at=at, completed_at=at, status_code=status,
                                                        headers=httpx.Headers(headers or {})))
 
-    groq = {"x-litellm-model-api-base": "https://api.groq.com/openai/v1",
-            "x-litellm-model-name": "groq/openai/gpt-oss-20b"}
-    quota = {"x-ratelimit-limit-requests": "1000", "x-ratelimit-remaining-requests": "0",
-             "x-ratelimit-reset-requests": "2m59.56s", "llm_provider-retry-after": "2",
-             "x-ratelimit-limit-tokens": "8000", "x-ratelimit-remaining-tokens": "20",
-             "x-ratelimit-reset-tokens": "7.66s"}
-    record(70, headers={**groq, **quota, "x-ratelimit-remaining-requests": "1"})
-    record(59, headers={**groq, **quota}, status=429, metadata={"model": "router", "payload": "private text"})
-    record(1, headers=groq, metadata={"model": "router"})
-    record(60, metadata={"model": "old-gateway-route", "rate_limits": {"requests_window": "day"}})
+    quota = {"x-ratelimit-limit": "50", "x-ratelimit-remaining": "0", "retry-after": "2"}
+    record(70, headers={**quota, "x-ratelimit-remaining": "1"}, metadata={"model": "vendor/a:free"})
+    record(59, headers=quota, status=429, metadata={"model": "vendor/a:free", "payload": "private text"})
+    record(1, metadata={"model": "vendor/a:free"})
+    record(86399, metadata={"model": "vendor/b"})
     record(60, provider="APIFY", status=500)
-    record(86399, provider="OPENROUTER")
     record(86400, provider="TOO_OLD")
     record(-1, provider="FUTURE")
     record(0, provider="MOCK")
     record(1, provider="OTHER_ACCOUNT", user_id=other, headers=quota)
-    for flags in ({"skipped_by": "cooldown"}, {"skipped_by": "token_pacing"}, {"blocked_by": "pre_send_policy"},
-                  {"not_sent": True}):
+    for flags in ({"skipped_by": "cooldown"}, {"blocked_by": "pre_send_policy"}, {"not_sent": True}):
         record(1, provider="HELD", metadata=flags, status=None)
-    record(1, metadata={"model": "legacy-alias"})
 
     result = client.get("/api/monitoring/rate-limits?all_accounts=true")
     assert result.status_code == 200, result.text
     body = result.json()
     providers = {p["provider"]: p for p in body["providers"]}
-    assert set(providers) == {"APIFY", "GROQ", "LITELLM", "OPENROUTER"}
-    assert providers["GROQ"] == {"provider": "GROQ", "calls_minute": 2, "calls_day": 4, "http_429_day": 1,
-                                 "models": [{"model": "groq/openai/gpt-oss-20b", "calls_minute": 2, "calls_day": 3},
-                                            {"model": "old-gateway-route", "calls_minute": 0, "calls_day": 1}]}
+    assert set(providers) == {"APIFY", "OPENROUTER"}
+    assert providers["OPENROUTER"] == {"provider": "OPENROUTER", "calls_minute": 2, "calls_day": 4, "http_429_day": 1,
+                                       "models": [{"model": "vendor/a:free", "calls_minute": 2, "calls_day": 3},
+                                                  {"model": "vendor/b", "calls_minute": 0, "calls_day": 1}]}
     assert providers["APIFY"]["calls_day"] == 1 and providers["APIFY"]["calls_minute"] == 0
-    assert providers["OPENROUTER"]["calls_day"] == 1 and providers["OPENROUTER"]["calls_minute"] == 0
     snapshot, = body["snapshots"]
-    assert snapshot["provider"] == "GROQ" and snapshot["requests_window"] == "day"
-    assert snapshot["requests_limit"] == 1000 and snapshot["requests_remaining"] == 0
-    assert snapshot["tokens_per_minute_limit"] == 8000 and snapshot["tokens_per_minute_remaining"] == 20
-    assert snapshot["retry_after_seconds"] == 2 and snapshot["tokens_reset_seconds"] == 7.66
-    assert snapshot["requests_reset_seconds"] == 179.56 and "private text" not in result.text
+    assert (snapshot["provider"], snapshot["model"]) == ("OPENROUTER", "vendor/a:free")
+    assert (snapshot["limit"], snapshot["remaining"], snapshot["retry_after_seconds"]) == (50, 0, 2)
+    assert "private text" not in result.text
 
 
 def test_openrouter_key_quota_only_returns_reported_counters(owner, monkeypatch):
     from app.services import provider_usage
 
+    monkeypatch.setattr(get_settings(), "openrouter_base_url", provider_usage.OPENROUTER_API)  # every call is mocked
     key = "a-private-test-key"
     monkeypatch.setattr(provider_usage, "user_keys", lambda db, user_id: {"openrouter": key if user_id == owner else None})
     client_factory = external_api.external_client
@@ -517,6 +509,7 @@ def test_openrouter_key_quota_only_returns_reported_counters(owner, monkeypatch)
 def test_openrouter_quota_unknown_and_unavailable(owner, monkeypatch, code, body, status):
     from app.services import provider_usage
 
+    monkeypatch.setattr(get_settings(), "openrouter_base_url", provider_usage.OPENROUTER_API)  # every call is mocked
     factory = external_api.external_client
     monkeypatch.setattr(provider_usage, "user_keys", lambda *_: {"openrouter": "test"})
     monkeypatch.setattr(external_api, "external_client", lambda *args, **kwargs: factory(
@@ -527,13 +520,14 @@ def test_openrouter_quota_unknown_and_unavailable(owner, monkeypatch, code, body
 def test_openrouter_quota_without_account_key_or_with_custom_endpoint_stays_local(owner, monkeypatch):
     from app.services import provider_usage
 
+    monkeypatch.setattr(get_settings(), "openrouter_base_url", provider_usage.OPENROUTER_API)  # every call is mocked
     monkeypatch.setattr(provider_usage, "user_keys", lambda *_: {})
     assert client.get("/api/monitoring/rate-limits/openrouter").json() == {"status": "no_key"}
     monkeypatch.setattr(get_settings(), "openrouter_base_url", "https://private.example/v1")
     assert client.get("/api/monitoring/rate-limits/openrouter").json() == {"status": "custom_endpoint"}
 
 
-def test_wrapped_sdk_429_counts_once_and_preserves_the_provider_wait(owner):
+def test_a_wrapped_429_counts_once_and_preserves_the_provider_wait(owner):
     request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
     response = httpx.Response(429, request=request, headers={"retry-after": "3"})
     with pytest.raises(RuntimeError), external_api.external_operation("OPENROUTER", user_id=owner,
@@ -549,10 +543,9 @@ def test_wrapped_sdk_429_counts_once_and_preserves_the_provider_wait(owner):
 
 def test_unspecified_quota_keeps_the_reported_limit_and_zero_remaining(owner):
     with external_api.external_client("EXAMPLE", user_id=owner, transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, headers={"llm_provider-x-ratelimit-limit": "40",
-                                                   "llm_provider-x-ratelimit-remaining": "0",
+            lambda _: httpx.Response(200, headers={"x-ratelimit-limit": "40",
+                                                   "x-ratelimit-remaining": "0",
                                                    "x-ratelimit-reset": "90"}))) as http:
         http.get("https://example.test/")
     snapshot, = client.get("/api/monitoring/rate-limits").json()["snapshots"]
     assert snapshot["limit"] == 40 and snapshot["remaining"] == 0 and snapshot["reset_at"]
-    assert snapshot["requests_window"] is None and snapshot["tokens_per_minute_limit"] is None

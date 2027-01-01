@@ -245,7 +245,7 @@ function focusPacket() {
 }
 
 const LOADERS = {
-  async overview() { [D.overview, D.gateway] = await Promise.all([api('/api/workspace/overview'), api('/api/settings/ai/gateway').catch(() => null)]); },
+  async overview() { D.overview = await api('/api/workspace/overview'); },
   async today() { D.today = await api('/api/workspace/today'); },
   async discovery() {
     D.review = await api('/api/discovery/review').catch(() => null);
@@ -483,29 +483,6 @@ function renderTop() {
 }
 
 /* ───────────── overview ───────────── */
-// Where every AI worker sends its requests: the LiteLLM gateway, or the direct provider chosen in AI Orchestration →
-// Models (with its model). Shared by the Overview screen and AI Orchestration → Models; `g` is /api/settings/ai/gateway.
-function gatewaySegment(g) {
-  const option = (on, name, ready, why) => `<button type="button" class="${on ? 'on' : ''}" data-act="${on ? '' : 'set-gateway'}" data-on="${name === 'litellm' ? '1' : ''}"
-    ${!on && (!ready || isBusy('gateway')) ? `disabled title="${attr(ready ? 'Switching…' : why)}"` : ''} aria-pressed="${on}">${esc(name === 'litellm' ? 'LiteLLM gateway' : `${g.direct_label} (direct)`)}</button>`;
-  return `<div class="seg" role="group" aria-label="AI gateway">${option(g.gateway_enabled, 'litellm', g.litellm_ready, 'Save a LiteLLM base URL in AI Orchestration → Models & routing → Settings first')}${option(!g.gateway_enabled, g.direct_provider, g.direct_ready, `Save a ${g.direct_label} API key in Settings → API keys first`)}</div>`;
-}
-function gatewayNow(g) {
-  return g.gateway_enabled
-    ? `Every AI worker sends its requests through LiteLLM${g.litellm_base_url ? ` at ${g.litellm_base_url}` : ''}, using the models set per worker.`
-    : `Every AI worker calls ${g.direct_label} directly${g.direct_model ? `, default model ${g.direct_model}` : ''}.`;
-}
-function gatewayMissing(g) {
-  const missing = !g.litellm_ready ? 'LiteLLM needs a base URL first (AI Orchestration → Models & routing → Settings).'
-    : !g.direct_ready ? `${g.direct_label} needs an API key first (Settings → API keys).` : '';
-  return missing ? `<div class="xs muted mt8">${esc(missing)} <a href="${!g.litellm_ready ? '#orchestration/models' : '#settings/api-keys'}">${!g.litellm_ready ? 'Open Models & routing' : 'Open settings'}</a></div>` : '';
-}
-function renderGatewaySwitch() {
-  const g = D.gateway; if (!g) return '';
-  return `<section class="card"><div class="row base between wrap gap12"><div style="min-width:0"><div class="card-title">AI gateway</div>
-      <div class="card-sub">${esc(gatewayNow(g))}</div></div>${gatewaySegment(g)}</div>${gatewayMissing(g)}</section>`;
-}
-
 function renderOverview() {
   const o = D.overview; if (!o) return loading();
   const perf = o.source_perf;
@@ -519,7 +496,7 @@ function renderOverview() {
   const days = v => v == null ? '—' : `${v} days`;
   const bottleneck = o.stale_approved ? `${o.stale_approved} approved packet${o.stale_approved === 1 ? ' has' : 's have'} sat unsubmitted for over 2 days.`
     : o.approvals ? `${o.approvals} packet${o.approvals === 1 ? ' is' : 's are'} waiting for your approval.` : 'Nothing is stuck right now.';
-  return `<div class="stack">${renderGatewaySwitch()}
+  return `<div class="stack">
   <section class="card"><div class="row base between wrap mb16"><div><div class="card-title">Pipeline health</div><div class="card-sub">Where ${o.total} discovered job${o.total === 1 ? '' : 's'} actually ended up. Click a stage to work it.</div></div><span class="small muted">last 30 days</span></div>
     <div class="row wrap gap10">${o.funnel.map(f => `<button class="stage-btn" data-act="go" data-screen="${f.screen}"><div class="stage-label">${esc(f.label)}</div><div class="mono big">${f.n}</div>${bar(f.pct, f.color)}<div class="tiny faint mt6">${esc(f.conv) || '&nbsp;'}</div></button>`).join('')}</div></section>
   <div class="split gap16">
@@ -3080,19 +3057,6 @@ const A = {
     document.getElementById('ev-claim')?.focus();
   },
   'tracker-reset-filters': () => { S.tf = { q: '', location: 'all', min_fit: 0 }; render(); },
-  'set-gateway': el => {
-    // The route takes effect on every worker's next request; there is no draft to review, so ask first.
-    const g = D.gateway || (typeof AIM !== 'undefined' && AIM.data?.gateway) || {};
-    const target = el.dataset.on ? 'the LiteLLM gateway' : `${g.direct_label || 'the direct provider'} directly`;
-    if (!confirm(`Switch every AI worker to ${target}? It takes effect on their next request. Each route has its own models and backups, and yours here are kept for when you switch back.`)) return;
-    return busy('gateway', async () => {
-    D.gateway = await api('/api/settings/ai/gateway', { method: 'PUT', body: { enabled: !!el.dataset.on } });
-    api('/api/workspace/summary').then(sum => { D.summary = sum; render(); }).catch(() => {});
-    if (typeof aimRouteChanged === 'function') aimRouteChanged();
-    if (S.screen === 'orchestration' && typeof aimLoad === 'function') await aimLoad();  // AI Orchestration → Models shows it too
-    return D.gateway;
-  }, g => g.gateway_enabled ? 'Workers now use the LiteLLM gateway' : `Workers now call ${g.direct_label} directly`);
-  },
   'edit-job-title': el => {
     const id = el.dataset.id;
     S.titleEdit = Number(id); render();

@@ -1,5 +1,4 @@
 """Alembic migrations: fresh installs, legacy (pre-Alembic) installs, backfill and downgrade."""
-import copy
 import importlib.util
 import json
 from datetime import datetime
@@ -15,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.db import Base
 from app.db_migrations import MIGRATIONS_DIR, alembic_config, head_revision, run_migrations
 from app.models import Job
-from app.services import ai_snapshot
+from app.services.ai_model_config import active_version, ensure_seeded
 from app.services.lifecycle import ErrorCategory, WorkflowState
 from app.services.model_resolution import resolve_model
 from tests.conftest import reset_schema
@@ -376,15 +375,6 @@ def test_an_install_that_ran_outreach_under_an_earlier_number_is_repaired(tmp_pa
 
 # ───────────── migration 0074 ─────────────
 
-def test_the_migration_and_the_app_read_old_snapshots_the_same_way():
-    migration = _migration_module("0074_remove_litellm_administration")
-    for snapshot in (old({"W": worker(mode="AUTO_ROUTER")}), old({"W": worker(tier="AUTO")}, fast=None),
-                     old({"W": worker(mode="AUTO_ROUTER", fallback_model="auto")}, on=False),
-                     old({"W": worker(mode="FIXED", primary_model="mid", escalation={"tier": "AUTO"})}),
-                     old({"W": worker(escalation={"tier": "AUTO"})}, tier_models={})):
-        assert migration.upgrade_snapshot(copy.deepcopy(snapshot)) == ai_snapshot.upgrade(snapshot)
-
-
 @pytest.mark.parametrize(("config", "model_fallbacks", "path"), [
     ({"fallback_model": "big", "secondary_models": ["auto"]}, [], "workers.W.secondary_models"),
     ({"escalation": {"model": "auto"}}, [], "workers.W.escalation"),
@@ -560,3 +550,176 @@ def test_0076_gives_each_route_its_own_setup(tmp_path):
 
 def test_0076_on_postgresql(migration_engine):
     _check_0076(migration_engine)
+
+
+# ───────────── migration 0077 ─────────────
+
+def _model_0077(connection, user, name, **values):
+    _insert(connection, "ai_models", user_id=user, litellm_model_name=name, display_name=name,
+            **{"model_type": "CUSTOM", "enabled": True, "source": "DISCOVERED", **values})
+
+
+def _entry(**values):
+    return {"display_name": "x", "enabled": True, "model_type": "CUSTOM", "fallback_models": [], **values}
+
+
+def _account_0077(connection, email, *, route, provider, models, tiers, workers, saved=None, key=None, versions=1):
+    """One account on schema 0076: `models` maps a name to its columns."""
+    user = _insert(connection, "users", email=email)
+    for name, values in models.items():
+        _model_0077(connection, user, name, **values)
+    for name, model in tiers.items():
+        _insert(connection, "model_tiers", user_id=user, name=name, litellm_model_name=model, enabled=True, route=route)
+    for name, w in workers.items():
+        _insert(connection, "worker_model_configs", user_id=user, worker_type=name, model_mode=w["mode"],
+                primary_model=w["primary_model"], tier_name=w["tier"], fallback_model=w["fallback_model"],
+                secondary_models=w["secondary_models"], escalation=w["escalation"], enabled=w["enabled"],
+                temperature=w.get("temperature"), route=route)
+    snapshot = {"schema": 2, "route": route, "routing": {"send_metadata": True},
+                "models": {n: _entry(**v) for n, v in models.items()},
+                "tiers": {n: {"model": m, "enabled": True} for n, m in tiers.items()}, "workers": workers}
+    for number in range(1, versions + 1):
+        _insert(connection, "ai_config_versions", user_id=user, version_number=number, source="USER", changed_by="me",
+                configuration_snapshot=snapshot, change_summary="seed", changes=[], route=route)
+    _insert(connection, "app_settings", user_id=user, llm_provider=provider, model="x", openrouter_api_key_enc=key,
+            preferences={"ai": {"llm_provider": provider, **(saved or {})}, "theme": "dark"})
+    _insert(connection, "litellm_connections", user_id=user, base_url="http://x", status="UNKNOWN", draft_revision=7)
+    return user
+
+
+OR_MID = {"provider": "openrouter", "underlying_model": "vendor/mid", "source": "OPENROUTER"}
+OR_FREE = {"provider": "openrouter", "underlying_model": "openrouter/free", "source": "OPENROUTER"}
+LOCAL = {"provider": "ollama_chat", "underlying_model": "llama3"}
+
+
+def _check_0077(engine):
+    """Every assignment OpenRouter served carries over under its OpenRouter id; the rest follow the default model."""
+    fixed = {"mode": "FIXED", "tier": None}
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0076")
+        own = _account_0077(
+            connection, "own@example.com", route="openrouter", provider="openrouter", versions=2,
+            models={"openrouter/vendor/mid": OR_MID, "openrouter/openrouter/free": OR_FREE, "local": LOCAL},
+            tiers={"FAST": None}, saved={"model": "vendor/default", "previous_provider": "", "stage_models": {
+                "tailor": "vendor/tailor:free", "rank": "vendor/ignored"}},
+            workers={"RANKER": worker(**fixed, primary_model="openrouter/vendor/mid",
+                                      fallback_model="openrouter/openrouter/free", temperature=0.3),
+                     "TAILOR": worker(**fixed)})
+        for table, values in (("model_tiers", {"name": "FAST", "litellm_model_name": "local", "enabled": True}),
+                              ("worker_model_configs", {"worker_type": "RANKER", "model_mode": "TIER",
+                                                        "tier_name": "FAST", "enabled": True}),
+                              ("ai_config_versions", {"version_number": 9, "configuration_snapshot": {}, "source": "USER",
+                                                      "changed_by": "me"})):
+            _insert(connection, table, user_id=own, route="litellm", **values)
+
+        lite = _account_0077(
+            connection, "lite@example.com", route="litellm", provider="litellm", versions=3,
+            models={"smart": OR_MID, "local": LOCAL, "openrouter/vendor/mid": OR_MID}, saved={"model": "smart"},
+            tiers={"FAST": "local", "PRIMARY_REASONING": "smart"},
+            workers={"RANKER": worker(tier="PRIMARY_REASONING", fallback_model="local", temperature=0.3,
+                                      escalation={"model": "local", "tier": None, "conditions": ["LOW_CONFIDENCE"]}),
+                     "TAILOR": worker(tier="FAST", temperature=0.9), "EMBEDDER": worker(**fixed, primary_model="local"),
+                     "REVIEWER": worker(**fixed, primary_model="local", fallback_model="smart")})
+        for name, preset, secret in (("Groq", "groq", "groq-secret"), ("OR", "openrouter", "or-secret")):
+            saved = _insert(connection, "ai_connections", user_id=lite, name=name, preset=preset, status="UNKNOWN",
+                            api_key_enc=secret)
+            _model_0077(connection, lite, f"via-{name}", connection_id=saved, upstream_model="vendor/conn")
+
+        # On OpenRouter directly, with the one setup of before 0076: the LiteLLM parts of it had no effect.
+        direct = _account_0077(
+            connection, "direct@example.com", route="litellm", provider="openrouter",
+            models={"openrouter/vendor/mid": OR_MID, "alias": OR_FREE}, key="kept-key",
+            tiers={"FAST": "alias", "DEEP_REVIEW": "openrouter/vendor/mid"},
+            workers={"RANKER": worker(**fixed, primary_model="openrouter/vendor/mid", fallback_model="alias",
+                                      temperature=0.7), "TAILOR": worker(tier="FAST"),
+                     "REVIEWER": worker(tier="DEEP_REVIEW", temperature=0.7)})
+        # Saved stage models in Settings and never opened the AI screens: no catalog, tiers, workers or versions.
+        unseeded = _insert(connection, "users", email="unseeded@example.com")
+        _insert(connection, "app_settings", user_id=unseeded, llm_provider="openrouter", model="x", preferences={"ai": {
+            "llm_provider": "openrouter", "model": "vendor/default",
+            "stage_models": {"rank": "vendor/rank", "tailor": "openrouter/vendor/tailor", "review": "vendor/default"}}})
+        _insert(connection, "llm_request_logs", user_id=own, provider="litellm", status="SUCCEEDED", stage="RANKER",
+                model="m", fallback_used=True)
+        for name in ("MODEL:LOCAL", "GROQ", "OPENROUTER"):
+            _insert(connection, "provider_cooldowns", user_id=own, provider=name)
+    with engine.begin() as connection:
+        command.upgrade(alembic_config(connection), "0077")
+
+    def load(value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    with engine.connect() as connection:
+        def rows(sql, user):
+            return connection.execute(text(sql), {"u": user}).all()
+
+        def models(user):
+            return {r[0] for r in rows("SELECT model_name FROM ai_models WHERE user_id = :u", user)}
+
+        def workers(user):
+            return {r[0]: (r[1], r[2], r[3], r[4], load(r[5]) or [], load(r[6]), r[7], bool(r[8])) for r in rows(
+                "SELECT worker_type, model_mode, primary_model, tier_name, fallback_model, secondary_models, escalation, "
+                "temperature, enabled FROM worker_model_configs WHERE user_id = :u", user)}
+
+        def versions(user):
+            return [(r[0], load(r[1])) for r in rows("SELECT version_number, configuration_snapshot FROM "
+                                                     "ai_config_versions WHERE user_id = :u ORDER BY version_number", user)]
+
+        def settings(user):
+            row = rows("SELECT llm_provider, preferences, openrouter_api_key_enc FROM app_settings WHERE user_id = :u",
+                       user)[0]
+            return row[0], load(row[1])["ai"], row[2]
+
+        blank = ("FIXED", None, None, None, [], None, None, True)
+        assert models(own) == {"vendor/mid", "openrouter/free", "vendor/tailor:free"}
+        assert workers(own) == {"RANKER": ("FIXED", "vendor/mid", None, "openrouter/free", [], None, 0.3, True),
+                                **{name: ("FIXED", "vendor/tailor:free", None, None, [], None, None, True)
+                                   for name in ("TAILOR", "EVIDENCE_EXTRACTION")}}
+        kept = versions(own)
+        assert [v[0] for v in kept] == [1, 2, 10], "its own history, and the stage model it took over"
+        assert resolve_model(kept[0][1], "RANKER")[0] == "vendor/mid" and "route" not in kept[0][1]
+        assert resolve_model(kept[-1][1], "TAILOR")[0] == "vendor/tailor:free"
+        assert settings(own) == ("openrouter", {"llm_provider": "openrouter", "model": "vendor/default"}, None)
+
+        assert models(lite) == {"vendor/mid", "vendor/conn"}
+        assert workers(lite) == {
+            "RANKER": ("TIER", None, "PRIMARY_REASONING", None, [], None, 0.3, True), "TAILOR": blank,
+            "REVIEWER": blank, "EMBEDDER": (*blank[:-1], False)}
+        assert dict(rows("SELECT name, model_name FROM model_tiers WHERE user_id = :u", lite)) == {
+            "FAST": None, "PRIMARY_REASONING": "vendor/mid"}
+        (number, snapshot), = versions(lite)
+        assert number == 4 and resolve_model(snapshot, "RANKER")[0] == "vendor/mid"
+        assert settings(lite) == ("openrouter", {"llm_provider": "", "model": ""}, "or-secret")
+
+        assert workers(direct) == {"RANKER": ("FIXED", "vendor/mid", None, None, [], None, None, True), "TAILOR": blank,
+                                   "REVIEWER": ("TIER", None, "DEEP_REVIEW", None, [], None, None, True)}
+        assert settings(direct)[2] == "kept-key"
+
+        assert models(unseeded) == {"vendor/rank", "vendor/tailor"} and versions(unseeded) == []
+        assert workers(unseeded) == {name: ("FIXED", model, None, None, [], None, None, True) for name, model in (
+            ("RANKER", "vendor/rank"), ("TAILOR", "vendor/tailor"), ("EVIDENCE_EXTRACTION", "vendor/tailor"))}
+
+        assert connection.scalar(text("SELECT routing_cause FROM llm_request_logs")) == "FALLBACK"
+        assert connection.execute(text("SELECT provider FROM provider_cooldowns")).scalars().all() == ["OPENROUTER"]
+        assert connection.execute(text("SELECT draft_revision FROM ai_config_states")).scalars().all() == [7, 7, 7]
+        differences = [d for d in compare_metadata(MigrationContext.configure(connection), Base.metadata)
+                       if not isinstance(d, list)]
+        assert differences == []
+    with Session(engine) as db:  # the app's first use completes the setup around the carried-over models
+        assert ensure_seeded(db, unseeded)
+        snapshot = active_version(db, unseeded).configuration_snapshot
+        assert {w: resolve_model(snapshot, w)[0] for w in ("RANKER", "TAILOR", "REVIEWER")} == {
+            "RANKER": "vendor/rank", "TAILOR": "vendor/tailor", "REVIEWER": None}
+    with engine.begin() as connection:
+        command.downgrade(alembic_config(connection), "0076")
+        assert connection.scalar(text("SELECT count(*) FROM ai_config_versions")) == 0
+        command.upgrade(alembic_config(connection), "0077")
+
+
+def test_0077_carries_the_openrouter_setup_over(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'local.db'}")
+    _check_0077(engine)
+    engine.dispose()
+
+
+def test_0077_on_postgresql(migration_engine):
+    _check_0077(migration_engine)

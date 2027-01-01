@@ -98,20 +98,16 @@ describe('Monitoring · external APIs', () => {
     expect(text).toContain('OPENROUTER');
   });
 
-  it('shows rolling provider usage and dated quota readings with distinct request and token windows', () => {
-    ui.D.monLimits = { as_of: '2026-11-15T03:00:00', providers: [{ provider: 'GROQ', calls_minute: 2,
-      calls_day: 150, http_429_day: 1, models: [{ model: 'alias', calls_minute: 2, calls_day: 150 }] }],
-      snapshots: [{ provider: 'GROQ', model: 'alias', requests_window: 'day', requests_limit: 1000,
-        requests_remaining: 0, tokens_per_minute_limit: 8000, tokens_per_minute_remaining: 420,
-        tokens_reset_seconds: 7.66, retry_after_seconds: 2, observed_at: '2026-11-15T03:00:00' }] };
+  it('shows rolling provider usage and dated quota readings', () => {
+    ui.D.monLimits = { as_of: '2026-11-15T03:00:00', providers: [{ provider: 'OPENROUTER', calls_minute: 2,
+      calls_day: 150, http_429_day: 1, models: [{ model: 'vendor/a:free', calls_minute: 2, calls_day: 150 }] }],
+      snapshots: [{ provider: 'OPENROUTER', model: 'vendor/a:free', limit: 1000, remaining: 0, retry_after_seconds: 2,
+        reset_at: null, observed_at: '2026-11-15T03:00:00' }] };
     const view = show('limits');
     expect(view.querySelector('[data-act="mon-range"]')).toBeNull();
     const rows = [...view.querySelectorAll('tbody tr')].map(tr => [...tr.cells].map(td => td.textContent));
-    expect(rows).toContainEqual(['GROQ', '2', '150', '1']);
-    expect(rows).toContainEqual(['GROQ', 'alias', 'Requests / day', '1,000', '0', '—', expect.any(String)]);
-    expect(rows).toContainEqual(['GROQ', 'alias', 'Tokens / minute', '8,000', '420', '7.66 s', expect.any(String)]);
-    expect(view.textContent).toContain('Retry after');
-    expect(view.textContent).toContain('whisper-large-v3');
+    expect(rows).toContainEqual(['OPENROUTER', '2', '150', '1']);
+    expect(rows).toContainEqual(['OPENROUTER', 'vendor/a:free', '1,000', '0', 'Retry after 2 s', expect.any(String)]);
     expect(view.querySelector('[data-act="mon-openrouter-quota"]')).toBeTruthy();
   });
 
@@ -221,18 +217,18 @@ describe('Monitoring · external APIs', () => {
 
 describe('Monitoring · LLM request structured output', () => {
   it('shows the captured request and response of a call, pretty-printed, or says they were not captured', () => {
-    const call = { id: 7, request_id: 'r-7', created_at: '2026-10-10T11:05:34', provider: 'LITELLM', operation: 'model_test',
-      status: 'FAILED', error_type: 'CLIENT_ERROR', http_status_code: 400, http_method: 'POST', endpoint_host: 'localhost:4000',
+    const call = { id: 7, request_id: 'r-7', created_at: '2026-10-10T11:05:34', provider: 'OPENROUTER', operation: 'model_test',
+      status: 'FAILED', error_type: 'CLIENT_ERROR', http_status_code: 400, http_method: 'POST', endpoint_host: 'openrouter.ai',
       endpoint_path: '/v1/chat/completions', latency_ms: 812, attempt: 1, retry_count: 0, cost_source: 'unknown',
       error_message: 'HTTP 400', metadata: null,
-      payload: { request: { method: 'POST', url: 'http://localhost:4000/v1/chat/completions', headers: { authorization: '[redacted]' },
-                            body: '{"model":"groq/openai/gpt-oss-20b","max_tokens":512}' },
+      payload: { request: { method: 'POST', url: 'https://openrouter.ai/api/v1/chat/completions', headers: { authorization: '[redacted]' },
+                            body: '{"model":"openai/gpt-oss-20b","max_tokens":512}' },
                  response: { status: 400, headers: {}, body: '{"error":{"code":"json_validate_failed","failed_generation":""}}' } } };
     ui.D.monExtRequest = call;
     ui.monState().ext.request = 7;
     const html = ui.renderMonExtRequestModal();
     expect(html).toContain('REQUEST AND RESPONSE');
-    expect(html).toContain('POST http://localhost:4000/v1/chat/completions');
+    expect(html).toContain('POST https://openrouter.ai/api/v1/chat/completions');
     expect(html).toContain('authorization: [redacted]');
     expect(html).toContain('HTTP 400');
     expect(html).toContain('&quot;code&quot;: &quot;json_validate_failed&quot;');  // pretty-printed JSON
@@ -243,7 +239,7 @@ describe('Monitoring · LLM request structured output', () => {
     const request = { id: 41, request_id: 'r-41', created_at: '2026-09-25T10:00:00', stage: 'TAILOR', status: 'FAILED',
       error_type: 'SCHEMA_VALIDATION', structured_output_valid: false, structured_output_retry_count: 0,
       validation_failure_reason: 'POSSIBLE_CROSS_WORKER_OUTPUT', schema_enforcement: 'json_mode',
-      context_builder_version: 'v2', provider: 'litellm', model: 'm', retry_count: 0, context_breakdown: {},
+      context_builder_version: 'v2', provider: 'openrouter', model: 'm', retry_count: 0, context_breakdown: {},
       cost_source: 'unknown', usage_source: 'provider_reported', latency_ms: 900, estimated_cost: null };
     ui.D.monRequest = request;
     ui.monState().request = 41;

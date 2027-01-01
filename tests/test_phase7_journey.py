@@ -1,6 +1,6 @@
 """Corrections people make, traces that carry their job, and the reliability figures Monitoring reports.
 
-Rows are written directly, as the workers and the instrumentation layer would. Nothing calls a model, LiteLLM, Gmail or
+Rows are written directly, as the workers and the instrumentation layer would. Nothing calls a model, Gmail or
 a site. SQLite or TEST_DATABASE_URL; every test uses fresh accounts.
 """
 from __future__ import annotations
@@ -58,8 +58,8 @@ def signed_in(monkeypatch):
 
 
 def llm_row(uid, job_id, t, **fields):
-    values = {"request_id": str(uuid.uuid4()), "user_id": uid, "stage": "RANKER", "provider": "litellm",
-              "requested_model": "ranker-main", "model": "ollama/gpt-oss:20b", "model_group": "ranker-main",
+    values = {"request_id": str(uuid.uuid4()), "user_id": uid, "stage": "RANKER", "provider": "openrouter",
+              "requested_model": "ranker-main", "model": "ranker-main",
               "configured_model": "ranker-main", "prompt_name": "ranking", "prompt_version": "v2",
               "input_tokens": 4000, "output_tokens": 700, "total_tokens": 4700, "usage_source": "provider_reported",
               "latency_ms": 8000, "estimated_cost": Decimal("0.0200"), "cost_source": "provider_reported",
@@ -72,7 +72,7 @@ def llm_row(uid, job_id, t, **fields):
 
 
 def ext_row(uid, job_id, t, request_id=None, **fields):
-    values = {"request_id": request_id or str(uuid.uuid4()), "user_id": uid, "provider": "LITELLM", "service": "chat",
+    values = {"request_id": request_id or str(uuid.uuid4()), "user_id": uid, "provider": "OPENROUTER", "service": "chat",
               "operation": "chat_completion", "job_id": job_id, "status": "SUCCEEDED", "latency_ms": 8000,
               "trace_id": "a" * 32, "created_at": t}
     values.update(fields)
@@ -94,15 +94,15 @@ def seed_journey(uid: int, *, gmail: str = "MATCHED") -> dict[str, int]:
                                        created_at=t0 + timedelta(minutes=1), completed_at=t0 + timedelta(minutes=2)))
         linked = str(uuid.uuid4())
         db.add_all([
-            # Ranking: retrieval timed on the call, cost reported by the gateway, and its own external row.
+            # Ranking: retrieval timed on the call, cost reported by OpenRouter, and its own external row.
             llm_row(uid, job.id, t0 + timedelta(minutes=5), retrieval_ms=37, retrieval_mode="on",
                     external_request_id=linked),
             ext_row(uid, job.id, t0 + timedelta(minutes=5), request_id=linked, estimated_cost=Decimal("0.0200")),
-            # Tailoring: the gateway fell back to another model group.
+            # Tailoring: its model did not answer, so its backup was asked.
             llm_row(uid, job.id, t0 + timedelta(minutes=30), stage="TAILOR", worker_type="TAILOR",
-                    configured_model="tailor-main", requested_model="tailor-main", model_group="tailor-backup",
-                    model="openai/gpt-4.1-mini", fallback_used=True, estimated_cost=None, cost_source="unknown"),
-            # An embedding call for this job: an external row of its own, with LiteLLM's reported cost.
+                    configured_model="tailor-main", requested_model="tailor-backup", model="tailor-backup",
+                    routing_cause="FALLBACK", failed_over_from="tailor-main", estimated_cost=None, cost_source="unknown"),
+            # An embedding call for this job: an external row of its own, with OpenRouter's reported cost.
             ext_row(uid, job.id, t0 + timedelta(minutes=4), service="embedding", operation="embed_query",
                     estimated_cost=Decimal("0.0001")),
         ])
@@ -199,8 +199,8 @@ def test_the_trace_places_execution_claim_intent_and_email_metadata_only(signed_
         assert private not in text
 
 
-def test_a_model_call_is_traced_to_its_job_so_its_gateway_row_is_too(monkeypatch):
-    """LLMClient narrows the open trace to the call's job (same trace id): the external row of a gateway call made
+def test_a_model_call_is_traced_to_its_job_so_its_external_row_is_too(monkeypatch):
+    """LLMClient narrows the open trace to the call's job (same trace id): the external row of a call made
     in a sweep-wide trace then carries the job, and the journey finds it."""
     seen = {}
     client = llm.LLMClient.__new__(llm.LLMClient)
@@ -219,8 +219,8 @@ def test_monitoring_reports_failover_mismatch_retrieval_and_unknown_cost():
     t = utcnow() - timedelta(minutes=30)
     rows = [llm_row(uid, 1, t, retrieval_ms=20, retrieval_mode="on"),
             llm_row(uid, 1, t, retrieval_ms=40, retrieval_mode="on", routing_cause="FAILOVER",
-                    failed_over_from="ranker-main", model_group="ranker-backup"),
-            llm_row(uid, 1, t, configured_model="AUTO_ROUTER", model_group="tier-1"),  # the router's choice: n/a
+                    failed_over_from="ranker-main", requested_model="ranker-backup"),
+            llm_row(uid, 1, t, configured_model="AUTO_ROUTER"),  # a row from before the auto router was removed: n/a
             llm_row(uid, 1, t, estimated_cost=None, cost_source="unknown", configured_model=None)]
     block = model_performance.block(rows, 3600)
     assert block["reliability"]["failover_rate"] == 0.25

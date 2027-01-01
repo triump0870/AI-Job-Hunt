@@ -17,7 +17,7 @@ NOW = datetime(2026, 10, 25, 22, 0)
     ("Please try again in 7m12.864s.", rl.THROTTLE, NOW + timedelta(minutes=7, seconds=12.864)),
     ("Request too large for model `openai/gpt-oss-20b` on tokens per minute (TPM): Limit 8000, Requested 9197, "
      "please reduce your message size and try again in 1s", rl.TOO_LARGE, None),
-    ("litellm.RateLimitError: Rate limit reached", rl.UNKNOWN, None),
+    ("openrouter.RateLimitError: Rate limit reached", rl.UNKNOWN, None),
 ])
 def test_a_429_is_read_for_its_kind_and_the_reset_the_provider_named(text, kind, after):
     limit = rl.classify(text, now=NOW)

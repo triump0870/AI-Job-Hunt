@@ -26,7 +26,15 @@ from app.models import (
     TailorTask,
     WorkflowTransition,
 )
-from app.services import backoff, external_api, jd_recovery, job_description, ranker, tailor_tasks, workers
+from app.services import (
+    backoff,
+    external_api,
+    jd_recovery,
+    job_description,
+    ranker,
+    tailor_tasks,
+    workers,
+)
 from app.settings import get_settings
 from tests.conftest import make_user
 
@@ -523,7 +531,7 @@ def test_bulk_retry_requeues_failed_tailoring_with_its_mode(user_id, signed_in):
         db.execute(delete(TailorTask))
         job = add_job(db, user_id, status="shortlisted")
         task = TailorTask(user_id=user_id, job_id=job.id, status="failed", stage="done", attempts=2, mode="tailor",
-                          error="Cannot connect to host ollama.com:443", finished_at=utcnow())
+                          error="Cannot connect to host openrouter.ai:443", finished_at=utcnow())
         db.add(task)
         db.commit()
         task_id = task.id
@@ -584,7 +592,7 @@ def test_performance_counts_the_range_and_clear_finished_never_changes_it(user_i
                        error="Model timed out", created_at=now - timedelta(hours=2), finished_at=now - timedelta(hours=1)),
             JobRankingTask(user_id=user_id, job_id=jobs[3].id, status="FAILED", attempt_count=3, last_error="boom",
                            created_at=now - timedelta(hours=3), completed_at=now - timedelta(hours=2)),
-            LLMRequestLog(request_id=str(uuid.uuid4()), user_id=user_id, provider="litellm", stage="REVIEWER",
+            LLMRequestLog(request_id=str(uuid.uuid4()), user_id=user_id, provider="openrouter", stage="REVIEWER",
                           model="m-review", status="SUCCEEDED", input_tokens=100, output_tokens=20, latency_ms=900,
                           created_at=now - timedelta(hours=1)),
         ])
@@ -820,7 +828,7 @@ def llm_row(db, uid, job, *, at, requested="big-model", answered=None, worker_ty
     from app.models import LLMRequestLog
 
     db.add(LLMRequestLog(request_id=str(uuid.uuid4()), user_id=uid, workflow_type="job", workflow_entity_id=job.id,
-                         worker_type=worker_type, stage="OTHER", provider="litellm", requested_model=requested,
+                         worker_type=worker_type, stage="OTHER", provider="openrouter", requested_model=requested,
                          model=answered or requested, status="SUCCEEDED", created_at=at, **fields))
 
 
@@ -851,7 +859,7 @@ def test_tasks_show_their_model_route_and_what_changed(user_id, signed_in, monke
     assert rows[queued.id]["model_change"] is None
     used = rows[failed_over.id]
     assert used["model"]["source"] == "used" and used["model"]["model"] == "backup-model"
-    assert used["model"]["route"] == "LITELLM" and used["model"]["route_label"] == "LiteLLM"
+    assert used["model"]["route"] == "OPENROUTER" and used["model"]["route_label"] == "OpenRouter"
     assert used["model_change"]["kind"] == "FAILOVER" and used["model_change"]["to"] == "backup-model"
     change = rows[escalated.id]["model_change"]
     assert change["kind"] == "ESCALATED" and change["to"] == "large" and change["reason"] == "low confidence"
@@ -866,7 +874,7 @@ def test_qualification_tasks_show_the_model_of_the_step_they_are_at(user_id, sig
     def route_for(self, worker):
         rest = {"failed_over_from": "ranker-main"} if worker == "RANKER" else {"failed_over_from": None}
         model = {"JD_PARSER": "parser-model", "RANKER": "ranker-backup", "JD_RECOVERY": "recovery-model"}[worker]
-        return {"route": "LITELLM", "model": model, "primary": model, "mode": None, "configured": None,
+        return {"route": "OPENROUTER", "model": model, "primary": model, "mode": None, "configured": None,
                 "backups": [], **rest}
 
     monkeypatch.setattr(LLMClient, "route_for", route_for)
@@ -928,7 +936,7 @@ def test_preparation_tasks_follow_the_tailor_task_and_stop_at_a_person(user_id, 
     from app.services.llm import LLMClient
 
     monkeypatch.setattr(LLMClient, "route_for", lambda self, worker: {
-        "route": "LITELLM", "model": {"TAILOR": "tailor-model", "REVIEWER": "review-model"}[worker],
+        "route": "OPENROUTER", "model": {"TAILOR": "tailor-model", "REVIEWER": "review-model"}[worker],
         "primary": "x", "mode": None, "configured": None, "failed_over_from": None, "backups": []})
 
     def run(db, job, **fields):
@@ -976,7 +984,7 @@ def test_preparation_tasks_follow_the_tailor_task_and_stop_at_a_person(user_id, 
     assert model["unused"] == {"model": None, "source": "none"}
     assert (model["done"]["model"], model["done"]["worker"]) == ("review-model", "Reviewer")
 
-    # Claude Desktop tailors and reviews for this account: nothing goes through the gateway next
+    # Claude Desktop tailors and reviews for this account: nothing is sent to a model next
     with SessionLocal() as db:
         setting = db.scalar(select(AppSetting).where(AppSetting.user_id == user_id))
         if setting is None:
@@ -990,19 +998,18 @@ def test_preparation_tasks_follow_the_tailor_task_and_stop_at_a_person(user_id, 
 
 
 def test_a_waiting_task_says_when_a_backup_will_answer(monkeypatch):
-    plan = {"route": "LITELLM", "model": "backup", "primary": "main", "failed_over_from": "main", "mode": "TIER",
+    plan = {"route": "OPENROUTER", "model": "backup", "primary": "main", "failed_over_from": "main", "mode": "TIER",
             "configured": "FAST", "backups": ["backup"]}
     assert workers._change(plan, None) == {"kind": "RESTING", "from": "main", "to": "backup",
                                            "reason": "its model is resting, so a backup answers"}
     assert workers._via(plan) == "tier FAST"
 
     class Last:
-        escalated, routing_cause, fallback_used, requested_model, model = False, None, False, "old-model", "old-model"
+        escalated, routing_cause, failed_over_from = False, None, None
+        requested_model = model = "old-model"
     changed = workers._change({**plan, "failed_over_from": None, "model": "new-model"}, Last())
     assert changed["kind"] == "CONFIG" and changed["from"] == "old-model" and changed["to"] == "new-model"
-    Last.fallback_used, Last.model = True, "fallback-model"
-    assert workers._change(plan, Last())["kind"] == "FALLBACK"
-    Last.fallback_used, Last.routing_cause, Last.failed_over_from, Last.model = None, "FALLBACK", "main", "backup"
+    Last.routing_cause, Last.failed_over_from, Last.model = "FALLBACK", "main", "backup"
     asked = workers._change(plan, Last(), finished=True)
     assert (asked["kind"], asked["from"], asked["to"]) == ("FALLBACK", "main", "backup")
 
@@ -1014,7 +1021,7 @@ def test_ranking_and_tailoring_tasks_show_their_model_too(user_id, signed_in, mo
 
     def plan(self, worker):
         seen.append(worker)
-        return {"route": "LITELLM", "model": f"{worker.lower()}-model", "primary": f"{worker.lower()}-model",
+        return {"route": "OPENROUTER", "model": f"{worker.lower()}-model", "primary": f"{worker.lower()}-model",
                 "mode": "TIER", "configured": "FAST", "failed_over_from": None, "backups": []}
     monkeypatch.setattr(LLMClient, "route_for", plan)
     with SessionLocal() as db:
@@ -1053,7 +1060,7 @@ def test_finished_tasks_keep_the_model_their_own_last_request_used(user_id, sign
     from app.services.llm import LLMClient
 
     monkeypatch.setattr(LLMClient, "route_for", lambda self, worker: {
-        "route": "LITELLM", "model": "today-model", "primary": "today-model", "mode": "TIER", "configured": "FAST",
+        "route": "OPENROUTER", "model": "today-model", "primary": "today-model", "mode": "TIER", "configured": "FAST",
         "failed_over_from": "rested", "backups": []})
     started = utcnow() - timedelta(hours=1)
     done_at = utcnow() - timedelta(minutes=30)

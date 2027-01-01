@@ -2,8 +2,8 @@
 
     python scripts/rag_eval.py                       # deterministic builder vs keyword vs hybrid (concept stand-in)
     python scripts/rag_eval.py --json                # the same, machine-readable
-    LITELLM_API_KEY=... python scripts/rag_eval.py --litellm-url http://localhost:4000 --model embed-small \\
-        --dimensions 1536                            # adds hybrid retrieval with a real embedding model via LiteLLM
+    OPENROUTER_API_KEY=... python scripts/rag_eval.py --model openai/text-embedding-3-small --dimensions 1536
+                                                     # adds hybrid retrieval with a real embedding model
 
 The benchmark is loaded into a throwaway SQLite database (never DATABASE_URL), so nothing is written to a real
 account. Reported per variant: Recall@5/10, Precision@3/5, R-precision, citation correctness, leaks (facts of
@@ -25,8 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--litellm-url")
-    parser.add_argument("--model", help="LiteLLM model name of an embedding model")
+    parser.add_argument("--model", help="an OpenRouter embedding model")
     parser.add_argument("--dimensions", type=int, help="its vector size")
     args = parser.parse_args()
     workdir = tempfile.mkdtemp(prefix="rag-eval-")
@@ -39,7 +38,7 @@ def main() -> int:
     from app.models import Job, User
     from app.services import rag_eval, rag_index, rag_retrieval
     from app.services.embeddings import EmbeddingModel, EmbeddingService, ProviderBackend
-    from app.services.llm.providers import LiteLLM
+    from app.services.llm.providers.openrouter import OpenRouter
     from app.settings import get_settings
     from tests import rag_support as rs
 
@@ -83,11 +82,10 @@ def main() -> int:
     results["hybrid (concept stand-in)"] = evaluate()
 
     if args.model:
-        if not (args.litellm_url and args.dimensions):
-            parser.error("--model needs --litellm-url and --dimensions")
-        key = os.environ.get("LITELLM_API_KEY")
-        model = EmbeddingModel("litellm", args.model, None, args.dimensions)
-        real = EmbeddingService(model, ProviderBackend(LiteLLM(args.litellm_url, key, None)), None)
+        if not args.dimensions:
+            parser.error("--model needs --dimensions")
+        model = EmbeddingModel("openrouter", args.model, None, args.dimensions)
+        real = EmbeddingService(model, ProviderBackend(OpenRouter(settings.openrouter_api_key, None, settings)), None)
         EmbeddingService.for_version = classmethod(lambda cls, db, uid, version: real)
         summary = rag_index.run_account(SessionLocal, user_id, service=real)
         if summary.get("status") != "SERVING":

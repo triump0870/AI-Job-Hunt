@@ -151,14 +151,10 @@ class LLMCall:
     structured_output_retry_count: int = 0
     # Set by services that build task-specific context (app.services.context_builder.ContextStats.as_dict()).
     context_stats: dict[str, Any] | None = None
-    # LiteLLM gateway mode (app.services.model_resolution). The worker is normally read from the prompt's name;
-    # `worker_type` names it explicitly (configuration tests), `resolved` runs an unapplied configuration (worker
-    # tests).
+    # Model resolution (app.services.model_resolution). The worker is normally read from the prompt's name;
+    # `worker_type` names it explicitly, `resolved` runs an unapplied configuration (model and worker tests).
     worker_type: str | None = None
     resolved: Any = None
-    # Direct OpenRouter route chosen by the caller (a model or worker test: model_resolution.DirectRoute); real
-    # requests leave it None and the route comes from the active configuration.
-    direct: Any = None
     # Set by the LLM layer: the prompt's output contract, schema corrections used, and whether escalation is off
     # (a correction retry is never escalated again).
     contract: Any = None
@@ -200,32 +196,24 @@ class Attempt:
     structured_output_valid: bool | None = None
     # The generic external-call row for this same request (app.services.external_api), set by the LLM layer.
     external_request_id: str | None = None
-    # Model routing, filled in gateway mode (app.services.model_resolution): see LLMRequestLog.
+    # Model routing (app.services.model_resolution): see LLMRequestLog.
     worker_type: str | None = None
     model_mode: str | None = None
     configured_model: str | None = None
     config_version: int | None = None
-    litellm_call_id: str | None = None
-    model_group: str | None = None
-    connection_id: int | None = None  # the saved connection that serves the model
-    routing_tier: str | None = None
+    generation_id: str | None = None  # OpenRouter's own id for the request
     routing_cause: str | None = None
     failed_over_from: str | None = None  # the model this request replaces (routing_cause FAILOVER or FALLBACK)
-    fallback_used: bool | None = None  # the gateway itself answered with another model than the one requested
     escalated: bool = False
     escalation_reason: str | None = None
     confidence: float | None = None
     context_window: int | None = None  # known from the model registry when the catalog has no entry
-    schema_enforcement: str | None = None  # native_schema | json_mode | prompt_only | none
+    schema_enforcement: str | None = None  # json_mode | prompt_only | none
     validation_failure_reason: str | None = None
     # Performance facts, set only when reported or measured (see LLMRequestLog).
     ttft_ms: int | None = None
-    generation_ms: int | None = None
     queue_wait_ms: int | None = None
-    gateway_overhead_ms: int | None = None
     service_tier: str | None = None
-    # Direct OpenRouter route: the worker's backups as OpenRouter ids, sent as OpenRouter's own fallbacks. Not stored.
-    backup_models: tuple[str, ...] = ()
 
 
 _sessions: Callable[[], Session] | None = None
@@ -245,17 +233,8 @@ def _session_factory() -> Callable[[], Session]:
     return SessionLocal
 
 
-def catalog_model(log: Any) -> Any:
-    """The SQL condition for requests to a model of the account's catalog, through LiteLLM or a saved connection. Those
-    are the ones whose `requested_model` is a catalog name, and that health and suggestions may judge."""
-    from sqlalchemy import or_
-
-    return or_(log.provider == "litellm", log.connection_id.is_not(None))
-
-
 def build_entry(attempt: Attempt, *, latency_ms: int, error: BaseException | None, error_type: str | None,
                 completed_at: datetime | None = None) -> dict[str, Any]:
-    settings = get_settings()
     usage = attempt.usage
     if usage is None and attempt.sent and error is None:
         usage = Usage(input_tokens=estimate_tokens(attempt.system) + estimate_tokens(attempt.user),
@@ -309,8 +288,7 @@ def build_entry(attempt: Attempt, *, latency_ms: int, error: BaseException | Non
         "schema_enforcement": attempt.schema_enforcement,
         "validation_failure_reason": attempt.validation_failure_reason,
         "context_builder_version": ((call.context_stats or {}).get("context_builder_version") or None),
-        "ttft_ms": attempt.ttft_ms, "generation_ms": attempt.generation_ms, "queue_wait_ms": attempt.queue_wait_ms,
-        "gateway_overhead_ms": attempt.gateway_overhead_ms,
+        "ttft_ms": attempt.ttft_ms, "queue_wait_ms": attempt.queue_wait_ms,
         "reasoning_tokens": usage.reasoning_tokens if usage else None,
         "service_tier": (attempt.service_tier or "")[:30] or None,
         "debug_prompt": redaction.redact_text(f"{attempt.system}\n\n{attempt.user}", DEBUG_TEXT_LIMIT) if debug else None,
@@ -331,12 +309,11 @@ def _context_selection(stats: dict[str, Any] | None) -> dict[str, Any]:
 def _routing(attempt: Attempt) -> dict[str, Any]:
     return {"worker_type": attempt.worker_type, "model_mode": attempt.model_mode,
             "configured_model": (attempt.configured_model or "")[:200] or None,
-            "config_version": attempt.config_version, "connection_id": attempt.connection_id,
-            "litellm_call_id": (attempt.litellm_call_id or "")[:64] or None,
-            "model_group": (attempt.model_group or "")[:200] or None, "routing_tier": attempt.routing_tier,
+            "config_version": attempt.config_version,
+            "generation_id": (attempt.generation_id or "")[:80] or None,
             "routing_cause": (attempt.routing_cause or "")[:60] or None,
             "failed_over_from": (attempt.failed_over_from or "")[:200] or None if attempt.routing_cause in ("FAILOVER", "FALLBACK")
-            else None, "fallback_used": attempt.fallback_used,
+            else None,
             "escalated": attempt.escalated, "escalation_reason": attempt.escalation_reason,
             "confidence": attempt.confidence}
 
@@ -362,12 +339,9 @@ def _structured_output_retries(db: Session, entry: dict[str, Any]) -> int:
     return max(entry["structured_output_retry_count"], db.scalar(query) or 0)
 
 
-def by_backup(row: Any) -> bool | None:
-    """Whether a backup gave this answer after the worker's model failed: asked by Job Hunt OS (routing_cause FALLBACK)
-    or by the gateway inside the request (fallback_used). None when the request got no answer or does not say."""
-    if getattr(row, "routing_cause", None) == "FALLBACK":
-        return True if row.status != "FAILED" else None
-    return row.fallback_used
+def by_backup(row: Any) -> bool:
+    """Whether a backup gave this answer after the worker's model failed."""
+    return row.routing_cause == "FALLBACK" and row.status != "FAILED"
 
 
 def persist(entry: dict[str, Any]) -> None:

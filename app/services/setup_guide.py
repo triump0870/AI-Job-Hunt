@@ -26,7 +26,7 @@ from app.models import (
     SavedSearch,
     SearchRun,
 )
-from app.services.user_settings import ai_ready, ai_overrides, settings_for, user_keys
+from app.services.user_settings import ai_overrides, ai_ready, settings_for, user_keys
 from app.settings import get_settings
 
 PREFERENCE_KEY = "setup_guide"
@@ -48,9 +48,6 @@ class Quest:
     screen: str
     section: str = ""
     optional: bool = False
-    # A recommended route, shown as a callout above the steps; commands to copy; reference links.
-    recommended: str = ""
-    snippet: str = ""
     links: tuple[tuple[str, str], ...] = ()
     check: Callable[[Session, int, CandidateProfile | None], tuple[bool, str]] = field(default=lambda *_: (False, ""))
 
@@ -102,8 +99,7 @@ def _check_ai(db, user_id, p):
     ready, why = ai_ready(db, user_id)
     if not ready:
         return False, why
-    return True, ("LiteLLM gateway connected" if provider == "litellm"
-                  else f"{provider} connected · LiteLLM + Ollama Cloud is recommended")
+    return True, "OpenRouter connected"
 
 
 def _check_apify(db, user_id, p):
@@ -162,27 +158,14 @@ QUESTS: tuple[Quest, ...] = (
            "Verify the ones that are true; fix or reject the rest.", "Add the target roles it is for."),
           100, "settings", "resumes", check=_check_verified),
     Quest("ai", "Power up", "Connect an AI model",
-          "Recommended: Ollama Cloud through a local LiteLLM gateway.",
-          "Ranking, tailoring and review need a real model. One Ollama account behind LiteLLM covers most of them: "
-          "nemotron-3-nano:30b-cloud runs in Ollama Cloud, so you need no GPU, and LiteLLM lets you change models "
-          "later in AI Orchestration without touching code.",
-          ("Sign in at ollama.com and create an API key under Settings → Keys.",
-           "Install LiteLLM and start it with this repository's Ollama Cloud config (commands below).",
-           "In AI Orchestration → Models & routing → Settings, enter http://localhost:4000 and your LiteLLM "
-           "master key, then press Save and Test Connection.",
-           "Choose LiteLLM gateway as the route there, press Sync from LiteLLM in Models, and assign nemotron-3-nano:30b-cloud to "
-           "every tier.",
-           "Prefer a direct key? An OpenRouter, OpenAI, Anthropic or Gemini key in Settings → API keys also "
-           "completes this quest."),
-          100, "orchestration", "models", check=_check_ai,
-          recommended="Ollama account + LiteLLM · nemotron-3-nano:30b-cloud",
-          snippet=("export OLLAMA_API_KEY=...  # ollama.com/settings/keys\n"
-                   "export LITELLM_MASTER_KEY=sk-jobhunt-local\n"
-                   "pip install 'litellm[proxy]'\n"
-                   "litellm --config integrations/litellm/config.ollama-cloud.yaml --port 4000"),
-          links=(("Ollama API keys", "https://ollama.com/settings/keys"),
-                 ("Nemotron 3 Nano on Ollama", "https://ollama.com/library/nemotron-3-nano"),
-                 ("LiteLLM proxy docs", "https://docs.litellm.ai/docs/simple_proxy"))),
+          "One OpenRouter API key runs every AI worker.",
+          "Ranking, tailoring and review need a real model. OpenRouter serves hundreds of them, some of them free, "
+          "behind one key.",
+          ("Create an account at openrouter.ai and create an API key under Settings → Keys.",
+           "Paste it into Settings → API keys → OpenRouter here.",
+           "To give a worker its own model, open AI Orchestration → Models & routing."),
+          100, "settings", "api-keys", check=_check_ai,
+          links=(("OpenRouter API keys", "https://openrouter.ai/settings/keys"),)),
     Quest("apify", "Power up", "Connect job discovery",
           "An Apify token to search the job boards.",
           "Apify runs the scrapers that search LinkedIn, Indeed, Glassdoor and more for you.",
@@ -258,7 +241,7 @@ def progress(db: Session, user_id: int) -> dict[str, Any]:
         xp += q.xp if done else 0
         quests.append({"id": q.id, "chapter": q.chapter, "title": q.title, "summary": q.summary, "why": q.why,
                        "steps": list(q.steps), "xp": q.xp, "screen": q.screen, "section": q.section,
-                       "optional": q.optional, "recommended": q.recommended, "snippet": q.snippet,
+                       "optional": q.optional,
                        "links": [{"label": label, "url": url} for label, url in q.links],
                        "done": done, "detail": detail})
     required = [q for q in quests if not q["optional"]]

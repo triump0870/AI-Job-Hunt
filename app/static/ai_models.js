@@ -1,37 +1,31 @@
-/* AI Orchestration → Models & routing: which model each AI worker uses, the model catalog and tiers, failover, and the
-   route / LiteLLM connection / version history. Loaded after settings.js and before app.js; orchestration.js shows it
+/* AI Orchestration → Models & routing: which model each AI worker uses, the model catalog and tiers, failover, the
+   default model and version history. Loaded after settings.js and before app.js; orchestration.js shows it
    as its Models workspace. Every value comes from /api/settings/ai.
    Saving applies at once: a save writes the draft and applies it as a new version (validated), so every change can be rolled back from Settings → History. A refused save leaves the draft for Undo. */
 'use strict';
 // [id, label, symbol]
 const AIM_TABS = [['workers', 'Workers', '⇢'], ['models', 'Models', '▤'], ['reliability', 'Reliability', '⟳'], ['settings', 'Settings', '⚙']];
 // Older links (orchestration nodes, saved URLs) name tabs that were merged.
-const AIM_TAB_ALIASES = { overview: 'workers', routing: 'models', litellm: 'settings', advanced: 'settings' };
+const AIM_TAB_ALIASES = { overview: 'workers', routing: 'models', advanced: 'settings' };
 const AIM_CONDITIONS = { LOW_CONFIDENCE: 'Confidence below threshold', SCHEMA_FAILURE: 'Structured-output validation failed' };
-const AIM_CONN = { CONNECTED: ['Connected', 'good'], DISCONNECTED: ['Disconnected', 'muted'], AUTH_FAILED: ['Authentication failed', 'bad'], UNAVAILABLE: ['LiteLLM unavailable', 'bad'], UNKNOWN: ['Not tested', 'muted'] };
 const AIM_ERRORS_SHOWN = 5;  // of a refused save, before "And 12 more"
 const AIM_BACKUPS = 4;  // fallback model + up to three secondary models
 const AIM = { tab: 'workers', data: undefined, loading: false, error: '', drawer: null, failed: null, versions: null, tests: {}, insights: undefined, insightOpen: {}, orOpen: false, or: null, orPicked: null };
 
 const aimData = () => AIM.data || {};
-const aimRev = () => aimData().connection?.draft_revision;
+const aimRev = () => aimData().draft_revision;
 const aimModels = () => aimData().models || [];
 const aimModel = name => aimModels().find(m => m.name === name);
 const aimTokens = n => n == null ? 'unknown' : n >= 1000 ? `${Math.round(n / 1024 * 10) / 10}K`.replace('.0K', 'K') : String(n);
 const aimYes = v => v === true ? 'yes' : v === false ? 'no' : 'unknown';
 // `data` adds hints the searchable model picker (model_picker.js) shows: name, sub, host, meta.
 const aimOpt = (value, label, selected, data = {}) => `<option value="${attr(value)}" ${String(value) === String(selected ?? '') ? 'selected' : ''}${Object.entries(data).filter(([, x]) => x).map(([k, x]) => ` data-${k}="${attr(x)}"`).join('')}>${esc(label)}</option>`;
-// Where a model runs. The server leaves it empty when unknown, so no tag shows.
-const AIM_HOSTING = { LOCAL: 'Local', CLOUD: 'Cloud' };
-const aimHosting = name => AIM_HOSTING[aimModel(name)?.hosting] || '';
-const aimHostName = name => aimHosting(name) ? `${name} · ${aimHosting(name)}` : name;  // options cannot hold a styled tag
-const aimHostTag = name => { const h = aimHosting(name); return h ? `<em class="aim-host ${aimModel(name).hosting.toLowerCase()}">${h}</em>` : ''; };
 // Chat pickers (tiers, backups) never offer an embedding model; the Embedder offers nothing else.
 const aimFits = (m, capability = 'CHAT') => capability === 'EMBEDDING' ? m.model_type === 'EMBEDDING' : m.model_type !== 'EMBEDDING';
-// One model as a picker option: its name, the provider model behind the alias, where it runs and its context.
-function aimModelOpt(value, name, selected, meta) {
-  const m = aimModel(name), sub = m?.underlying_model && m.underlying_model !== name ? m.underlying_model : '';
-  return aimOpt(value, aimHostName(name), selected, { name, sub, host: m?.hosting ? m.hosting.toLowerCase() : '', meta: meta ?? (m?.context_window ? `${aimTokens(m.context_window)} ctx` : '') });
+// One model as a picker option: its name and its context.
+function aimModelOpt(value, name, selected) {
+  const m = aimModel(name);
+  return aimOpt(value, name, selected, { name, meta: m?.context_window ? `${aimTokens(m.context_window)} ctx` : '' });
 }
 function aimModelOptions(selected, blank = 'Not set') {
   const names = aimModels().filter(m => m.enabled && aimFits(m)).map(m => m.name);
@@ -40,17 +34,8 @@ function aimModelOptions(selected, blank = 'Not set') {
 }
 const aimPanel = (content, extra = '') => `<section class="card flush aim-panel ${extra}">${content}</section>`;
 
-/* ── the route: each has its own models, assignments and history; the server sends only those of the one in use ── */
-const aimDirectOpenRouter = d => !d.gateway_enabled && (d.gateway?.direct_provider || d.llm_provider) === 'openrouter';
-// OpenAI, Anthropic, Gemini: no list of models to choose from, only the ones in Settings.
-const aimNoCatalog = d => d.route_in_use === false;
-const aimTabs = d => AIM_TABS.filter(([id]) => aimNoCatalog(d) ? id === 'settings' : id !== 'reliability' || !aimDirectOpenRouter(d));
-const aimDefaultModel = d => `Default model${d.gateway?.direct_model ? ` · ${d.gateway.direct_model}` : ''}`;
-// Everything on screen belonged to the route that was left.
-function aimRouteChanged() {
-  Object.assign(AIM, { drawer: null, versions: null, historyAll: false, tests: {}, more: {}, refs: {}, fbEdit: null, failed: null, orOpen: false, or: null, orPicked: null, insights: undefined, insightOpen: {} });
-  for (const form of Object.keys(S.forms)) if (form.startsWith('aim-') || form.startsWith('aiw') || form.startsWith('fb-')) delete S.forms[form];
-}
+// What a worker with no model of its own uses; the server may set a default for one worker (OPENROUTER_MODEL_RANK).
+const aimDefaultOf = w => w?.default_model || aimData().default_model || '';
 
 /* ── a worker's model: one choice instead of mode + model + tier ── */
 // tier:NAME or model:NAME.
@@ -58,18 +43,18 @@ function aimTarget(c) {
   if (c?.mode === 'FIXED') return c.primary_model ? `model:${c.primary_model}` : '';
   return c?.tier ? `tier:${c.tier}` : '';
 }
-function aimTargetOptions(selected, capability = 'CHAT') {
-  const d = aimData(), embedding = capability === 'EMBEDDING';
+function aimTargetOptions(selected, w) {
+  const d = aimData(), capability = w.capability, embedding = capability === 'EMBEDDING', fallback = aimDefaultOf(w);
   const tiers = embedding ? [] : Object.entries(d.tiers || {});
   const models = aimModels().filter(m => m.enabled && aimFits(m, capability)).map(m => m.name);
   const [kind, name] = String(selected || '').split(/:(.*)/s);
   if (kind === 'model' && name && !models.includes(name)) models.push(name);
   if (embedding) return aimOpt('', 'Off (full-text retrieval only)', selected) + models.map(n => {
-    const m = aimModel(n), size = m?.embedding_dimensions;
-    return aimOpt(`model:${n}`, `${aimHostName(n)}${size ? ` · ${size} dims` : ' · size unknown'}`, selected, { name: n, host: m?.hosting ? m.hosting.toLowerCase() : '', meta: size ? `${size} dims` : 'size unknown' });
+    const size = aimModel(n)?.embedding_dimensions;
+    return aimOpt(`model:${n}`, `${n}${size ? ` · ${size} dims` : ' · size unknown'}`, selected, { name: n, meta: size ? `${size} dims` : 'size unknown' });
   }).join('');
-  return aimOpt('', aimDirectOpenRouter(d) ? aimDefaultModel(d) : 'Choose a model', selected)
-    + (tiers.length ? `<optgroup label="Tiers">${tiers.map(([t, x]) => aimOpt(`tier:${t}`, `${t}${x.model ? ` · ${aimHostName(x.model)}` : ''}`, selected, { name: t, sub: x.model ? `→ ${x.model}` : 'no model', host: aimModel(x.model)?.hosting?.toLowerCase() || '' })).join('')}</optgroup>` : '')
+  return aimOpt('', `Default model${fallback ? ` · ${fallback}` : ''}`, selected)
+    + (tiers.length ? `<optgroup label="Tiers">${tiers.map(([t, x]) => aimOpt(`tier:${t}`, `${t}${x.model ? ` · ${x.model}` : ''}`, selected, { name: t, sub: x.model ? `→ ${x.model}` : 'no model' })).join('')}</optgroup>` : '')
     + (models.length ? `<optgroup label="Models">${models.map(n => aimModelOpt(`model:${n}`, n, selected)).join('')}</optgroup>` : '');
 }
 // `c` is null for a worker added after the account's configuration was seeded (no row yet; saving creates it).
@@ -77,14 +62,14 @@ function aimTargetFields(target, c) {
   c = c || {};
   const [kind, name] = String(target || '').split(/:(.*)/s);
   if (kind === 'model') return { model_mode: 'FIXED', primary_model: name || null, tier_name: c.tier || null };
-  if (!kind && aimDirectOpenRouter(aimData())) return { model_mode: 'FIXED', primary_model: null, tier_name: null };
-  return { model_mode: 'TIER', primary_model: c.primary_model || null, tier_name: name || null };
+  if (!kind) return { model_mode: 'FIXED', primary_model: null, tier_name: null };
+  return { model_mode: 'TIER', primary_model: c.primary_model || null, tier_name: name };
 }
 // The model a choice resolves to now, so the drawer offers only what that model supports.
-function aimTargetModel(target) {
+function aimTargetModel(target, w) {
   const d = aimData(), [kind, name] = String(target || '').split(/:(.*)/s);
   if (kind === 'model') return name;
-  return d.tiers?.[name]?.model || '';
+  return (kind ? d.tiers?.[name]?.model : w?.capability === 'EMBEDDING' ? '' : aimDefaultOf(w)) || '';
 }
 const aimBackups = c => [c?.fallback_model, ...(c?.secondary_models || [])].filter(Boolean);
 
@@ -111,13 +96,6 @@ async function aimLoadInsights() {
   catch { AIM.insights = AIM.insights || null; }
   finally { AIM.insightsLoading = false; render(); }
 }
-// A change that does not touch the versioned configuration (connection, tests, discovery).
-async function aimRun(key, fn, ok) {
-  return busy(key, async () => {
-    try { const out = await fn(); await aimLoad(); return out; }
-    catch (err) { if (err.status === 409) await aimLoad(); throw err; }
-  }, ok);
-}
 // A validation issue as one line, naming what it is about ("Ranker: …") unless the message already does; repeats once.
 const aimIssueText = i => !i.subject || i.message.startsWith(i.subject) ? i.message : `${i.subject}: ${i.message}`;
 const aimIssues = list => { const seen = new Set(); return (list || []).map(i => ({ ...i, text: aimIssueText(i) })).filter(i => !seen.has(i.text) && seen.add(i.text)); };
@@ -137,7 +115,6 @@ function aimFixTarget(path = '') {
     return { tab: 'models', model, fallbacks: /\.fallback_models\.\d+$/.test(path), focus: `[data-model="${aimAttrSel(model)}"]` };
   }
   if (head === 'tiers' && name) return { tab: 'models', focus: `select[data-tier="${aimAttrSel(name)}"]` };
-  if (head === 'connection') return { tab: 'settings', focus: '#aim-conn-base_url' };
   return null;
 }
 const aimFixLink = (i, text = 'Fix') => aimFixTarget(i.path) ? `<button type="button" class="aim-fix" data-act="aim-fix" data-path="${attr(i.path)}"${text === 'Fix' && i.subject ? ` aria-label="Fix ${attr(i.subject)}"` : ''}>${esc(text)}</button>` : '';
@@ -181,38 +158,38 @@ function renderAIModels() {
   if (AIM.error && !AIM.data) return `<section class="card"><div class="settings-error" role="alert">AI model settings could not be loaded: ${esc(AIM.error)}</div>${btn('Try again', 'aim-reload', {}, 'mt16')}</section>`;
   if (!AIM.data) return loading();
   if (typeof foEnsure === 'function') foEnsure();
-  const d = aimData(), wanted = AIM_TAB_ALIASES[AIM.tab] || (AIM_TABS.some(([id]) => id === AIM.tab) ? AIM.tab : 'workers'), tabs = aimTabs(d);
-  const tab = tabs.some(([id]) => id === wanted) ? wanted : tabs[0][0];
+  const d = aimData(), wanted = AIM_TAB_ALIASES[AIM.tab] || (AIM_TABS.some(([id]) => id === AIM.tab) ? AIM.tab : 'workers'), tab = wanted;
   AIM.tab = tab;
   const body = { workers: aimWorkers, models: aimModelsTab, reliability: aimReliability, settings: aimSettings }[tab]();
   const resting = aimOut().filter(x => x.resting).length;
   const counts = { workers: (d.workers || []).length, models: aimModels().filter(m => m.enabled).length, reliability: resting ? `${resting} resting` : null, settings: `v${d.active_version ?? 0}` };
-  const nav = tabs.map(([id, name, sym]) => `<button type="button" role="tab" aria-selected="${id === tab}" class="${id === tab ? 'on' : ''}" data-act="aim-tab" data-tab="${id}">
+  const nav = AIM_TABS.map(([id, name, sym]) => `<button type="button" role="tab" aria-selected="${id === tab}" class="${id === tab ? 'on' : ''}" data-act="aim-tab" data-tab="${id}">
       <span class="aim-nav-sym" aria-hidden="true">${sym}</span><span class="grow"><b>${name}</b></span>${counts[id] != null ? `<span class="aim-nav-count">${esc(String(counts[id]))}</span>` : ''}</button>`).join('');
   return `<div class="aim-ws">${aimStrip()}
     <div class="aim-ws-layout"><nav class="card aim-ws-nav" role="tablist" aria-label="Models and routing">${nav}</nav>
       <div class="aim-ws-main" role="tabpanel">${body}</div></div>${AIM.drawer ? aimDrawer() : ''}</div>`;
 }
-// One line of status: the route, LiteLLM, the active version, resting models; and what to do when a save was refused.
+// One line of status: the provider, the active version, resting models; and what to do when a save was refused.
 function aimStrip() {
-  const d = aimData(), conn = d.connection || {}, [connLabel, connTone] = AIM_CONN[conn.status] || AIM_CONN.UNKNOWN;
+  const d = aimData(), mock = d.llm_provider === 'mock';
   const pending = (d.pending_changes || []).length, resting = aimOut().filter(x => x.resting).length;
   const f = AIM.failed;
   const notice = f ? `<div class="settings-error aim-failed" role="alert"><strong>Not saved.</strong>${f.errors.slice(0, AIM_ERRORS_SHOWN).map(e => `<p>${esc(e.text)} ${aimFixLink(e)}</p>`).join('')}${f.errors.length > AIM_ERRORS_SHOWN ? `<p>And ${f.errors.length - AIM_ERRORS_SHOWN} more.</p>` : aimWarningLines(f.warnings || [])}<div class="row gap8 mt8">${btn(isBusy('aim-discard') ? 'Undoing…' : 'Undo changes', 'aim-discard', {}, 'sm', isBusy('aim-discard'))}${btn('Try again', 'aim-apply', {}, 'sm', isBusy('aim-apply'))}</div></div>`
     : pending ? `<div class="settings-notice aim-failed" role="status">${pending} change${pending === 1 ? ' is' : 's are'} saved but not applied yet.<div class="row gap8 mt8">${btn(isBusy('aim-apply') ? 'Applying…' : 'Apply now', 'aim-apply', {}, 'primary sm', isBusy('aim-apply'))}${btn('Undo', 'aim-discard', {}, 'sm', isBusy('aim-discard'))}</div></div>` : '';
   return `<section class="card aim-hero"><div class="row between wrap gap10">
       <div class="aim-hero-title">Models &amp; routing</div>
-      <div class="row gap6 wrap">${pill(d.gateway_enabled ? 'LiteLLM' : `Direct · ${d.gateway?.direct_label || d.llm_provider || 'provider'}`, d.gateway_enabled ? 'good' : 'muted')}${d.gateway_enabled ? pill(connLabel, connTone) : ''}${aimNoCatalog(d) ? '' : pill(`Active v${d.active_version ?? 0}`, 'brand')}${resting && d.gateway_enabled ? `<button type="button" class="pill bad" data-act="aim-tab" data-tab="reliability">${resting} model${resting === 1 ? '' : 's'} resting</button>` : ''}</div></div>
-    ${d.gateway ? gatewayMissing({ ...d.gateway, [d.gateway_enabled ? 'direct_ready' : 'litellm_ready']: true }) : ''}${notice}</section>`;
+      <div class="row gap6 wrap">${pill(mock ? 'Mock · no AI calls' : 'OpenRouter', mock ? 'warn' : 'good')}${pill(`Active v${d.active_version ?? 0}`, 'brand')}${resting ? `<button type="button" class="pill bad" data-act="aim-tab" data-tab="reliability">${resting} model${resting === 1 ? '' : 's'} resting</button>` : ''}</div></div>
+    ${d.key_configured === false ? '<div class="xs muted mt8">OpenRouter needs an API key first (Settings → API keys). <a href="#settings/api-keys">Open settings</a></div>' : ''}${notice}</section>`;
 }
 
 /* ───────────── workers ───────────── */
 // Health of the model a worker uses, from the failover overlay: resting, probing, or fine.
+const aimIsFree = name => name === 'openrouter/free' || /:free/.test(String(name || ''));  // these share one daily quota
 const aimOut = () => (typeof FO !== 'undefined' && FO.routes?.routes) || [];
 function aimHealthState(w) {
   if (w.config?.enabled === false) return ['Off', 'muted', ''];
-  const model = w.resolved?.model;
-  const out = aimOut().filter(r => (!r.worker_type || r.worker_type === w.worker_type) && (r.model === model || (r.members || []).includes(model)));
+  const model = w.resolved?.model || (w.capability === 'EMBEDDING' ? null : aimDefaultOf(w));
+  const out = aimOut().filter(r => (!r.worker_type || r.worker_type === w.worker_type) && (r.model === model || (r.free_quota && aimIsFree(model))));
   const resting = out.find(r => r.resting);
   if (resting) return ['Resting', 'bad', resting.reason || ''];
   return out.length ? ['Recovering', 'warn', out[0].reason || ''] : ['Healthy', 'good', ''];
@@ -226,7 +203,7 @@ function aimHealth(w) {
 function aimBackupChain(backups, none = 'No backup', noun = 'Backup', shown = backups.length) {
   if (!backups.length) return `<span class="aim-wk-none">${esc(none)}</span>`;
   const rest = backups.slice(shown);
-  return `<ol class="aim-chain">${backups.slice(0, shown).map((b, i) => `<li style="--h:${aimHue(b)}" title="${attr(`${noun} ${i + 1}: ${aimHostName(b)}`)}"><b>${i + 1}</b><span class="mono">${esc(b)}</span>${aimHostTag(b)}</li>`).join('')}${rest.length ? `<li class="aim-chain-more" title="${attr(rest.map((b, i) => `${noun} ${shown + i + 1}: ${aimHostName(b)}`).join('\n'))}">+${rest.length}</li>` : ''}</ol>`;
+  return `<ol class="aim-chain">${backups.slice(0, shown).map((b, i) => `<li style="--h:${aimHue(b)}" title="${attr(`${noun} ${i + 1}: ${b}`)}"><b>${i + 1}</b><span class="mono">${esc(b)}</span></li>`).join('')}${rest.length ? `<li class="aim-chain-more" title="${attr(rest.map((b, i) => `${noun} ${shown + i + 1}: ${b}`).join('\n'))}">+${rest.length}</li>` : ''}</ol>`;
 }
 /* ── what a worker's own requests say: its best models and models worth trying (worker_insights) ── */
 const aimInsight = type => AIM.insights?.workers?.[type] || null;
@@ -248,8 +225,8 @@ function aimSuggestionWhy(sg) {
   return `Catalog score ${sg.catalog_score}${sg.current_catalog_score != null ? ` vs ${sg.current_catalog_score} for the current model` : ''} on price, speed and quality — not measured here yet`;
 }
 function aimInsightPanel(w, ins) {
-  const best = (ins.best || []).map((b, i) => `<li><span class="aim-ins-rank" aria-hidden="true">${i + 1}</span><div class="aim-ins-body"><div class="aim-ins-name"><span class="mono b">${esc(b.model)}</span>${aimHostTag(b.model)}${b.is_current ? '<span class="pill brand">In use</span>' : ''}</div><small>${esc(aimStatsLine(b))}</small></div>${aimSwitchButton(w, 'best', i, b)}</li>`).join('');
-  const tries = (ins.suggestions || []).map((sg, i) => { const [label, tone] = AIM_BASIS[sg.basis] || [sg.basis, 'muted']; const flags = (sg.flags || []).map(f => AIM_FLAGS[f]).filter(Boolean); return `<li><div class="aim-ins-body"><div class="aim-ins-name"><span class="mono b">${esc(sg.model)}</span>${aimHostTag(sg.model)}<span class="pill ${tone}">${label}</span></div><small>${aimSuggestionWhy(sg)}${flags.length ? `<span class="aim-ins-proof">${esc(flags.join(' · '))}</span>` : ''}</small></div>${aimSwitchButton(w, 'suggestions', i, sg)}</li>`; }).join('');
+  const best = (ins.best || []).map((b, i) => `<li><span class="aim-ins-rank" aria-hidden="true">${i + 1}</span><div class="aim-ins-body"><div class="aim-ins-name"><span class="mono b">${esc(b.model)}</span>${b.is_current ? '<span class="pill brand">In use</span>' : ''}</div><small>${esc(aimStatsLine(b))}</small></div>${aimSwitchButton(w, 'best', i, b)}</li>`).join('');
+  const tries = (ins.suggestions || []).map((sg, i) => { const [label, tone] = AIM_BASIS[sg.basis] || [sg.basis, 'muted']; const flags = (sg.flags || []).map(f => AIM_FLAGS[f]).filter(Boolean); return `<li><div class="aim-ins-body"><div class="aim-ins-name"><span class="mono b">${esc(sg.model)}</span><span class="pill ${tone}">${label}</span></div><small>${aimSuggestionWhy(sg)}${flags.length ? `<span class="aim-ins-proof">${esc(flags.join(' · '))}</span>` : ''}</small></div>${aimSwitchButton(w, 'suggestions', i, sg)}</li>`; }).join('');
   return `<div class="aim-ins" id="aim-ins-${attr(w.worker_type)}">
     ${best ? `<section><h4>Best so far</h4><ol class="aim-ins-list">${best}</ol></section>` : ''}
     ${tries ? `<section><h4>Worth trying</h4><ul class="aim-ins-list">${tries}</ul></section>` : ''}</div>`;
@@ -259,18 +236,17 @@ function aimInsightPanel(w, ins) {
 const aimMeasured = ins => (ins?.suggestions || []).filter(x => x.basis !== 'CATALOG').length;
 const aimSwitchable = ins => [...(ins?.best || []), ...(ins?.suggestions || [])].some(x => x.apply);  // nothing to switch to: no button
 function aimWorkers() {
-  // Embeddings go through LiteLLM only, so the Embedder has nothing to choose on the OpenRouter route.
-  const d = aimData(), all = (d.workers || []).filter(w => w.capability !== 'EMBEDDING' || !aimDirectOpenRouter(d));
+  const d = aimData(), all = d.workers || [];
   // Stale after an applied change: the old figures stay on screen while the new ones load.
   if ((AIM.insights === undefined || AIM.insightsStale) && !AIM.insightsLoading) aimLoadInsights();
   const rows = all.map(w => {
-    const c = w.config || {}, test = AIM.tests[`worker:${w.worker_type}`], m = aimModel(w.resolved?.model), ins = aimInsight(w.worker_type);
+    const c = w.config || {}, test = AIM.tests[`worker:${w.worker_type}`], m = aimModel(aimTargetModel(aimTarget(c), w)), ins = aimInsight(w.worker_type);
     const short = m && m.context_window && m.context_window < w.min_context_tokens;
     const open = aimSwitchable(ins) && !!AIM.insightOpen?.[w.worker_type], count = aimMeasured(ins);
     const toggle = aimSwitchable(ins) ? `<button type="button" class="aim-ins-toggle ${count ? 'has' : ''} ${open ? 'on' : ''}" data-act="aim-insight-toggle" data-worker="${attr(w.worker_type)}" aria-expanded="${open}" aria-controls="aim-ins-${attr(w.worker_type)}" title="${attr(count ? `${count} model${count === 1 ? '' : 's'} did better elsewhere — see why` : 'Best models and models worth trying')}" aria-label="${attr(`Insights for ${w.label}${count ? `, ${count} suggestion${count === 1 ? '' : 's'}` : ''}`)}">${count ? `<i aria-hidden="true">✦</i><span>${count}</span>` : '<span>Insights</span>'}<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : '';
     return `<tr class="${c.enabled === false ? 'off' : ''} ${open ? 'open' : ''}" data-worker-row="${attr(w.worker_type)}">
       <td><div class="aim-wk" style="--h:${aimHue(w.worker_type)}"><span class="aim-wk-mono" aria-hidden="true">${esc(aimMonogram(w.label))}</span><div class="aim-wk-name"><b>${esc(w.label)}</b><small title="${attr(w.description || '')}">${esc(w.description || '')}</small>${short ? `<small class="aim-wk-warn">▲ ${esc(m.name)} has less context than it needs</small>` : ''}</div></div></td>
-      <td><select class="select aim-inline" aria-label="Model for ${attr(w.label)}" data-picker data-act-change="aim-worker-target" data-worker="${attr(w.worker_type)}">${aimTargetOptions(aimTarget(c?.enabled === false ? {} : c), w.capability)}</select></td>
+      <td><select class="select aim-inline" aria-label="Model for ${attr(w.label)}" data-picker data-act-change="aim-worker-target" data-worker="${attr(w.worker_type)}">${aimTargetOptions(aimTarget(c?.enabled === false ? {} : c), w)}</select></td>
       <td>${aimBackupChain(aimBackups(c), 'No backup', 'Backup', 2)}</td>
       <td>${aimHealth(w)}</td>
       <td class="aim-wk-act"><div>${toggle}${btn('Edit', 'aim-worker', { worker: w.worker_type }, 'sm ghost')}</div></td></tr>${open ? `<tr class="aim-wk-ins"><td colspan="5">${aimInsightPanel(w, ins)}</td></tr>` : ''}${test ? `<tr class="aim-wk-test"><td colspan="5">${aimTestResult(test)}</td></tr>` : ''}`;
@@ -292,7 +268,7 @@ function aimSizeModels(g, backups) {
   const busy = isBusy('aim-size'), primary = g.output_cap && !g.output_cap.applied ? '' : 'primary';
   const row = (m, i) => {
     const use = `Use ${m.name} instead of ${g.model} for ${g.label}`;
-    const tags = [aimHostTag(m.name), m.proven ? '<span class="pill good">Proven for this worker</span>' : '',
+    const tags = [m.proven ? '<span class="pill good">Proven for this worker</span>' : '',
       `<span class="xs muted">${m.context_window ? `${esc(aimTokens(m.context_window))} context` : 'context unknown'}</span>`].join('');
     const backup = m.in_chain ? '<span class="pill muted" title="Already in this worker\'s backups">Backup</span>'
       : backups.length < AIM_BACKUPS ? btn('Add as backup', 'aim-size-backup', { worker: g.worker_type, model: m.name }, 'ghost sm', busy) : '';
@@ -317,16 +293,15 @@ function aimRequestSize() {
 function aimTestResult(t) {
   if (t.error && !t.success) return `<div class="settings-error aim-test">${esc(t.error)}</div>`;
   const r = t.routing || {};
-  const bits = [`model ${t.answered_by || t.underlying_model || t.model || '?'}`, r.model_group ? `group ${r.model_group}` : '', r.routing_tier ? `tier ${r.routing_tier}` : '', t.latency_ms != null ? `${t.latency_ms} ms` : '', t.input_tokens != null ? `${t.input_tokens}+${t.output_tokens ?? 0} tokens` : '', t.schema_ok === true || t.structured_output === true ? 'schema ✓' : t.schema_ok === false || t.structured_output === false ? 'schema ✗' : '', r.escalated ? `escalated (${r.escalation_reason})` : ''].filter(Boolean);
+  const bits = [`model ${t.answered_by || t.model || '?'}`, t.latency_ms != null ? `${t.latency_ms} ms` : '', t.input_tokens != null ? `${t.input_tokens}+${t.output_tokens ?? 0} tokens` : '', t.schema_ok === true || t.structured_output === true ? 'schema ✓' : t.schema_ok === false || t.structured_output === false ? 'schema ✗' : '', r.escalated ? `escalated (${r.escalation_reason})` : ''].filter(Boolean);
   return `<div class="settings-help aim-test" role="status">${t.success ? '✓' : '✗'} ${esc(bits.join(' · '))}</div>`;
 }
 
-// A provider error's short name for a tight spot: litellm.PaymentRequiredError → "Payment required".
+// A failed test in two or three words for a tight spot; the full text is the tooltip.
 function aimErrorHeadline(error) {
-  const m = String(error || '').match(/\b([A-Z][A-Za-z]*?)(?:Error|Exception)\b/);
-  if (!m || m[1].length < 3) return 'Test failed';
-  const words = m[1].replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/([a-z])([A-Z])/g, '$1 $2');
-  return words.charAt(0) + words.slice(1).replace(/\b([A-Z][a-z]+)/g, w => w.toLowerCase());
+  const text = String(error || '');
+  const known = [[/API key/i, 'API key problem'], [/free-only guard/i, 'Not a free model'], [/rate.?limit|429/i, 'Rate limited'], [/credit|402/i, 'Out of credits'], [/did not answer in time|timed? ?out/i, 'Timed out'], [/unreachable/i, 'Unreachable'], [/no output/i, 'Empty answer'], [/no endpoints found|not found|not a valid model/i, 'Model not found']];
+  return known.find(([re]) => re.test(text))?.[1] || 'Test failed';
 }
 // A model card's test result in one line: a failure's full text is a tooltip, not a block that stretches the card.
 function aimModelTestLine(t) {
@@ -345,7 +320,7 @@ function aimWorkerBaseline(w) {
 function aimDrawerValues(w) { const base = aimWorkerBaseline(w); return Object.fromEntries(Object.keys(base).map(k => [k, fv('aiw', k, base[k])])); }
 const aimDrawerBackups = v => Array.from({ length: AIM_BACKUPS }, (_, i) => v[`backup_${i}`]).filter(Boolean);
 function aimWarnings(w, v) {
-  const m = aimModel(aimTargetModel(v.target)), out = [];
+  const m = aimModel(aimTargetModel(v.target, w)), out = [];
   if (!m) return out;
   if (w.structured_output_required && m.supports_structured_output === false) out.push(`${m.name} cannot return structured output, which ${w.label} requires.`);
   else if (w.structured_output_required && m.supports_structured_output == null) out.push(`Structured Output Required: it is unknown whether ${m.name} returns JSON reliably.`);
@@ -373,7 +348,7 @@ function aimDrawer() {
   const w = (aimData().workers || []).find(x => x.worker_type === AIM.drawer);
   if (!w) return '';
   if (w.capability === 'EMBEDDING') return aimEmbedderDrawer(w);
-  const v = aimDrawerValues(w), model = aimModel(aimTargetModel(v.target)), d = aimData(), warnings = aimWarnings(w, v);
+  const v = aimDrawerValues(w), model = aimModel(aimTargetModel(v.target, w)), d = aimData(), warnings = aimWarnings(w, v);
   const f = (key, label, extra = '') => `<label class="field" for="aiw-${key}"><span>${label}</span>${inputF('aiw', key, v[key], extra)}</label>`;
   // Filled backups plus one empty slot, so the list grows as you fill it.
   const shown = Math.min(AIM_BACKUPS, aimDrawerBackups(v).length + 1);
@@ -387,23 +362,23 @@ function aimDrawer() {
   return `<aside class="aim-drawer aim-ed" role="dialog" aria-modal="false" aria-labelledby="aim-drawer-title">${aimEditorHead(w, tags)}
     <div class="aim-ed-body">
     ${warnings.length ? `<div class="settings-notice" role="status">${warnings.map(x => `<p>${esc(x)}</p>`).join('')}</div>` : ''}
-    ${aimEditorSection('Model', '', `<label class="field" for="aiw-target"><span class="sr-only">Model</span><select class="select" id="aiw-target" data-form="aiw" data-field="target" data-live="1" data-picker>${aimTargetOptions(v.target)}</select></label>`)}
+    ${aimEditorSection('Model', '', `<label class="field" for="aiw-target"><span class="sr-only">Model</span><select class="select" id="aiw-target" data-form="aiw" data-field="target" data-live="1" data-picker>${aimTargetOptions(v.target, w)}</select></label>`)}
     ${aimEditorSection('Backups', 'Tried in this order', `<ol class="aim-ed-chain">${backups}</ol>`)}
     ${enabled}
-    ${aimDirectOpenRouter(d) ? '' : `${settingsDetails('aim-generation', 'Generation settings', `<div class="settings-grid">${f('temperature', 'Temperature', 'type="number" min="0" max="2" step="0.1" placeholder="Model default"')}${f('max_output_tokens', 'Max output tokens', `type="number" min="1" max="${model?.max_output_tokens || 200000}" placeholder="Model default"`)}${f('context_window', 'Context window (tokens)', `type="number" min="512" placeholder="${attr(model?.context_window ? `Model: ${model.context_window}` : 'Model default')}" data-live="1"`)}${w.trims_prompt ? f('prompt_token_budget', 'Prompt token budget', 'type="number" min="256" placeholder="No trimming" data-live="1"') : ''}${reasoning}${f('timeout_seconds', 'Timeout (seconds)', 'type="number" min="1" max="3600" placeholder="Server default"')}${f('retry_count', 'Retries', 'type="number" min="0" max="10" placeholder="Server default"')}${f('max_concurrency', 'Maximum concurrency', 'type="number" min="1" max="100" placeholder="No limit"')}</div><div class="settings-checks">${checkF('aiw', 'use_structured_output', v.use_structured_output, 'Structured output (JSON mode)')}</div>${w.trims_prompt ? '<p class="settings-help">Over the prompt token budget, the least relevant details are left out. Required requirements never are.</p>' : ''}`)}
-    ${settingsDetails('aim-escalation', 'Quality escalation', `<p class="settings-help">When an answer is not good enough, ask a stronger model once.</p><div class="settings-grid"><label class="field" for="aiw-esc_target"><span>Escalate to</span><select class="select" id="aiw-esc_target" data-form="aiw" data-field="esc_target" data-picker>${escTargets}</select></label>${f('esc_threshold', 'Confidence threshold', 'type="number" min="0" max="1" step="0.05" placeholder="e.g. 0.85"')}</div><div class="settings-checks">${conditions}</div>`)}`}
+    ${settingsDetails('aim-generation', 'Generation settings', `<div class="settings-grid">${f('temperature', 'Temperature', 'type="number" min="0" max="2" step="0.1" placeholder="Model default"')}${f('max_output_tokens', 'Max output tokens', `type="number" min="1" max="${model?.max_output_tokens || 200000}" placeholder="Model default"`)}${f('context_window', 'Context window (tokens)', `type="number" min="512" placeholder="${attr(model?.context_window ? `Model: ${model.context_window}` : 'Model default')}" data-live="1"`)}${w.trims_prompt ? f('prompt_token_budget', 'Prompt token budget', 'type="number" min="256" placeholder="No trimming" data-live="1"') : ''}${reasoning}${f('timeout_seconds', 'Timeout (seconds)', 'type="number" min="1" max="3600" placeholder="Server default"')}${f('retry_count', 'Retries', 'type="number" min="0" max="10" placeholder="Server default"')}${f('max_concurrency', 'Maximum concurrency', 'type="number" min="1" max="100" placeholder="No limit"')}</div><div class="settings-checks">${checkF('aiw', 'use_structured_output', v.use_structured_output, 'Structured output (JSON mode)')}</div>${w.trims_prompt ? '<p class="settings-help">Over the prompt token budget, the least relevant details are left out. Required requirements never are.</p>' : ''}`)}
+    ${settingsDetails('aim-escalation', 'Quality escalation', `<p class="settings-help">When an answer is not good enough, ask a stronger model once.</p><div class="settings-grid"><label class="field" for="aiw-esc_target"><span>Escalate to</span><select class="select" id="aiw-esc_target" data-form="aiw" data-field="esc_target" data-picker>${escTargets}</select></label>${f('esc_threshold', 'Confidence threshold', 'type="number" min="0" max="1" step="0.05" placeholder="e.g. 0.85"')}</div><div class="settings-checks">${conditions}</div>`)}
     </div>${aimEditorFoot(w)}</aside>`;
 }
 // An embedding worker (the Embedder): one fixed EMBEDDING model or Off. No tiers, backups, generation settings or
 // escalation — vectors of another model cannot be compared, and Apply refuses them anyway.
 function aimEmbedderDrawer(w) {
-  const v = aimDrawerValues(w), m = aimModel(aimTargetModel(v.target));
+  const v = aimDrawerValues(w), m = aimModel(aimTargetModel(v.target, w));
   const available = aimModels().some(x => x.enabled && aimFits(x, 'EMBEDDING'));
   const size = m ? (m.embedding_dimensions ? `${m.embedding_dimensions} dimensions` : 'unknown — press Test on the model in Models, or set its vector size there') : '';
   return `<aside class="aim-drawer aim-ed" role="dialog" aria-modal="false" aria-labelledby="aim-drawer-title">${aimEditorHead(w, '<span class="pill plain">Embedding model only</span>')}
     <div class="aim-ed-body">
-    ${available ? '' : '<div class="settings-notice" role="status"><p>No embedding models yet. Sync from LiteLLM in Models, and mark a model as an embedding model if discovery did not.</p></div>'}
-    ${aimEditorSection('Model', 'One fixed model, or Off', `<label class="field" for="aiw-target"><span class="sr-only">Model</span><select class="select" id="aiw-target" data-form="aiw" data-field="target" data-live="1" data-picker>${aimTargetOptions(v.target, 'EMBEDDING')}</select></label>${m ? `<p class="settings-help">Vector size: ${esc(size)}</p>` : ''}`)}
+    ${available ? '' : '<div class="settings-notice" role="status"><p>No embedding models yet. Add one in Models → Add from OpenRouter, with Embedding models ticked.</p></div>'}
+    ${aimEditorSection('Model', 'One fixed model, or Off', `<label class="field" for="aiw-target"><span class="sr-only">Model</span><select class="select" id="aiw-target" data-form="aiw" data-field="target" data-live="1" data-picker>${aimTargetOptions(v.target, w)}</select></label>${m ? `<p class="settings-help">Vector size: ${esc(size)}</p>` : ''}`)}
     </div>${aimEditorFoot(w)}</aside>`;
 }
 function aimWorkerPayload(w) {
@@ -422,28 +397,26 @@ function aimWorkerPayload(w) {
 /* ───────────── models: catalog and tiers ───────────── */
 const AIM_SEARCH_FROM = 9;  // a shorter list is read faster than it is searched
 function aimModelMatches(m, q, labels) {
-  const hay = [m.name, m.provider, m.underlying_model, ...(m.used_by || []).map(u => labels[u] || u)].filter(Boolean).join(' ').toLowerCase();
+  const hay = [m.name, m.display_name, ...(m.used_by || []).map(u => labels[u] || u)].filter(Boolean).join(' ').toLowerCase();
   return String(q || '').toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
 }
 function aimModelSearch(all, q) {
-  return `<div class="aim-mf" role="search"><div class="aim-mf-top"><label class="aim-mf-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><input type="search" id="aim-mf-q" data-form="aim-mf" data-field="q" data-live="1" value="${attr(q)}" placeholder="Search ${all.length} models by name, provider or worker" aria-label="Search models" autocomplete="off" spellcheck="false"></label></div></div>`;
+  return `<div class="aim-mf" role="search"><div class="aim-mf-top"><label class="aim-mf-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg><input type="search" id="aim-mf-q" data-form="aim-mf" data-field="q" data-live="1" value="${attr(q)}" placeholder="Search ${all.length} models by name or worker" aria-label="Search models" autocomplete="off" spellcheck="false"></label></div></div>`;
 }
 function aimModelsTab() {
   const d = aimData(), labels = Object.fromEntries((d.workers || []).map(w => [w.worker_type, w.label]));
   const all = aimModels(), long = all.length >= AIM_SEARCH_FROM, q = long ? fv('aim-mf', 'q', '') : '';
   const list = all.filter(m => aimModelMatches(m, q, labels));
-  const cards = list.map(m => aimModelCard(m, labels, d)).join('');
+  const cards = list.map(m => aimModelCard(m, labels)).join('');
   const none = all.length && !list.length ? `<section class="card aim-mf-none"><div class="settings-empty"><strong>No models match</strong>${btn('Clear', 'aim-mf-clear', {}, 'sm')}</div></section>` : '';
-  const direct = aimDirectOpenRouter(d);
-  const litellm = btn(isBusy('aim-sync') ? 'Syncing…' : 'Sync from LiteLLM', 'aim-sync', {}, 'primary sm', isBusy('aim-sync'));
   const openrouter = btn(AIM.orOpen ? 'Close OpenRouter' : 'Add from OpenRouter', 'aim-or-toggle', {}, 'primary sm');
   return `<div class="aim-section-head row between wrap gap10"><div class="card-title">Models</div>
-      <div class="row gap8 wrap">${direct ? openrouter : litellm}</div></div>
-    ${direct && AIM.orOpen ? aimPanel(aimOpenRouterPanel()) : ''}${long ? aimModelSearch(all, q) : ''}${none}${cards ? `<div class="aim-grid">${cards}</div>` : none ? '' : `<section class="card"><div class="settings-empty"><strong>No models yet</strong><p>${direct ? 'Add the OpenRouter models your workers may use.' : 'Connect LiteLLM in Settings, then sync to list what it serves.'}</p></div></section>`}
+      <div class="row gap8 wrap">${openrouter}</div></div>
+    ${AIM.orOpen ? aimPanel(aimOpenRouterPanel()) : ''}${long ? aimModelSearch(all, q) : ''}${none}${cards ? `<div class="aim-grid">${cards}</div>` : none ? '' : `<section class="card"><div class="settings-empty"><strong>No models yet</strong><p>Add the OpenRouter models your workers may use.</p></div></section>`}
     ${aimRemoved()}${aimTiers()}`;
 }
 /* ── a model card: who it is, how it is doing, what it can do, who uses it ── */
-// A model's full name, never cut: the provider path ("groq/qwen/") dimmed before the model itself, with break points
+// A model's full name, never cut: the author's path ("qwen/") dimmed before the model itself, with break points
 // after "/", ":" and "-" so a long name wraps at a sensible place.
 function aimModelName(name) {
   const text = String(name || ''), cut = text.lastIndexOf('/') + 1;
@@ -459,18 +432,18 @@ function aimMonogram(name) {
 }
 const AIM_HEALTH = { HEALTHY: ['Healthy', 'good'], UNHEALTHY: ['Unhealthy', 'bad'] };
 const AIM_CAPS = [['JSON', 'supports_structured_output', '{ }'], ['reasoning', 'supports_reasoning', '◇']];  // the ones a worker's settings depend on
-function aimModelCard(m, labels, d) {
+function aimModelCard(m, labels) {
   const test = AIM.tests[`model:${m.name}`], open = AIM.more?.[m.name], [healthLabel, tone] = AIM_HEALTH[m.health_status] || ['Not tested', 'muted'];
   const users = m.used_by || [], shown = users.slice(0, 3), hidden = users.length - shown.length;
-  const sub = [m.provider || 'provider unknown', m.underlying_model && m.underlying_model !== m.name ? m.underlying_model : ''].filter(Boolean).join(' · ');
+  const sub = m.display_name && m.display_name !== m.name ? m.display_name : '';
   const caps = AIM_CAPS.map(([n, key, icon]) => { const v = m[key]; return `<span class="aim-cap ${v === true ? 'yes' : v === false ? 'no' : 'unk'}" title="${attr(`${n}: ${aimYes(v)}`)}"><i aria-hidden="true">${icon}</i>${n}<b aria-hidden="true">${v === true ? '✓' : v === false ? '✗' : '?'}</b></span>`; }).join('');
   const stat = (k, v) => `<div><dt>${k}</dt><dd>${v}</dd></div>`;
-  const tags = [aimHostTag(m.name), aimDirectOpenRouter(d) || m.present_in_litellm || m.connection_id ? '' : pill('Not in LiteLLM', 'warn'), m.enabled ? '' : pill('Disabled', 'muted'), m.model_type === 'EMBEDDING' ? pill('embedding', 'plain') : ''].join('');
-  const more = open ? `<div class="aim-mcard-more">${aimDirectOpenRouter(d) ? '' : `<label class="aim-switch" for="aim-emb-${attr(m.name)}"><input type="checkbox" id="aim-emb-${attr(m.name)}" data-act-change="aim-model-embedding" data-name="${attr(m.name)}" ${m.model_type === 'EMBEDDING' ? 'checked' : ''}><i aria-hidden="true"></i><span><b>Embedding model</b></span></label>`}${m.model_type === 'EMBEDDING' ? `<label class="field" for="aim-dims-${attr(m.name)}"><span>Vector size (dimensions)</span><input class="input" type="number" min="1" max="65536" id="aim-dims-${attr(m.name)}" value="${attr(m.embedding_dimensions ?? '')}" placeholder="${attr(m.discovered?.embedding_dimensions ? `Discovered: ${m.discovered.embedding_dimensions}` : 'Unknown — run Test')}" data-act-change="aim-model-dims" data-name="${attr(m.name)}"></label>` : ''}${btn(isBusy('aim-model-remove') ? 'Deleting…' : 'Delete model', 'aim-model-remove', { name: m.name }, 'sm danger', isBusy('aim-model-remove'))}</div>` : '';
+  const tags = [m.enabled ? '' : pill('Disabled', 'muted'), m.model_type === 'EMBEDDING' ? pill('embedding', 'plain') : ''].join('');
+  const more = open ? `<div class="aim-mcard-more">${m.model_type === 'EMBEDDING' ? `<label class="field" for="aim-dims-${attr(m.name)}"><span>Vector size (dimensions)</span><input class="input" type="number" min="1" max="65536" id="aim-dims-${attr(m.name)}" value="${attr(m.embedding_dimensions ?? '')}" placeholder="${attr(m.discovered?.embedding_dimensions ? `Discovered: ${m.discovered.embedding_dimensions}` : 'Unknown — run Test')}" data-act-change="aim-model-dims" data-name="${attr(m.name)}"></label>` : ''}${btn(isBusy('aim-model-remove') ? 'Deleting…' : 'Delete model', 'aim-model-remove', { name: m.name }, 'sm danger', isBusy('aim-model-remove'))}</div>` : '';
   const refs = AIM.refs?.[m.name];
   return `<article class="card aim-mcard ${m.enabled ? '' : 'off'}" style="--h:${aimHue(m.name)}" data-model="${attr(m.name)}" tabindex="-1">
     <header class="aim-mcard-head"><span class="aim-mcard-mono" aria-hidden="true">${esc(aimMonogram(m.name))}</span>
-      <div class="aim-mcard-title"><div class="aim-mcard-name mono b" title="${attr(m.name)}">${aimModelName(m.name)}</div><div class="xs muted ellipsis" title="${attr(sub)}">${esc(sub)}</div></div>
+      <div class="aim-mcard-title"><div class="aim-mcard-name mono b" title="${attr(m.name)}">${aimModelName(m.name)}</div>${sub ? `<div class="xs muted ellipsis" title="${attr(sub)}">${esc(sub)}</div>` : ''}</div>
       <span class="aim-health ${tone}"><i aria-hidden="true"></i>${healthLabel}</span></header>
     ${tags ? `<div class="aim-mcard-tags">${tags}</div>` : ''}
     <dl class="aim-mcard-stats">${stat('Context', esc(aimTokens(m.context_window)))}${stat('Latency', aimLatency(m.health_latency_ms))}</dl>
@@ -504,10 +477,10 @@ function aimFallbacks(m) {
   const selects = Array.from({ length: shown }, (_, i) => `<label class="field" for="${attr(key)}-m${i}"><span>Fallback ${i + 1}</span><select class="select" id="${attr(key)}-m${i}" data-form="${attr(key)}" data-field="m${i}" data-live="1" data-picker>${options(values[i])}</select></label>`).join('');
   const restValue = fv(key, 'rest', m.rest_seconds ?? '');
   return `<div class="aim-mcard-fb editing">${selects}
-    ${aimDirectOpenRouter(aimData()) ? '' : `<label class="field" for="${attr(key)}-rest"><span>Rest after a failure</span><select class="select" id="${attr(key)}-rest" data-form="${attr(key)}" data-field="rest">${AIM_REST.map(([v, t]) => aimOpt(v, t, restValue)).join('')}</select></label>`}
+    <label class="field" for="${attr(key)}-rest"><span>Rest after a failure</span><select class="select" id="${attr(key)}-rest" data-form="${attr(key)}" data-field="rest">${AIM_REST.map(([v, t]) => aimOpt(v, t, restValue)).join('')}</select></label>
     ${btn(isBusy('aim-fb') ? 'Saving…' : 'Save fallbacks', 'aim-fb-save', { name: m.name }, 'primary sm', isBusy('aim-fb'))}</div>`;
 }
-// Models a person removed: out of every picker and the configuration, and left removed by a sync, until restored.
+// Models a person removed: out of every picker and the configuration, until restored or added again.
 function aimRemoved() {
   const list = aimData().removed_models || [];
   if (!list.length) return '';
@@ -516,7 +489,7 @@ function aimRemoved() {
 }
 /* ── Add from OpenRouter: rank its list, tick the ones to add ── */
 const AIM_OR_RANKS = { cheapest: 'Cheapest', context: 'Largest context', newest: 'Newest', quality: 'Quality (benchmarks)' };
-const AIM_OR_NEEDS = [['free', 'Free only'], ['structured', 'JSON output']];
+const AIM_OR_NEEDS = [['free', 'Free only'], ['structured', 'JSON output'], ['embedding', 'Embedding models']];
 const aimOrForm = () => ({ rank: 'cheapest', structured: true, ...(S.forms['aim-or'] || {}) });
 const aimPrice = n => n == null ? 'unknown' : n === 0 ? 'free' : `$${n < 1 ? n.toFixed(2) : n.toFixed(n < 10 ? 1 : 0)}`;
 function aimOpenRouterPanel() {
@@ -553,25 +526,10 @@ function aimReliability() {
   return aimPanel(typeof foPanel === 'function' ? foPanel() : settingsGroup('Automatic failover', '', '<p class="settings-help">Unavailable.</p>'));
 }
 
-/* ───────────── settings: route, connection, history ───────────── */
-// The route as two cards: which one is in use, what each means, and why one cannot be chosen yet.
-function aimRouteCards(g) {
-  const card = (on, lite, ready, why, title, desc) => `<button type="button" class="aim-route ${on ? 'on' : ''}" data-act="${on ? '' : 'set-gateway'}" data-on="${lite ? '1' : ''}" aria-pressed="${on}"
-    ${!on && (!ready || isBusy('gateway')) ? `disabled title="${attr(ready ? 'Switching…' : why)}"` : ''}><span class="aim-route-sym" aria-hidden="true">${lite ? '⇄' : '→'}</span><span class="aim-route-text"><b>${esc(title)}</b><small>${esc(!on && !ready ? why : desc)}</small></span><em>${on ? 'In use' : !ready ? 'Not ready' : isBusy('gateway') ? 'Switching…' : 'Switch'}</em></button>`;
-  return `<div class="aim-routes" role="group" aria-label="AI gateway">${card(g.gateway_enabled, true, g.litellm_ready, 'Save a LiteLLM base URL below first', 'LiteLLM gateway', 'Only LiteLLM’s models, with backups, failover and health.')}${card(!g.gateway_enabled, false, g.direct_ready, `Save an API key for ${g.direct_label} in Settings → API keys first`, `${g.direct_label} (direct)`, g.direct_provider === 'openrouter' ? 'Only your OpenRouter models, with OpenRouter backups.' : 'Every worker calls this provider with the models below.')}</div>`;
-}
+/* ───────────── settings: default model, history ───────────── */
 function aimSettings() {
-  const d = aimData(), label = d.gateway?.direct_label || 'the direct provider';
-  const route = d.gateway ? aimPanel(settingsGroup('Route', esc(gatewayNow(d.gateway)), aimRouteCards(d.gateway)), 'aim-set') : '';
-  const direct = D.settings?.ai ? `<form id="settings-editor" data-form="ai" class="aim-direct-form" novalidate><fieldset ${isBusy('settings-ai') ? 'disabled' : ''}><div id="settings-error" class="settings-error" role="alert" ${SETTING_ERRORS.ai ? '' : 'hidden'}>${esc(SETTING_ERRORS.ai || '')}</div>${renderAISettings()}</fieldset></form>` : '';
-  const directGroup = direct ? (d.gateway_enabled ? settingsDetails('aim-direct', `Direct provider · ${esc(label)} (used when the route is direct)`, direct) : settingsGroup(`Direct provider · ${esc(label)}`, '', direct)) : '';
-  const litellm = aimConnection();
-  return route + aimPanel(d.gateway_enabled ? litellm + directGroup : `<div class="aim-direct-models" data-route="direct">${directGroup}</div>` + settingsDetails('aim-litellm', 'LiteLLM connection (for when you switch the route)', litellm), 'aim-set') + (aimNoCatalog(d) ? '' : aimPanel(aimHistoryGroup(), 'aim-set'));
-}
-function aimConnection() {
-  const c = aimData().connection || {}, [label, tone] = AIM_CONN[c.status] || AIM_CONN.UNKNOWN, t = AIM.tests.connection;
-  const error = t ? t.error : c.last_error;
-  return settingsGroup('LiteLLM', pill(label, tone), `${c.secret_storage === false ? '<div class="settings-notice">Key storage is unavailable until the server has a SECRET_KEY.</div>' : ''}<div class="settings-grid aim-conn-grid"><label class="field" for="aim-conn-base_url"><span>LiteLLM base URL</span>${inputF('aim-conn', 'base_url', c.base_url_saved || '', `type="url" placeholder="${attr(c.base_url_env || 'http://localhost:4000')}"`)}<span class="settings-help">${c.base_url_env && !c.base_url_saved ? `Using the server default ${esc(c.base_url_env)}.` : ''}</span></label><label class="field" for="aim-conn-api_key"><span>LiteLLM API key</span>${inputF('aim-conn', 'api_key', '', `type="password" autocomplete="off" spellcheck="false" placeholder="${attr(c.api_key_configured ? `Saved ${c.api_key_hint || ''}` : 'sk-…')}"`)}<span class="settings-help">Leave blank to keep the saved key.</span></label></div><div class="aim-conn-foot">${btn(isBusy('aim-conn') ? 'Saving…' : 'Save', 'aim-conn-save', {}, 'primary sm', isBusy('aim-conn'))}${btn(isBusy('aim-conn-test') ? 'Testing…' : 'Test Connection', 'aim-conn-test', {}, 'sm', isBusy('aim-conn-test'))}${c.api_key_configured ? btn('Remove saved key', 'aim-conn-key-remove', {}, 'sm ghost') : ''}</div>${error ? `<p class="settings-error" role="alert">${esc(error)}</p>` : ''}`);
+  const form = D.settings?.ai ? `<form id="settings-editor" data-form="ai" class="aim-direct-form" novalidate><fieldset ${isBusy('settings-ai') ? 'disabled' : ''}><div id="settings-error" class="settings-error" role="alert" ${SETTING_ERRORS.ai ? '' : 'hidden'}>${esc(SETTING_ERRORS.ai || '')}</div>${renderAISettings()}</fieldset></form>` : '';
+  return (form ? aimPanel(form, 'aim-set') : '') + aimPanel(aimHistoryGroup(), 'aim-set');
 }
 const AIM_HISTORY_SHOWN = 6;  // versions listed before "Show all"
 function aimHistoryGroup() {
@@ -671,8 +629,6 @@ const AI_MODELS_ACTIONS = {
     const m = aimModel(el.dataset.name) || {}, size = el.value === '' ? null : Number(el.value);
     return aimSave('aim-model', () => api(`/api/settings/ai/models/${encodeURIComponent(el.dataset.name)}`, { method: 'PUT', body: { revision: aimRev(), overrides: { ...(m.overrides || {}), embedding_dimensions: size } } }), 'Vector size saved');
   },
-  'aim-model-embedding': el => aimSave('aim-model', () => api(`/api/settings/ai/models/${encodeURIComponent(el.dataset.name)}`, { method: 'PUT', body: { revision: aimRev(), model_type: el.checked ? 'EMBEDDING' : 'CUSTOM' } }), 'Model type saved'),
-  'aim-sync': () => aimSave('aim-sync', async () => { AIM.tests.sync = await api('/api/settings/ai/models/sync', { method: 'POST' }); }, () => { const s = AIM.tests.sync || {}; return `${s.models ?? 0} models discovered${s.added?.length ? `, ${s.added.length} new` : ''}`; }),
   'aim-fb-edit': el => { const n = el.dataset.name; delete S.forms[`fb-${n}`]; AIM.fbEdit = AIM.fbEdit === n ? null : n; render(); },
   'aim-fb-save': async el => {
     const n = el.dataset.name, f = S.forms[`fb-${n}`] || {}, m = aimModel(n) || {};
@@ -684,7 +640,7 @@ const AI_MODELS_ACTIONS = {
   },
   'aim-model-remove': el => {
     const n = el.dataset.name;
-    if (!confirm(`Delete ${n} from Job Hunt OS? Its provider keeps it; you can restore it from Removed models.`)) return;
+    if (!confirm(`Delete ${n} from Job Hunt OS? You can restore it from Removed models.`)) return;
     AIM.refs = { ...(AIM.refs || {}) }; delete AIM.refs[n];
     let dropped = [];
     return aimSave('aim-model-remove', async () => {
@@ -704,7 +660,7 @@ const AI_MODELS_ACTIONS = {
   },
   'aim-or-preview': () => busy('aim-or-preview', async () => {
     const f = aimOrForm(), query = new URLSearchParams({ rank: f.rank });
-    for (const [key] of AIM_OR_NEEDS) if (f[key]) query.set(key, 'true');
+    for (const [key] of AIM_OR_NEEDS) if (f[key] && !(key === 'structured' && f.embedding)) query.set(key, 'true');  // embedding models write no JSON
     AIM.or = await api(`/api/settings/ai/openrouter/models?${query}`);
     AIM.orPicked = new Set();
   }),
@@ -721,14 +677,7 @@ const AI_MODELS_ACTIONS = {
       AIM.orOpen = false; AIM.or = null; AIM.orPicked = null;
     }, () => { const s = AIM.tests.orSync || {}; const n = s.added?.length || 0; return `${n} OpenRouter model${n === 1 ? '' : 's'} added${s.facts_changed ? ', details refreshed' : ''}`; });
   },
-  'aim-tier-model': el => aimSave('aim-tier', () => api(`/api/settings/ai/tiers/${encodeURIComponent(el.dataset.tier)}`, { method: 'PUT', body: { revision: aimRev(), litellm_model_name: el.value || null, enabled: true } }), `Tier ${el.dataset.tier} saved`),
-  'aim-conn-save': () => {
-    const f = S.forms['aim-conn'] || {}, body = {};
-    if ('base_url' in f) body.base_url = f.base_url; if (f.api_key) body.api_key = f.api_key;
-    return aimRun('aim-conn', async () => { await api('/api/settings/ai/connection', { method: 'PUT', body }); delete S.forms['aim-conn']; }, 'LiteLLM connection saved');
-  },
-  'aim-conn-key-remove': () => { if (!confirm('Remove the saved LiteLLM key?')) return; return aimRun('aim-conn', () => api('/api/settings/ai/connection', { method: 'PUT', body: { api_key: '' } }), 'Key removed'); },
-  'aim-conn-test': () => busy('aim-conn-test', async () => { AIM.tests.connection = await api('/api/settings/ai/test-connection', { method: 'POST' }); await aimLoad(); }, () => AIM.tests.connection?.label),
+  'aim-tier-model': el => aimSave('aim-tier', () => api(`/api/settings/ai/tiers/${encodeURIComponent(el.dataset.tier)}`, { method: 'PUT', body: { revision: aimRev(), model_name: el.value || null, enabled: true } }), `Tier ${el.dataset.tier} saved`),
   'aim-history-all': () => { AIM.historyAll = !AIM.historyAll; render(); },
   'aim-apply': () => busy('aim-apply', aimApplyNow, out => aimSaved('Applied', out)),
   'aim-discard': () => busy('aim-discard', async () => { await api('/api/settings/ai/discard', { method: 'POST' }); AIM.failed = null; delete S.forms.aiw; await aimLoad(); }, 'Changes undone'),

@@ -1,8 +1,7 @@
 """Model performance, computed from raw LLM request telemetry (llm_request_logs) and nothing else.
 
 Every figure here is an aggregate over rows app.services.llm_telemetry already wrote: there is no second telemetry
-store, and no model or gateway is called to produce them. The browser reads these numbers from Job Hunt OS and never
-talks to LiteLLM.
+store, and no model is called to produce them.
 
 Six transparent dimensions per group, deliberately *not* folded into one "AI quality score":
 
@@ -11,9 +10,8 @@ Six transparent dimensions per group, deliberately *not* folded into one "AI qua
 Rules a change has to keep:
 * NULL means unknown. A metric a provider did not report (time to first token, reasoning tokens, a price) is None and
   is left out of its own average; it is never zero and never estimated here. Counts say how many rows each rate used.
-* `tokens_per_sec` is derived only from provider-reported output tokens and a measured or gateway-reported duration
-  (time after the first token when TTFT is known, otherwise the model call's own duration). It is a per-request
-  median, and it is None when neither duration exists.
+* `tokens_per_sec` is derived only from provider-reported output tokens and the measured time after the
+  first token. It is a per-request median, and it is None when the time to first token is unknown.
 * Cost is the sum of known request costs. Unpriced requests are counted, never priced; per-task figures say how many
   tasks they cover.
 * Quality signals come from outcomes the system really stores (schema checks, reviewer decisions, corrections); a
@@ -43,14 +41,14 @@ from app.services.monitoring import off_configuration, percentile
 L = LLMRequestLog
 # Every column the aggregates read. Metadata and numbers only: never prompt or response text.
 COLUMNS = (L.id, L.created_at, L.user_id, L.stage, L.provider, L.model, L.requested_model, L.prompt_version,
-           L.status, L.error_type, L.retry_count, L.latency_ms, L.ttft_ms, L.generation_ms, L.queue_wait_ms,
-           L.gateway_overhead_ms, L.input_tokens, L.output_tokens, L.total_tokens, L.cache_read_tokens,
+           L.status, L.error_type, L.retry_count, L.latency_ms, L.ttft_ms, L.queue_wait_ms,
+           L.input_tokens, L.output_tokens, L.total_tokens, L.cache_read_tokens,
            L.reasoning_tokens, L.usage_source, L.estimated_context_tokens, L.context_window_size,
            L.context_utilization_percent, L.full_available_context_tokens, L.selected_context_tokens,
            L.estimated_cost, L.cost_source, L.structured_output_valid, L.structured_output_retry_count,
            L.validation_failure_reason, L.workflow_type, L.workflow_entity_id, L.worker_type, L.configured_model,
-           L.config_version, L.routing_tier, L.service_tier, L.fallback_used, L.escalated, L.escalation_reason,
-           L.confidence, L.model_group, L.routing_cause, L.retrieval_ms)
+           L.config_version, L.service_tier, L.escalated, L.escalation_reason,
+           L.confidence, L.routing_cause, L.retrieval_ms)
 
 GROUPINGS: dict[str, Callable[[Any], str]] = {
     "model": lambda r: r.model or r.requested_model or "unknown",
@@ -59,7 +57,6 @@ GROUPINGS: dict[str, Callable[[Any], str]] = {
     "stage": lambda r: r.stage or "OTHER",
     "prompt_version": lambda r: r.prompt_version or "unversioned",
     "config_version": lambda r: f"v{r.config_version}" if r.config_version is not None else "unrecorded",
-    "routing_tier": lambda r: r.routing_tier or "unrecorded",
     "service_tier": lambda r: r.service_tier or "unrecorded",
     "hour": lambda r: r.created_at.strftime("%Y-%m-%d %H:00"),
     "day": lambda r: r.created_at.strftime("%Y-%m-%d"),
@@ -73,13 +70,10 @@ UNSUPPORTED = {
             "an adapter reports it (llm_request_logs.ttft_ms); otherwise it stays unknown.",
     "tool_calls": "Workers make single-shot structured requests; no tool calls go through the LLM layer, so tool-call "
                   "success is not recorded.",
-    "reasoning_tokens": "Recorded only when the provider itemises them (OpenAI-shaped completion_tokens_details). "
-                        "Anthropic and Gemini direct calls do not.",
-    "generation_time": "Taken from LiteLLM's x-litellm-response-duration-ms and x-litellm-overhead-duration-ms "
-                       "headers; direct-provider requests do not report it.",
+    "reasoning_tokens": "Recorded only when the provider itemises them.",
     "queue_wait": "Measured as the wait for a worker's max-concurrency slot; with no limit set there is no queue "
                   "and nothing is recorded. Provider-side queueing is not observable.",
-    "service_tier": "Recorded when the response names one (OpenAI-style service_tier).",
+    "service_tier": "Recorded when the response names one.",
     "per_model_quality": "Reviewer scores, inbox corrections and user feedback are stored per worker/outcome, not "
                          "per model, so quality outcomes are not split by model.",
 }
@@ -103,8 +97,6 @@ def decode_rate(r: Any) -> float | None:
         return None
     if r.ttft_ms is not None and r.latency_ms is not None and r.latency_ms > r.ttft_ms:
         ms = r.latency_ms - r.ttft_ms
-    elif r.generation_ms:
-        ms = r.generation_ms
     else:
         return None
     return r.output_tokens / (ms / 1000)
@@ -150,12 +142,11 @@ def block(items: list[Any], seconds: float) -> dict[str, Any]:
     latencies = [r.latency_ms for r in items if r.latency_ms is not None]
     ok_latencies = [r.latency_ms for r in ok if r.latency_ms is not None]
     ttfts = [r.ttft_ms for r in items if r.ttft_ms is not None]
-    generations = [r.generation_ms for r in items if r.generation_ms is not None]
     waits = [r.queue_wait_ms for r in items if r.queue_wait_ms is not None]
     rates = [x for x in (decode_rate(r) for r in items) if x is not None]
     errors = Counter(r.error_type or "OTHER" for r in items if r.status == "FAILED")
     checked = [r for r in items if r.structured_output_valid is not None]
-    routed = [r for r in items if llm_telemetry.by_backup(r) is not None]
+    backups = sum(llm_telemetry.by_backup(r) for r in items)
     first_try = [r for r in items if not r.escalated]
     clean = [r for r in items if r.status != "FAILED" and not (r.retry_count or 0)
              and not (r.structured_output_retry_count or 0) and not r.escalated]
@@ -200,11 +191,9 @@ def block(items: list[Any], seconds: float) -> dict[str, Any]:
             "retry_rate": _rate(sum((r.retry_count or 0) > 0 for r in items), total),
             # Succeeded first time: no retry, no schema correction, no escalation. 1 − this is the retry cost.
             "retry_adjusted_success_rate": _rate(len(clean), total),
-            "fallback_requests": sum(llm_telemetry.by_backup(r) is True for r in routed),
-            "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) is True for r in routed), len(routed)),
-            "fallback_unknown": total - len(routed),
-            # Failover (app.services.failover) moved the request off a resting model before it was sent; the
-            # gateway's own fallback is fallback_rate above. Configuration mismatch: answered by another model than
+            "fallback_requests": backups, "fallback_rate": _rate(backups, len(ok)),
+            # Failover (app.services.failover) moved the request off a resting model before it was sent; a
+            # backup that answered after a failure is fallback_rate above. Configuration mismatch: answered by another model than
             # configured, over the requests where both are known (model_mismatch_samples).
             "failover_requests": sum(r.routing_cause == "FAILOVER" for r in items),
             "failover_rate": _rate(sum(r.routing_cause == "FAILOVER" for r in items), total),
@@ -221,7 +210,6 @@ def block(items: list[Any], seconds: float) -> dict[str, Any]:
             "p95_ms": percentile(latencies, 95), "p99_ms": percentile(latencies, 99),
             "successful_p50_ms": percentile(ok_latencies, 50), "successful_p95_ms": percentile(ok_latencies, 95),
             "ttft_p50_ms": percentile(ttfts, 50), "ttft_p95_ms": percentile(ttfts, 95), "ttft_samples": len(ttfts),
-            "generation_avg_ms": _avg(generations, 0), "generation_samples": len(generations),
             "queue_wait_p95_ms": percentile(waits, 95), "queue_wait_samples": len(waits),
             # Evidence retrieval before the call (llm_request_logs.retrieval_ms); unknown when none ran.
             "retrieval_p50_ms": percentile(retrievals, 50), "retrieval_p95_ms": percentile(retrievals, 95),

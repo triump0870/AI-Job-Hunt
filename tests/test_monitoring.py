@@ -1,21 +1,20 @@
 """LLM request telemetry, cost estimation and the Monitoring API.
 
-Telemetry is captured once in the shared LLM layer, so these tests drive LLMClient with fake provider SDKs and read
+Telemetry is captured once in the shared LLM layer, so these tests drive LLMClient against a fake OpenRouter and read
 back the llm_request_logs rows it wrote. They run on the default test database (SQLite or TEST_DATABASE_URL).
 """
 from dataclasses import replace
 import json
-import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-import google
 from app import auth
 from app.auth import CurrentUser
 from app.db import SessionLocal
@@ -26,8 +25,8 @@ from app.prompts.ranking import RANKING_PROMPT_VERSION
 from app.services import llm_telemetry, model_catalog, monitoring
 from app.services.llm import LLMCall, LLMClient, LLMConfigError, LLMContextOverflowError, LLMRateLimitError, \
     LLMResponseError, LLMTimeoutError
+from app.services.llm.providers import openrouter
 from app.settings import get_settings
-from job_hunt_agent import telemetry as adk_telemetry
 from tests.conftest import make_user
 
 RESUME = "Led platform teams at Acme, cut cloud cost by 40% and shipped Kubernetes migrations on AWS."
@@ -64,47 +63,68 @@ def client_for(user_id, provider, keys=None, **overrides):
     return LLMClient(overrides={"llm_provider": provider, **overrides}, keys=keys or {}, user_id=user_id)
 
 
-class FakeOpenAI:
-    """Stands in for the OpenAI SDK (also used for OpenRouter)."""
-    reply = {}
-    captured = {}
+class FakeReply:
+    """OpenRouter answering every request with one reply, or failing it."""
 
-    def __init__(self, **kwargs):
-        FakeOpenAI.captured["client"] = kwargs
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+    def __init__(self):
+        self.reply: dict = {}
+        self.sent: list[dict] = []
 
-    def create(self, **kwargs):
-        FakeOpenAI.captured["request"] = kwargs
-        if isinstance(FakeOpenAI.reply.get("raise"), Exception):
-            raise FakeOpenAI.reply["raise"]
-        usage = FakeOpenAI.reply.get("usage")
-        return SimpleNamespace(model=FakeOpenAI.reply.get("model"), usage=usage,
-                               choices=[SimpleNamespace(message=SimpleNamespace(content=FakeOpenAI.reply.get("content", '{"ok": true}')))])
+    def __call__(self, request):
+        self.sent.append(json.loads(request.content))
+        if "raise" in self.reply:
+            raise self.reply["raise"]
+        if "status" in self.reply:
+            return httpx.Response(self.reply["status"], json={"error": {"code": self.reply["status"],
+                                                                        "message": self.reply["error"]}})
+        return httpx.Response(200, json={
+            "id": "gen-1", "model": self.reply.get("model"), "usage": self.reply.get("usage"),
+            "choices": [{"message": {"content": self.reply.get("content", '{"ok": true}')}}]})
 
 
 @pytest.fixture
-def fake_openai(monkeypatch):
-    FakeOpenAI.reply, FakeOpenAI.captured = {}, {}
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
-    return FakeOpenAI
+def fake(monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_max_retries", 0)
+    monkeypatch.setattr(get_settings(), "openrouter_fallback_models", "")
+    fake = FakeReply()
+    openrouter.use_transport(httpx.MockTransport(fake))
+    yield fake
+    openrouter.use_transport(None)
 
 
-def openai_usage(prompt, completion, cached=None, cost=None):
-    extra = {"cost": cost} if cost is not None else {}
-    return SimpleNamespace(prompt_tokens=prompt, completion_tokens=completion, model_extra=extra,
-                           prompt_tokens_details=SimpleNamespace(cached_tokens=cached))
+def paid(user_id, model="vendor/luna"):
+    return client_for(user_id, "openrouter", {"openrouter": "k"}, model=model, require_free=False)
+
+
+def usage(prompt, completion, cached=None, cost=None):
+    return {"prompt_tokens": prompt, "completion_tokens": completion, **({"cost": cost} if cost is not None else {}),
+            "prompt_tokens_details": {"cached_tokens": cached}}
+
+
+@pytest.fixture
+def prices(tmp_path, monkeypatch):
+    path = tmp_path / "prices.json"
+    path.write_text(json.dumps({"models": [{
+        "provider": "openrouter", "model": "vendor/luna", "effective_from": "2026-09-17", "context_window": 1_050_000,
+        "input_cost_per_million": 0.2, "cached_input_cost_per_million": 0.02, "output_cost_per_million": 1.2,
+        "long_context_threshold_tokens": 272_000, "long_context_input_cost_per_million": 0.4,
+        "long_context_output_cost_per_million": 1.8}]}))
+    monkeypatch.setattr(get_settings(), "model_catalog_file", str(path))
+    model_catalog.reload()
+    yield
+    model_catalog.reload()
 
 
 # ───────────── tokens, latency, provider and model ─────────────
 
-def test_openai_usage_latency_model_and_cost_are_recorded(user_id, fake_openai):
-    fake_openai.reply = {"model": "gpt-5.6-luna-2026-09-01", "usage": openai_usage(1200, 300, cached=200)}
+def test_usage_latency_model_and_cost_are_recorded(user_id, fake, prices):
+    fake.reply = {"model": "vendor/luna-2026-09-01", "usage": usage(1200, 300, cached=200)}
     # Usage recording is the subject here, not the ranking contract: the fake answers {"ok": true}.
-    result = client_for(user_id, "openai", {"openai": "sk-test"}, model="gpt-5.6-luna").generate_prompt(
-        replace(ranking_prompt(), output_schema=None), LLMCall(workflow_type="job", entity_id=7))
+    result = paid(user_id).generate_prompt(replace(ranking_prompt(), output_schema=None),
+                                           LLMCall(workflow_type="job", entity_id=7))
     assert result.data == {"ok": True}
     log, = logs_for(user_id)
-    assert (log.provider, log.requested_model, log.model) == ("openai", "gpt-5.6-luna", "gpt-5.6-luna-2026-09-01")
+    assert (log.provider, log.requested_model, log.model) == ("openrouter", "vendor/luna", "vendor/luna-2026-09-01")
     assert (log.input_tokens, log.output_tokens, log.total_tokens, log.cache_read_tokens) == (1200, 300, 1500, 200)
     assert log.usage_source == "provider_reported" and log.cached is True
     assert log.latency_ms is not None and log.latency_ms >= 0 and log.completed_at >= log.created_at
@@ -114,11 +134,11 @@ def test_openai_usage_latency_model_and_cost_are_recorded(user_id, fake_openai):
     assert (log.workflow_type, log.workflow_entity_id) == ("job", 7)
 
 
-def test_cost_uses_the_catalog_with_cached_and_long_context_rates(user_id, fake_openai):
-    fake_openai.reply = {"model": "gpt-5.6-luna", "usage": openai_usage(1200, 300, cached=200)}
-    client_for(user_id, "openai", {"openai": "sk-test"}, model="gpt-5.6-luna").generate_json("s", "FIT_ANALYSIS\n")
-    fake_openai.reply = {"model": "gpt-5.6-luna", "usage": openai_usage(300_000, 1000)}
-    client_for(user_id, "openai", {"openai": "sk-test"}, model="gpt-5.6-luna").generate_json("s", "FIT_ANALYSIS\n")
+def test_cost_uses_the_catalog_with_cached_and_long_context_rates(user_id, fake, prices):
+    fake.reply = {"model": "vendor/luna", "usage": usage(1200, 300, cached=200)}
+    paid(user_id).generate_json("s", "FIT_ANALYSIS\n")
+    fake.reply = {"model": "vendor/luna", "usage": usage(300_000, 1000)}
+    paid(user_id).generate_json("s", "FIT_ANALYSIS\n")
     short, long = logs_for(user_id)
     # 1,000 uncached × $0.20 + 200 cached × $0.02 + 300 output × $1.20, per million tokens.
     assert short.estimated_cost == Decimal("0.00056400") and short.cost_source == "pricing_table"
@@ -128,57 +148,24 @@ def test_cost_uses_the_catalog_with_cached_and_long_context_rates(user_id, fake_
     assert long.context_window_size == 1_050_000 and long.context_utilization_percent == pytest.approx(28.57, abs=0.01)
 
 
-def test_free_models_cost_zero_and_unknown_models_cost_null(user_id, fake_openai, monkeypatch):
-    fake_openai.reply = {"model": "openrouter/free", "usage": openai_usage(500, 50, cost=0.02)}
-    client_for(user_id, "openrouter", {"openrouter": "k"}, model="openrouter/free").generate_json("s", "FOLLOW_UP\n")
-    fake_openai.reply = {"model": "gpt-9-unreleased", "usage": openai_usage(500, 50)}
-    client_for(user_id, "openai", {"openai": "k"}, model="gpt-9-unreleased").generate_json("s", "FOLLOW_UP\n")
+def test_free_models_cost_zero_and_unknown_models_cost_null(user_id, fake):
+    fake.reply = {"model": "openrouter/free", "usage": usage(500, 50, cost=0.02)}
+    paid(user_id, "openrouter/free").generate_json("s", "FOLLOW_UP\n")
+    fake.reply = {"model": "vendor/unreleased", "usage": usage(500, 50)}
+    paid(user_id, "vendor/unreleased").generate_json("s", "FOLLOW_UP\n")
     free, unknown = logs_for(user_id)
     assert (free.estimated_cost, free.cost_source) == (Decimal(0), "free")
     assert (unknown.estimated_cost, unknown.cost_source) == (None, "unknown")
     assert unknown.context_window_size is None and unknown.context_utilization_percent is None
 
 
-def test_openrouter_reports_its_own_cost_and_usage_accounting_is_requested(user_id, fake_openai):
-    fake_openai.reply = {"model": "anthropic/claude-sonnet-5", "usage": openai_usage(2000, 100, cost=0.0071)}
-    client_for(user_id, "openrouter", {"openrouter": "k"}, model="anthropic/claude-sonnet-5",
-               require_free=False).generate_json("s", "REVIEW_RESUME\n")
+def test_openrouter_reports_its_own_cost_and_usage_accounting_is_requested(user_id, fake):
+    fake.reply = {"model": "anthropic/claude-sonnet-5", "usage": usage(2000, 100, cost=0.0071)}
+    paid(user_id, "anthropic/claude-sonnet-5").generate_json("s", "REVIEW_RESUME\n")
     log, = logs_for(user_id)
     assert (log.estimated_cost, log.cost_source) == (Decimal("0.00710000"), "provider_reported")
-    assert fake_openai.captured["request"]["extra_body"]["usage"] == {"include": True}
+    assert fake.sent[0]["usage"] == {"include": True}
     assert log.context_window_size == 1_000_000
-
-
-def test_anthropic_cache_tokens_and_cost(user_id, monkeypatch):
-    class FakeAnthropic:
-        def __init__(self, **kwargs):
-            self.messages = SimpleNamespace(create=lambda **_: SimpleNamespace(
-                model="claude-sonnet-5", content=[SimpleNamespace(text='{"score": 90}')],
-                usage=SimpleNamespace(input_tokens=1000, output_tokens=200, cache_read_input_tokens=5000,
-                                      cache_creation_input_tokens=0)))
-
-    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=FakeAnthropic))
-    client_for(user_id, "anthropic", {"anthropic": "k"}, model="claude-sonnet-5").generate_json("s", "REVIEW_RESUME\n")
-    log, = logs_for(user_id)
-    assert (log.input_tokens, log.output_tokens, log.cache_read_tokens) == (6000, 200, 5000)
-    # 1,000 × $2 + 200 × $10 + 5,000 cached × $0.20, per million tokens.
-    assert log.estimated_cost == Decimal("0.00500000") and log.stage == "OTHER"
-
-
-def test_gemini_usage_metadata_is_recorded(user_id, monkeypatch):
-    class FakeClient:
-        def __init__(self, **kwargs):
-            self.models = SimpleNamespace(generate_content=lambda **_: SimpleNamespace(
-                text='{"draft": "hi"}', model_version="gemini-2.5-flash",
-                usage_metadata=SimpleNamespace(prompt_token_count=800, candidates_token_count=100,
-                                               cached_content_token_count=None)))
-
-    monkeypatch.setattr(google, "genai", SimpleNamespace(Client=FakeClient), raising=False)
-    result = client_for(user_id, "gemini", {"gemini": "k"}, model="gemini-2.5-flash").generate_json("s", "FOLLOW_UP\n")
-    assert result == {"draft": "hi"}
-    log, = logs_for(user_id)
-    assert (log.provider, log.model, log.input_tokens, log.output_tokens) == ("gemini", "gemini-2.5-flash", 800, 100)
-    assert log.estimated_cost == Decimal("0.00049000") and log.context_window_size == 1_048_576
 
 
 def test_the_mock_provider_is_estimated_and_free(user_id):
@@ -193,18 +180,18 @@ def test_the_mock_provider_is_estimated_and_free(user_id):
 def test_the_catalog_uses_the_entry_in_effect(tmp_path, monkeypatch):
     path = tmp_path / "catalog.json"
     path.write_text(json.dumps({"models": [
-        {"provider": "openai", "model": "demo", "input_cost_per_million": 1, "output_cost_per_million": 2,
+        {"provider": "openrouter", "model": "demo", "input_cost_per_million": 1, "output_cost_per_million": 2,
          "effective_from": "2026-01-01"},
-        {"provider": "openai", "model": "demo", "input_cost_per_million": 10, "output_cost_per_million": 20,
+        {"provider": "openrouter", "model": "demo", "input_cost_per_million": 10, "output_cost_per_million": 20,
          "effective_from": "2026-06-01"}]}))
     monkeypatch.setattr(get_settings(), "model_catalog_file", str(path))
     model_catalog.reload()
     try:
-        old = model_catalog.estimate_cost("openai", "demo", input_tokens=1_000_000, output_tokens=0, at=datetime(2026, 3, 1))
-        new = model_catalog.estimate_cost("openai", "demo", input_tokens=1_000_000, output_tokens=0, at=datetime(2026, 7, 1))
-        before = model_catalog.estimate_cost("openai", "demo", input_tokens=1, output_tokens=1, at=datetime(2025, 1, 1))
+        old = model_catalog.estimate_cost("openrouter", "demo", input_tokens=1_000_000, output_tokens=0, at=datetime(2026, 3, 1))
+        new = model_catalog.estimate_cost("openrouter", "demo", input_tokens=1_000_000, output_tokens=0, at=datetime(2026, 7, 1))
+        before = model_catalog.estimate_cost("openrouter", "demo", input_tokens=1, output_tokens=1, at=datetime(2025, 1, 1))
         assert (old.cost, new.cost, before.cost) == (Decimal(1), Decimal(10), None)
-        missing = model_catalog.estimate_cost("openai", "demo", input_tokens=None, output_tokens=5)
+        missing = model_catalog.estimate_cost("openrouter", "demo", input_tokens=None, output_tokens=5)
         assert missing.cost is None and missing.source == "unknown"  # no tokens, no guess
     finally:
         model_catalog.reload()
@@ -281,24 +268,25 @@ def test_structured_output_failures_are_recorded_and_the_error_reaches_the_calle
     assert "missing overall_fit_score" in first.error_message
 
 
-@pytest.mark.parametrize("raised,expected_error,error_type", [
-    (type("APITimeoutError", (Exception,), {})("timed out"), LLMTimeoutError, "TIMEOUT"),
-    (type("RateLimitError", (Exception,), {"status_code": 429})("slow down"), LLMRateLimitError, "RATE_LIMIT"),
-    (Exception("This model's maximum context length is 128000 tokens"), LLMContextOverflowError, "CONTEXT_OVERFLOW"),
+@pytest.mark.parametrize("reply,expected_error,error_type", [
+    ({"raise": httpx.ReadTimeout("timed out")}, LLMTimeoutError, "TIMEOUT"),
+    ({"status": 429, "error": "slow down"}, LLMRateLimitError, "RATE_LIMIT"),
+    ({"status": 400, "error": "This model's maximum context length is 128000 tokens"}, LLMContextOverflowError,
+     "CONTEXT_OVERFLOW"),
 ])
-def test_provider_failures_are_classified(user_id, fake_openai, raised, expected_error, error_type):
-    fake_openai.reply = {"raise": raised}
+def test_provider_failures_are_classified(user_id, fake, reply, expected_error, error_type):
+    fake.reply = reply
     with pytest.raises(expected_error):
-        client_for(user_id, "openai", {"openai": "k"}, model="gpt-5.6-luna").generate_json("s", "TAILOR_RESUME\n")
+        paid(user_id).generate_json("s", "TAILOR_RESUME\n")
     log, = logs_for(user_id)
     assert (log.status, log.error_type, log.input_tokens) == ("FAILED", error_type, None)
     assert log.usage_source == "none" and log.estimated_context_tokens > 0  # context is known even without usage
 
 
-def test_invalid_json_and_configuration_errors(user_id, fake_openai):
-    fake_openai.reply = {"content": "I cannot answer in JSON", "usage": openai_usage(100, 20)}
+def test_invalid_json_and_configuration_errors(user_id, fake):
+    fake.reply = {"content": "I cannot answer in JSON", "usage": usage(100, 20)}
     with pytest.raises(LLMResponseError):
-        client_for(user_id, "openai", {"openai": "k"}, model="gpt-5.6-luna").generate_json("s", "FIT_ANALYSIS\n")
+        paid(user_id).generate_json("s", "FIT_ANALYSIS\n")
     with pytest.raises(LLMConfigError):
         client_for(user_id, "openrouter", {}, model="openrouter/free").generate_json("s", "FIT_ANALYSIS\n")
     invalid, config = logs_for(user_id)
@@ -306,10 +294,11 @@ def test_invalid_json_and_configuration_errors(user_id, fake_openai):
     assert (config.error_type, config.cost_source, config.estimated_cost) == ("CONFIGURATION", "not_sent", Decimal(0))
 
 
-def test_secrets_are_redacted_and_prompts_are_not_stored_unless_debugging(user_id, fake_openai, monkeypatch):
-    fake_openai.reply = {"raise": Exception("401 invalid key sk-or-v1-abcdef1234567890abcdef Authorization: Bearer abc.def.ghi123")}
+def test_secrets_are_redacted_and_prompts_are_not_stored_unless_debugging(user_id, fake, monkeypatch):
+    fake.reply = {"status": 400, "error": "invalid key sk-or-v1-abcdef1234567890abcdef "
+                                         "Authorization: Bearer abc.def.ghi123"}
     with pytest.raises(Exception):
-        client_for(user_id, "openai", {"openai": "k"}, model="gpt-5.6-luna").generate_prompt(ranking_prompt())
+        paid(user_id).generate_prompt(ranking_prompt())
     failed, = logs_for(user_id)
     assert "sk-or-v1-abcdef" not in failed.error_message and "abc.def.ghi123" not in failed.error_message
     assert "[redacted]" in failed.error_message
@@ -321,15 +310,15 @@ def test_secrets_are_redacted_and_prompts_are_not_stored_unless_debugging(user_i
     assert RESUME in debugged.debug_prompt and "overall_fit_score" in debugged.debug_response
 
 
-def test_telemetry_failure_never_breaks_the_llm_request(user_id, fake_openai, monkeypatch):
+def test_telemetry_failure_never_breaks_the_llm_request(user_id, fake, monkeypatch):
     def broken(entry):
         raise RuntimeError("database is down")
 
     monkeypatch.setattr(llm_telemetry, "persist", broken)
     assert client_for(user_id, "mock").generate_prompt(ranking_prompt()).data["overall_fit_score"] == 80
-    fake_openai.reply = {"raise": type("APITimeoutError", (Exception,), {})("slow")}
+    fake.reply = {"raise": httpx.ReadTimeout("slow")}
     with pytest.raises(LLMTimeoutError):  # the request's own error, not the telemetry error
-        client_for(user_id, "openai", {"openai": "k"}, model="gpt-5.6-luna").generate_json("s", "FIT_ANALYSIS\n")
+        paid(user_id).generate_json("s", "FIT_ANALYSIS\n")
 
     def failing_sessions():
         raise RuntimeError("no connection")
@@ -347,33 +336,6 @@ def test_telemetry_can_be_turned_off(user_id, monkeypatch):
     monkeypatch.setattr(get_settings(), "llm_telemetry_enabled", False)
     client_for(user_id, "mock").generate_prompt(ranking_prompt())
     assert logs_for(user_id) == []
-
-
-def test_adk_agent_calls_are_recorded_through_the_same_pipeline(monkeypatch):
-    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "false")
-    ctx = SimpleNamespace(invocation_id=uuid.uuid4().hex, agent_name="job_fit_ranker")
-    request = SimpleNamespace(model="gemini-2.5-flash", contents=[SimpleNamespace(parts=[SimpleNamespace(text="Rank job 5")])],
-                              config=SimpleNamespace(system_instruction="You are a ranker."))
-    response = SimpleNamespace(model_version="gemini-2.5-flash", content=SimpleNamespace(parts=[SimpleNamespace(text="done")]),
-                               usage_metadata=SimpleNamespace(prompt_token_count=1000, candidates_token_count=40,
-                                                              cached_content_token_count=None), error_code=None)
-    adk_telemetry.before_model(ctx, request)
-    adk_telemetry.after_model(ctx, response)
-    with SessionLocal() as db:
-        log = db.scalars(select(LLMRequestLog).where(LLMRequestLog.workflow_type == "agent")
-                         .order_by(LLMRequestLog.id.desc())).first()
-    assert (log.stage, log.provider, log.input_tokens, log.output_tokens) == ("RANKER", "gemini", 1000, 40)
-    assert log.estimated_cost == Decimal("0.00040000") and log.prompt_version
-
-    ctx2 = SimpleNamespace(invocation_id=uuid.uuid4().hex, agent_name="resume_reviewer")
-    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
-    adk_telemetry.before_model(ctx2, request)
-    adk_telemetry.on_model_error(ctx2, request, TimeoutError("deadline exceeded"))
-    with SessionLocal() as db:
-        failed = db.scalars(select(LLMRequestLog).where(LLMRequestLog.workflow_type == "agent")
-                            .order_by(LLMRequestLog.id.desc())).first()
-    assert (failed.stage, failed.provider, failed.status, failed.error_type) == ("REVIEWER", "vertex_ai", "FAILED", "TIMEOUT")
-    assert failed.estimated_cost is None  # Vertex AI prices are not in the catalog: unknown, not guessed
 
 
 # ───────────── retention ─────────────
@@ -425,7 +387,7 @@ def test_monitoring_api_summarises_filters_and_isolates_accounts(user_id, signed
         db.add(job_row)
         db.flush()
         rows = [add_log_row(user_id, workflow_type="job", workflow_entity_id=job_row.id, latency_ms=1000),
-                add_log_row(user_id, stage="TAILOR", provider="anthropic", model="claude-sonnet-5",
+                add_log_row(user_id, stage="TAILOR", provider="mock", model="claude-sonnet-5",
                             requested_model="claude-sonnet-5", estimated_cost=Decimal("0.05"), cost_source="pricing_table",
                             input_tokens=30000, output_tokens=2000, total_tokens=32000, estimated_context_tokens=30000,
                             context_window_size=1_000_000, context_utilization_percent=3.0, latency_ms=4000,
@@ -450,7 +412,7 @@ def test_monitoring_api_summarises_filters_and_isolates_accounts(user_id, signed
 
     assert client.get("/api/monitoring/summary", params={"stage": "TAILOR"}).json()["requests"] == 1
     assert client.get("/api/monitoring/summary", params={"status": "FAILED"}).json()["requests"] == 1
-    assert client.get("/api/monitoring/summary", params={"provider": "anthropic"}).json()["estimated_cost"] == 0.05
+    assert client.get("/api/monitoring/summary", params={"provider": "mock"}).json()["estimated_cost"] == 0.05
     assert client.get("/api/monitoring/summary", params={"job_id": job_id}).json()["requests"] == 1
 
     dash = client.get("/api/monitoring/dashboard").json()
@@ -462,7 +424,7 @@ def test_monitoring_api_summarises_filters_and_isolates_accounts(user_id, signed
     assert dash["context"]["near_limit_requests"] == 1 and dash["context"]["unknown_window"] == 1
     assert {e["error_type"]: e["requests"] for e in dash["errors"]["by_type"]}["SCHEMA_VALIDATION"] == 1
     assert dash["latency"]["overall"]["p99_latency_ms"] == 9000 and len(dash["timeseries"]) >= 7
-    assert "anthropic" in dash["options"]["providers"]
+    assert "mock" in dash["options"]["providers"]
 
     models = client.get("/api/monitoring/models").json()["models"]
     assert models[0]["model"] == "claude-sonnet-5" and models[0]["estimated_cost"] == 0.05
@@ -592,10 +554,10 @@ def test_every_llm_call_writes_a_log_line_that_opens_its_prompt_and_response(use
     assert RESUME in linked["payload"]["prompt"] and "overall_fit_score" in linked["payload"]["response"]
 
 
-def test_a_failed_llm_call_is_one_error_line_not_two(user_id, fake_openai):
-    fake_openai.reply = {"raise": Exception("upstream exploded")}
+def test_a_failed_llm_call_is_one_error_line_not_two(user_id, fake):
+    fake.reply = {"status": 400, "error": "upstream exploded"}
     with pytest.raises(Exception):
-        client_for(user_id, "openai", {"openai": "k"}, model="gpt-5.6-luna").generate_prompt(ranking_prompt())
+        paid(user_id).generate_prompt(ranking_prompt())
     lines = log_lines(user_id)
     assert [(l.category, l.level) for l in lines] == [("LLM", "ERROR")], "the generic API failure line is not repeated"
     assert lines[0].details["captured"] is False

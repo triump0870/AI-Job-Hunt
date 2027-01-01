@@ -189,9 +189,9 @@ NODES: tuple[Node, ...] = (
     # The retrieval indexer (app.services.rag_index): embeds verified evidence and saved answers. An embedding model
     # makes vectors, not text, and sends no prompt, so this is not an AI node; the call is an external one.
     Node("retrieval_index", "Retrieval index", (ASYNC, EXT), "Embeds your verified evidence and saved answers through "
-         "the LiteLLM embeddings endpoint, so retrieval can find them by meaning. Off unless RAG_VECTOR_ENABLED; it "
+         "OpenRouter, so retrieval can find them by meaning. Off unless RAG_VECTOR_ENABLED; it "
          "never generates text, and what a job may use is still decided in code.", "support", (4, -1),
-         external=(ExternalMatch("LITELLM", "embed_documents"),), monitoring_tab="external", workers_tab="indexing",
+         external=(ExternalMatch("OPENROUTER", "embed_documents"),), monitoring_tab="external", workers_tab="indexing",
          screen="knowledge"),
     # The qualification graph (app.agents.qualification, QUALIFICATION_GRAPH_MODE): a conductor over the intake row.
     # It admits a job first, then hands it to recovery, parsing and ranking through their own task rows and waits;

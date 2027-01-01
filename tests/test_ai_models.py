@@ -1,4 +1,4 @@
-"""Settings → AI Models: connection, discovery, seeding, draft edits, validation, preview/apply, versions, rollback."""
+"""AI Orchestration → Models & routing: seeding, draft edits, validation, preview/apply, versions, rollback."""
 import json
 import uuid
 
@@ -11,8 +11,6 @@ from app.main import app
 from app.models import (
     AIConfigAuditEntry,
     AIConfigVersion,
-    AIModel,
-    LiteLLMConnection,
     WorkerModelConfig,
 )
 from app.services import ai_model_config as config
@@ -20,7 +18,7 @@ from app.services import model_resolution
 from app.services.ai_workers import WORKERS
 from app.services.model_resolution import resolve, resolve_model
 from app.settings import get_settings
-from tests.litellm_fake import MASTER_KEY, Account, deployment, embedding_deployment
+from tests.openrouter_fake import API_KEY, Account
 
 
 def audit_entries(account):
@@ -34,174 +32,60 @@ def snapshot(**workers):
                        "off": {"enabled": False}},
             "tiers": {"FAST": {"model": "fast", "enabled": True}, "PRIMARY_REASONING": {"model": "mid", "enabled": True},
                       "DEEP_REVIEW": {"model": "deep", "enabled": True}, "EMPTY": {"model": None, "enabled": True}},
-            "schema": 2, "routing": {"send_metadata": True}, "workers": workers}
-
-
-# ───────────── hosting: the Local / Cloud tag ─────────────
-@pytest.mark.parametrize(("name", "provider", "underlying", "expected"), [
-    ("ollama_chat/qwen2.5:14b", "ollama_chat", "qwen2.5:14b", "LOCAL"),
-    ("phi4:latest", "ollama", "phi4:latest", "LOCAL"),
-    ("beam:cloud", "ollama", "beam:cloud", "CLOUD"),  # Ollama's provider, but it runs on Ollama's servers
-    ("nemotron-3-nano:30b-cloud-Ro", "ollama", "nemotron-3-nano:30b-cloud", "CLOUD"),  # an alias of a hosted model
-    ("gpt-oss:20b-cloud", None, "gpt-oss:20b-cloud", "CLOUD"),
-    ("groq/openai/gpt-oss-120b", "groq", "openai/gpt-oss-120b", "CLOUD"),
-    ("poolside/laguna-s-2.1:free", "poolside", "laguna-s-2.1:free", "CLOUD"),
-    ("cloudy-local", "ollama", "cloudy:7b", "LOCAL"),  # "cloud" in a name is not the hosted-model suffix
-    ("Groq", "litellm", "complexity_router", None),  # a router's tiers can mix both
-    ("gpt-oss:20b", None, "gpt-oss:20b", None),  # nobody reported a provider: unknown, not guessed
-    ("vllm-box", "hosted_vllm", "m", None),  # could be anywhere
-    ("local-cloud", "ollama_chat", "qwen2.5:14b", "LOCAL"),  # only the alias says cloud
-    ("my-cloud", "ollama", "qwen2.5:14b", "LOCAL"),
-    ("studio", "lm_studio", "m-cloud", "LOCAL"),  # Ollama's naming says nothing about another engine
-])
-def test_model_hosting_says_where_a_model_runs(name, provider, underlying, expected):
-    row = AIModel(litellm_model_name=name, provider=provider, underlying_model=underlying, model_type="CUSTOM")
-    assert config.model_hosting(row) == expected
-
-
-def test_hosting_is_shown_but_is_not_part_of_the_versioned_snapshot():
-    row = AIModel(litellm_model_name="m", provider="ollama", underlying_model="m", model_type="CUSTOM")
-    assert "hosting" not in config.model_snapshot(row)  # a derived label must never read as a pending config change
+            "schema": 2, "workers": workers}
 
 
 # ───────────── resolution: FIXED, TIER ─────────────
 
-def test_fixed_and_tier_modes_resolve_to_litellm_model_names():
+def test_fixed_and_tier_modes_resolve_to_model_names():
     snap = snapshot(RANKER={"mode": "FIXED", "primary_model": "deep"}, TAILOR={"mode": "TIER", "tier": "FAST"})
     assert resolve_model(snap, "RANKER") == ("deep", "deep", None)
     assert resolve_model(snap, "TAILOR") == ("fast", "FAST", None)
-
-
-def test_a_router_set_up_in_litellm_is_one_more_model(account, litellm):
-    litellm.deployments.append(deployment("My router", "auto_router/complexity_router", complexity_router_config={
-        "tiers": {"SIMPLE": ["tier-1-fast"]}}))
-    account.call("POST", "/models/sync")
-    model = {m["name"]: m for m in account.get("")["models"]}["My router"]
-    assert model["hosting"] is None and model["model_type"] == "CUSTOM"
-    account.worker("RANKER", model_mode="FIXED", primary_model="My router")
-    assert account.apply()["status"] == "APPLIED"
-    assert model_resolution.get(account.user_id, "RANKER").model == "My router"
 
 
 def test_the_auto_router_can_no_longer_be_chosen(account):
     account.call("PUT", "/workers/RANKER", expect=422, json={"model_mode": "AUTO_ROUTER"})
     account.call("PUT", "/routing", expect=404, json={"auto_router_enabled": True})
 
-def test_unusable_assignments_resolve_to_nothing_with_a_reason(monkeypatch):
+
+def test_unusable_assignments_resolve_to_nothing_with_a_reason():
     snap = snapshot(RANKER={"mode": "FIXED", "primary_model": "off"}, TAILOR={"mode": "TIER", "tier": "EMPTY"},
                     REVIEWER={"mode": "TIER", "tier": "MISSING"})
     assert resolve_model(snap, "RANKER")[0] is None and "disabled" in resolve_model(snap, "RANKER")[2]
     assert resolve_model(snap, "TAILOR")[2] == "tier EMPTY has no model"
     assert resolve_model(snap, "REVIEWER")[2] == "tier MISSING does not exist"
-    monkeypatch.setattr(get_settings(), "litellm_default_model", "env-default")
-    worker = resolve(snap, "TAILOR")
-    assert worker.model == "env-default" and "LITELLM_DEFAULT_MODEL" in worker.note
+    worker = resolve(snap, "FOLLOWUP", default=("the/default", "its/backup"))  # nobody assigned it a model
+    assert (worker.model, worker.chain()) == ("the/default", ["its/backup"])
+    worker = resolve(snap, "TAILOR", default=("the/default",))  # assigned, but unusable: nothing takes its place
+    assert worker.model is None and worker.note == "tier EMPTY has no model"
 
 
-# ───────────── connection ─────────────
+# ───────────── the first configuration ─────────────
 
-def test_connection_test_reports_reachability_authentication_discovery_and_latency(account):
-    out = account.call("POST", "/test-connection")
-    assert out["status"] == "CONNECTED" and out["label"] == "Connected"
-    assert out["reachable"] and out["authenticated"] and out["discovery"] and out["models"] == 4
-    assert out["litellm_version"] == "1.102.1" and out["latency_ms"] is not None
-    assert account.get("")["connection"]["status"] == "CONNECTED"
-
-
-def test_connection_failures_are_classified(account, litellm):
-    account.call("PUT", "/connection", json={"api_key": "sk-wrong-key-000000"})
-    assert account.call("POST", "/test-connection")["label"] == "Authentication failed"
-    litellm.down = True
-    assert account.call("POST", "/test-connection")["label"] == "LiteLLM unavailable"
-    account.call("PUT", "/connection", json={"base_url": "not a url"}, expect=422)
-
-
-def test_the_litellm_key_is_encrypted_and_never_returned(account):
-    body = json.dumps(account.get(""))
-    assert MASTER_KEY not in body and account.get("")["connection"]["api_key_configured"] is True
-    assert account.get("")["connection"]["api_key_hint"] == "…3456"
-    with SessionLocal() as db:
-        row = db.scalar(select(LiteLLMConnection).where(LiteLLMConnection.user_id == account.user_id))
-        assert row.api_key_enc and MASTER_KEY not in row.api_key_enc
-        audit = db.scalars(select(AIConfigAuditEntry).where(AIConfigAuditEntry.user_id == account.user_id)).all()
-        assert MASTER_KEY not in json.dumps([a.changes for a in audit])
-
-
-# ───────────── discovery and the registry ─────────────
-
-def test_discovery_records_reported_facts_and_leaves_the_rest_unknown(account):
-    out = account.call("POST", "/models/sync")
-    assert out["models"] == 4 and set(out["added"]) == {"cloud-mini"}  # the tiers were seeded from .env
-    models = {m["name"]: m for m in account.get("")["models"]}
-    fast = models["tier-1-fast"]
-    assert (fast["provider"], fast["underlying_model"]) == ("ollama_chat", "llama3.2:3b")
-    assert fast["context_window"] == 8192 and fast["max_context_window"] == 131072  # num_ctx vs Ollama's maximum
-    assert fast["supports_tools"] is True and fast["supports_reasoning"] is False  # Ollama reported capabilities
-    assert fast["supports_structured_output"] is True  # Ollama constrains decoding to JSON
-    assert models["tier-2-reasoning"]["supports_reasoning"] is True
-    assert models["tier-3-review"]["max_context_window"] == 32768
-    cloud = models["cloud-mini"]
-    assert cloud["supports_structured_output"] is True and cloud["context_window"] == 128000
-    assert cloud["supports_reasoning"] is None and cloud["supports_vision"] is None  # not reported: unknown
-    assert "RANKER" in fast["used_by"] or "INBOX_CLASSIFIER" in fast["used_by"]
-
-
-def test_a_model_that_leaves_litellm_is_marked_not_present(account, litellm):
-    account.call("POST", "/models/sync")
-    litellm.deployments = [d for d in litellm.deployments if d["model_name"] != "cloud-mini"]
-    out = account.call("POST", "/models/sync")
-    assert out["missing"] == ["cloud-mini"]
-    assert {m["name"]: m for m in account.get("")["models"]}["cloud-mini"]["present_in_litellm"] is False
-
-
-# ───────────── seeding from existing settings ─────────────
-
-def test_seeding_imports_existing_stage_models_in_gateway_mode(anonymous, litellm, monkeypatch):
-    settings = get_settings()
-    monkeypatch.setattr(settings, "llm_provider", "litellm")
-    monkeypatch.setattr(settings, "rank_model", "legacy-rank")
-    monkeypatch.setattr(settings, "review_model", "legacy-review")
+def test_a_new_account_starts_with_workers_on_the_default_model(anonymous, openrouter, monkeypatch):
+    monkeypatch.setattr(get_settings(), "llm_provider", "openrouter")
     client = TestClient(app)
     user = client.post("/api/auth/signup", json={"email": f"seed-{uuid.uuid4().hex}@example.com",
                                                  "password": "a password for tests",
                                                  "confirm_password": "a password for tests"}).json()["user"]
     data = client.get("/api/settings/ai").json()
     workers = {w["worker_type"]: w["config"] for w in data["workers"]}
-    assert workers["RANKER"]["mode"] == "FIXED" and workers["RANKER"]["primary_model"] == "legacy-rank"
-    assert workers["REVIEWER"]["primary_model"] == "legacy-review"
-    assert workers["TAILOR"]["mode"] == "TIER" and workers["TAILOR"]["tier"] == "PRIMARY_REASONING"
-    assert workers["INBOX_CLASSIFIER"]["mode"] == "TIER" and workers["INBOX_CLASSIFIER"]["tier"] == "FAST"
-    assert data["tiers"]["FAST"]["model"] == "tier-1-fast"
+    assert set(workers) == set(WORKERS)
+    assert {(w["mode"], w["primary_model"], w["tier"]) for w in workers.values()} == {("FIXED", None, None)}
+    assert data["models"] == [] and {t["model"] for t in data["tiers"].values()} == {None}
+    assert data["default_model"] == "default/model:free" and data["key_configured"] is False
     with SessionLocal() as db:
         version = db.scalar(select(AIConfigVersion).where(AIConfigVersion.user_id == user["id"]))
         assert version.version_number == 1 and version.source == "MIGRATION"
-        assert {c["path"] for c in version.changes} >= {"workers.RANKER.primary_model", "tiers.FAST.model"}
-        assert "legacy-rank" in version.change_summary
 
 
-def test_seeding_in_direct_mode_keeps_the_existing_stage_models_working(anonymous, litellm, monkeypatch):
-    monkeypatch.setattr(get_settings(), "llm_provider", "openrouter")
-    monkeypatch.setattr(get_settings(), "rank_model", "vendor/rank:free")
-    client = TestClient(app)
-    user = client.post("/api/auth/signup", json={"email": f"direct-{uuid.uuid4().hex}@example.com",
-                                                 "password": "a password for tests",
-                                                 "confirm_password": "a password for tests"}).json()["user"]
-    workers = {w["worker_type"]: w["config"] for w in client.get("/api/settings/ai").json()["workers"]}
-    assert workers["RANKER"]["primary_model"] == "openrouter/vendor/rank:free"  # in the OpenRouter setup only
-    assert workers["TAILOR"]["primary_model"] is None  # it follows the default model
-    with SessionLocal() as db:
-        lite = config.draft_snapshot(db, user["id"], "litellm")
-        assert lite["workers"]["RANKER"]["mode"] == "TIER" and "openrouter/vendor/rank:free" not in lite["models"]
-    from app.services.llm import LLMClient
-
-    with SessionLocal() as db:
-        db.info["user_id"] = user["id"]
-        assert LLMClient.for_user(db).model_for("rank") == ("openrouter", "vendor/rank:free")
+def test_the_overview_never_returns_the_key(account):
+    data = account.get("")
+    assert data["key_configured"] is True and API_KEY not in json.dumps(data)
 
 
 def test_seeding_twice_is_harmless(account):
     with SessionLocal() as db:
-        assert config.ensure_seeded(db, account.user_id) is True
         assert config.ensure_seeded(db, account.user_id) is False
         count = len(db.scalars(select(WorkerModelConfig).where(WorkerModelConfig.user_id == account.user_id)).all())
         assert count == len(WORKERS)
@@ -210,7 +94,6 @@ def test_seeding_twice_is_harmless(account):
 # ───────────── drafts, validation, preview, apply ─────────────
 
 def test_edits_change_the_draft_but_not_the_active_configuration(account):
-    account.call("POST", "/models/sync")
     account.apply()
     before = account.get("")["active_version"]
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
@@ -222,7 +105,6 @@ def test_edits_change_the_draft_but_not_the_active_configuration(account):
 
 
 def test_preview_lists_changes_and_validation(account):
-    account.call("POST", "/models/sync")
     account.apply()
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
     account.worker("RANKER", context_window=16384)
@@ -235,13 +117,11 @@ def test_preview_lists_changes_and_validation(account):
     assert any("Reviewer and Tailor use the same model" in w["message"] for w in preview["validation"]["warnings"])
 
 
-def test_apply_creates_a_version_audit_entry_and_takes_effect(account, litellm):
-    account.call("POST", "/models/sync")
+def test_apply_creates_a_version_audit_entry_and_takes_effect(account, openrouter):
     account.apply()
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
-    litellm.calls.clear()
     out = account.apply()
-    assert {method for method, _path, _body in litellm.calls} == {"GET"}  # applying never writes to LiteLLM
+    assert openrouter.calls == []  # applying asks no model
     assert out["status"] == "APPLIED" and out["version"] == 3
     versions = account.get("/versions")["versions"]
     assert [v["version"] for v in versions][:2] == [3, 2]
@@ -254,7 +134,7 @@ def test_apply_creates_a_version_audit_entry_and_takes_effect(account, litellm):
 
 
 @pytest.mark.parametrize("changes, message", [
-    ({"model_mode": "FIXED", "primary_model": "no-such-model"}, "does not exist in LiteLLM"),
+    ({"model_mode": "FIXED", "primary_model": "no-such-model"}, "is not one of your OpenRouter models"),
     ({"fallback_model": "tier-2-reasoning"}, "cannot be the primary model"),
     ({"context_window": 30000}, "exceeds the 24576-token context"),
     ({"model_mode": "FIXED", "primary_model": "tier-3-review", "reasoning_effort": "high"},
@@ -264,7 +144,6 @@ def test_apply_creates_a_version_audit_entry_and_takes_effect(account, litellm):
     ({"escalation": {"tier": "DEEP_REVIEW", "conditions": ["LOW_CONFIDENCE"]}}, "needs a confidence threshold"),
 ])
 def test_invalid_configurations_are_rejected_before_anything_changes(account, changes, message):
-    account.call("POST", "/models/sync")
     account.apply()
     account.worker("RANKER", **changes)
     preview = account.call("POST", "/preview")
@@ -278,7 +157,6 @@ def test_invalid_configurations_are_rejected_before_anything_changes(account, ch
 
 
 def test_a_prompt_token_budget_is_versioned_and_resolved(account):
-    account.call("POST", "/models/sync")
     account.apply()
     account.worker("RANKER", prompt_token_budget=7000)
     account.worker("REVIEWER", prompt_token_budget=7000)
@@ -305,17 +183,15 @@ def test_out_of_range_values_are_refused_at_edit_time(account, changes):
 
 
 @pytest.mark.parametrize("worker_type", sorted(WORKERS))
-def test_a_litellm_model_name_with_spaces_can_be_assigned_to_every_worker(account, litellm, worker_type):
-    chat = {"max_input_tokens": 128000, "supports_response_schema": True}
+def test_every_worker_can_be_given_a_model_and_backups(account, worker_type):
     if WORKERS[worker_type].capability == "EMBEDDING":
-        litellm.deployments.append(embedding_deployment("Embed Small v3", "openai/text-embedding-3-small", 16))
-        changes = {"primary_model": "Embed Small v3", "enabled": True}
+        account.add_model("vendor/embed-small", model_type="EMBEDDING", embedding_dimensions=16)
+        changes = {"primary_model": "vendor/embed-small", "enabled": True}
     else:
-        for name in ("Groq B4", "Groq B4 backup", "Groq B4 second"):
-            litellm.deployments.append(deployment(name, f"groq/{name.replace(' ', '-').lower()}", info=chat))
-        changes = {"primary_model": "Groq B4", "fallback_model": "Groq B4 backup",
-                   "secondary_models": ["Groq B4 second"]}
-    account.call("POST", "/models/sync")
+        for name in ("vendor/main", "vendor/backup:free", "vendor/second"):
+            account.add_model(name, context_window=128000, supports_structured_output=True)
+        changes = {"primary_model": "vendor/main", "fallback_model": "vendor/backup:free",
+                   "secondary_models": ["vendor/second"]}
     account.apply()
     account.worker(worker_type, model_mode="FIXED", **changes)
     preview = account.call("POST", "/preview")
@@ -326,38 +202,15 @@ def test_a_litellm_model_name_with_spaces_can_be_assigned_to_every_worker(accoun
     assert resolved.fallback_model == changes.get("fallback_model")
 
 
-def test_tiers_and_model_fallbacks_accept_model_names_with_spaces(account, litellm):
-    chat = {"max_input_tokens": 128000, "supports_response_schema": True}
-    litellm.deployments += [deployment("Groq B4", "groq/b4", info=chat), deployment("Groq B5", "groq/b5", info=chat)]
-    account.call("POST", "/models/sync")
-    account.apply()
-    account.call("PUT", "/tiers/FAST", json={"revision": account.revision(), "litellm_model_name": "Groq B4"})
-    account.call("PUT", "/models/Groq B4", json={"revision": account.revision(), "fallback_models": ["Groq B5"]})
-    errors = account.call("POST", "/preview")["validation"]["errors"]
-    assert not [e for e in errors if "valid" in e["message"] and "name" in e["message"]], errors
-    active = account.get("")["draft"]
-    assert active["tiers"]["FAST"]["model"] == "Groq B4"
-    assert active["models"]["Groq B4"]["fallback_models"] == ["Groq B5"]
-
-
-def test_a_model_name_with_other_characters_is_still_refused(account):
-    for bad in ("Groq\nB4", "Groq\tB4", "x;y", "-leading"):
+def test_a_name_that_cannot_be_a_model_id_is_refused(account):
+    for bad in ("Groq B4", "x\nB4", "x;y", "-leading"):
         response = account.client.put("/api/settings/ai/workers/JD_PARSER",
                                       json={"model_mode": "FIXED", "primary_model": bad})
         assert response.status_code == 422, (bad, response.text)
 
 
-def test_a_circular_fallback_through_litellm_router_settings_is_rejected(account, litellm):
-    litellm.router_settings["fallbacks"] = [{"tier-1-fast": ["tier-2-reasoning"]}]
-    account.call("POST", "/models/sync")
-    account.worker("RANKER", fallback_model="tier-1-fast")  # tier-2 → tier-1 → tier-2
-    errors = account.call("POST", "/preview")["validation"]["errors"]
-    assert any("Circular fallback: tier-2-reasoning → tier-1-fast → tier-2-reasoning" in e["message"] for e in errors)
-
-
-def test_structured_output_requirements_warn_or_block(account, litellm):
-    litellm.deployments.append(deployment("no-json", "custom/raw-model"))
-    account.call("POST", "/models/sync")
+def test_structured_output_requirements_warn_or_block(account, openrouter):
+    account.add_model("no-json")
     account.worker("REVIEWER", model_mode="FIXED", primary_model="no-json")
     warnings = account.call("POST", "/preview")["validation"]["warnings"]
     assert any("Structured Output Required" in w["message"] and w["subject"] == "Reviewer"
@@ -367,10 +220,8 @@ def test_structured_output_requirements_warn_or_block(account, litellm):
     assert any("cannot return structured output" in e["message"] for e in errors)  # known lack: block
 
 
-def test_small_context_models_warn_for_demanding_workers(account, litellm):
-    litellm.deployments.append(deployment("tiny", "ollama_chat/llama3.2:3b", api_base="http://ollama.test:11434",
-                                          num_ctx=4096))
-    account.call("POST", "/models/sync")
+def test_small_context_models_warn_for_demanding_workers(account, openrouter):
+    account.add_model("tiny", context_window=4096, supports_structured_output=True)
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tiny")
     warnings = account.call("POST", "/preview")["validation"]["warnings"]
     assert any("may not satisfy Reviewer requirements" in w["message"] for w in warnings)
@@ -386,7 +237,6 @@ def test_an_edit_based_on_a_stale_revision_is_refused(account):
 
 
 def test_apply_refuses_a_draft_edited_after_its_preview(account):
-    account.call("POST", "/models/sync")
     preview = account.call("POST", "/preview")
     account.worker("RANKER", temperature=0.3)
     response = account.client.post("/api/settings/ai/apply", json={"revision": preview["draft_revision"],
@@ -397,7 +247,6 @@ def test_apply_refuses_a_draft_edited_after_its_preview(account):
 # ───────────── versions and rollback ─────────────
 
 def test_rollback_applies_an_old_snapshot_as_a_new_version(account):
-    account.call("POST", "/models/sync")
     account.apply()  # v2
     account.worker("REVIEWER", model_mode="FIXED", primary_model="tier-2-reasoning")
     account.apply()  # v3
@@ -415,7 +264,6 @@ def test_rollback_applies_an_old_snapshot_as_a_new_version(account):
 
 
 def test_a_rollback_that_cannot_apply_keeps_the_draft(account):
-    account.call("POST", "/models/sync")
     account.apply()
     account.worker("RANKER", temperature=0.4)
     first = account.get("/versions")["versions"][-1]
@@ -424,7 +272,7 @@ def test_a_rollback_that_cannot_apply_keeps_the_draft(account):
     assert account.get("")["draft"]["workers"]["RANKER"]["temperature"] == 0.4
 
 
-def test_one_account_cannot_read_or_restore_anothers_versions(account, litellm):
+def test_one_account_cannot_read_or_restore_anothers_versions(account, openrouter):
     other = TestClient(app)
     other.post("/api/auth/signup", json={"email": f"other-{uuid.uuid4().hex}@example.com",
                                          "password": "a password for tests", "confirm_password": "a password for tests"})
@@ -433,56 +281,12 @@ def test_one_account_cannot_read_or_restore_anothers_versions(account, litellm):
     assert account.client.post(f"/api/settings/ai/versions/{theirs}/restore", json={}).status_code == 404
 
 
-# ───────────── the gateway switch and runtime view ─────────────
-
-def test_the_gateway_switch_needs_a_base_url_and_can_be_turned_off(account, monkeypatch):
-    assert account.gateway(True)["gateway_enabled"] is True
-    assert account.get("")["gateway_enabled"] is True
-    assert account.gateway(False)["gateway_enabled"] is False
-    monkeypatch.setattr(get_settings(), "litellm_base_url", None)
-    account.call("PUT", "/connection", json={"base_url": ""})
-    account.call("PUT", "/gateway", json={"enabled": True}, expect=422)
-
-
-def test_the_overview_switch_names_both_routes_and_returns_to_the_chosen_direct_provider(account, monkeypatch):
-    """Overview offers exactly two routes: LiteLLM, or the direct provider (with its model) chosen in Settings."""
+def test_other_accounts_use_their_own_config_and_keys(account, openrouter, monkeypatch):
     monkeypatch.setattr(get_settings(), "llm_provider", "openrouter")
-    body = {"llm_provider": "openrouter", "model": "openrouter/free", "application_mode": "manual_approval",
-            "min_review_score": 70}
-    assert account.client.put("/api/settings", json=body).status_code == 200
-    status = account.get("/gateway")
-    assert status["gateway_enabled"] is False and status["direct_provider"] == "openrouter"
-    assert status["direct_label"] == "OpenRouter" and status["direct_model"] == "openrouter/free"
-    assert status["direct_ready"] is False, "no OpenRouter key saved yet"
-    assert status["litellm_ready"] is True
-
-    on = account.gateway(True)
-    assert on["gateway_enabled"] is True and on["direct_provider"] == "openrouter", "still knows where off goes back to"
-    off = account.gateway(False)
-    assert off["gateway_enabled"] is False and off["direct_provider"] == "openrouter"
-    assert off["direct_model"] == "openrouter/free", "the direct provider keeps its own model"
-
-
-def test_saving_the_direct_provider_form_never_turns_the_gateway_off(account, monkeypatch):
-    """The form edits the provider that turning the gateway off returns to; only the gateway switch picks a route."""
-    monkeypatch.setattr(get_settings(), "llm_provider", "openrouter")
-    assert account.gateway(True)["gateway_enabled"] is True
-    patch = account.client.patch("/api/settings", json={"llm_provider": "openai", "model": "gpt-5.6-luna"})
-    assert patch.status_code == 200, patch.text
-    assert patch.json()["ai"]["saved"]["llm_provider"] == "openai", "the form shows the direct provider"
-    status = account.get("/gateway")
-    assert status["gateway_enabled"] is True, "still on LiteLLM"
-    assert status["direct_provider"] == "openai" and status["direct_model"] == "gpt-5.6-luna"
-    off = account.gateway(False)
-    assert off["gateway_enabled"] is False and off["direct_provider"] == "openai"
-
-
-def test_other_accounts_use_their_own_config_and_keys(account, litellm):
     other = TestClient(app)
     other.post("/api/auth/signup", json={"email": f"x-{uuid.uuid4().hex}@example.com",
                                          "password": "a password for tests", "confirm_password": "a password for tests"})
-    assert other.get("/api/settings/ai").json()["connection"]["api_key_configured"] is False
-    assert other.post("/api/settings/ai/test-connection").json()["label"] == "Authentication failed"
+    assert other.get("/api/settings/ai").json()["key_configured"] is False
     account.worker("RANKER", temperature=0.9)
     assert other.get("/api/settings/ai").json()["draft"]["workers"]["RANKER"]["temperature"] is None
 
@@ -499,22 +303,7 @@ def test_prompts_stay_in_app_prompts():
     assert Account  # the fixture helper is importable
 
 
-def test_gateway_settings_never_create_a_row_and_only_the_first_account_gets_the_env_key(litellm, monkeypatch):
-    from app.models import User
-    from tests.conftest import make_user
-
-    monkeypatch.setattr(get_settings(), "litellm_api_key", "sk-env-key-00000000")
-    user_id = make_user(SessionLocal)
-    with SessionLocal() as db:
-        first = db.scalar(select(User.id).order_by(User.id).limit(1))
-        assert config.gateway_settings(db, user_id) == ("http://litellm.test", None)
-        assert config.gateway_settings(db, first)[1] == "sk-env-key-00000000"
-        assert db.scalar(select(LiteLLMConnection).where(LiteLLMConnection.user_id == user_id)) is None
-        assert not db.new and not db.dirty
-
-
-def test_discard_puts_the_draft_back_to_the_active_version_and_creates_no_version(account, litellm):
-    account.call("POST", "/models/sync")
+def test_discard_puts_the_draft_back_to_the_active_version_and_creates_no_version(account, openrouter):
     account.apply()
     active = account.get("")["active_version"]
     account.worker("RANKER", temperature=0.3, secondary_models=["tier-1-fast"])
@@ -527,8 +316,7 @@ def test_discard_puts_the_draft_back_to_the_active_version_and_creates_no_versio
     assert ranker["config"]["temperature"] is None and ranker["config"]["secondary_models"] == []
 
 
-def test_a_model_keeps_its_own_fallbacks_and_rest_time_and_they_are_validated(account, litellm):
-    account.call("POST", "/models/sync")
+def test_a_model_keeps_its_own_fallbacks_and_rest_time_and_they_are_validated(account, openrouter):
     names = [m["name"] for m in account.get("")["models"]]
     model, other = names[0], names[1]
     account.call("PUT", f"/models/{model}", json={"revision": account.revision(), "fallback_models": [other, other],
@@ -544,22 +332,20 @@ def test_a_model_keeps_its_own_fallbacks_and_rest_time_and_they_are_validated(ac
     assert any("not-a-model" in e["message"] for e in errors)
 
 
-def test_a_model_test_leaves_room_for_reasoning_and_names_an_empty_answer(account, litellm):
-    account.call("POST", "/models/sync")
+def test_a_model_test_leaves_room_for_reasoning_and_names_an_empty_answer(account, openrouter):
     account.call("PUT", "/models/tier-2-reasoning", json={"revision": account.revision(),
                                                           "overrides": {"supports_reasoning": True}})
     assert account.call("POST", "/models/tier-2-reasoning/test")["success"]
-    sent = litellm.chat_bodies[-1]
-    assert sent["max_tokens"] >= 512 and sent["reasoning_effort"] == "low"  # room to think before {"ok": true}
+    sent = openrouter.chat_bodies[-1]
+    assert sent["max_tokens"] >= 512 and sent["reasoning"] == {"effort": "low"}  # room to think before {"ok": true}
     account.call("POST", "/models/tier-1-fast/test")
-    assert "reasoning_effort" not in litellm.chat_bodies[-1]  # not known to reason: not sent
-    litellm.answer("tier-2-reasoning", "")  # a reasoning model that spent everything thinking
+    assert "reasoning" not in openrouter.chat_bodies[-1]  # not known to reason: not sent
+    openrouter.answer("tier-2-reasoning", "")  # a reasoning model that spent everything thinking
     out = account.call("POST", "/models/tier-2-reasoning/test")
     assert not out["success"] and "returned no output" in out["error"]
 
 
-def test_removing_a_model_is_refused_while_used_and_a_sync_does_not_bring_it_back(account, litellm):
-    account.call("POST", "/models/sync")
+def test_removing_a_model_is_refused_while_used_and_can_be_undone(account, openrouter):
     account.apply()
     used = account.call("POST", "/models/tier-2-reasoning/remove", expect=409,
                         json={"revision": account.revision()})["detail"]
@@ -574,9 +360,6 @@ def test_removing_a_model_is_refused_while_used_and_a_sync_does_not_bring_it_bac
     assert "cloud-mini" not in [m["name"] for m in overview["models"]]
     assert [r["name"] for r in overview["removed_models"]] == ["cloud-mini"]
     assert out["version"] > before and "cloud-mini" not in model_resolution.active_snapshot(account.user_id)[1]["models"]
-    synced = account.call("POST", "/models/sync")
-    assert "cloud-mini" not in synced["added"] and "cloud-mini" not in [m["name"] for m in account.get("")["models"]]
-    assert any(d["model_name"] == "cloud-mini" for d in litellm.deployments)  # discovered: still in LiteLLM
     account.call("POST", "/models/cloud-mini/restore", json={"revision": account.revision()})
     assert "cloud-mini" in [m["name"] for m in account.get("")["models"]]
     account.call("POST", "/discard")  # Undo of a refused restore: the model is removed again, not left in the draft
@@ -590,8 +373,7 @@ def _backups(data, worker_type):
     return config["fallback_model"], config["secondary_models"]
 
 
-def test_disabling_a_model_drops_it_from_backups_and_model_fallbacks_and_applies(account, litellm):
-    account.call("POST", "/models/sync")
+def test_disabling_a_model_drops_it_from_backups_and_model_fallbacks_and_applies(account, openrouter):
     account.worker("RANKER", fallback_model="cloud-mini", secondary_models=["tier-3-review"])
     account.worker("REVIEWER", fallback_model="tier-1-fast", secondary_models=["cloud-mini", "tier-2-reasoning"])
     account.call("PUT", "/models/tier-2-reasoning", json={"revision": account.revision(),
@@ -614,16 +396,15 @@ def test_disabling_a_model_drops_it_from_backups_and_model_fallbacks_and_applies
     assert again["dropped"] == [] and _backups(account.get(""), "RANKER") == ("tier-3-review", [])  # not restored
 
 
-def test_a_main_or_tier_model_is_never_dropped_and_still_blocks_removal(account, litellm):
-    account.call("POST", "/models/sync")
+def test_a_main_or_tier_model_is_never_dropped_and_still_blocks_removal(account, openrouter):
     account.worker("REVIEWER", model_mode="FIXED", primary_model="cloud-mini")
     account.worker("RANKER", fallback_model="cloud-mini")
     account.apply()
     out = account.call("PUT", "/models/cloud-mini", json={"revision": account.revision(), "enabled": False})
     assert out["dropped"] == ["Ranker (backup 1)"]
     assert account.get("")["draft"]["workers"]["REVIEWER"]["primary_model"] == "cloud-mini"  # its own model: kept
-    applied = account.apply()
-    assert any("Reviewer has no usable model" in w["message"] for w in applied["warnings"])
+    refused = account.apply(expect=422)["detail"]["validation"]["errors"]
+    assert any("Reviewer has no usable model" in e["message"] for e in refused)
     account.call("PUT", "/models/cloud-mini", json={"revision": account.revision(), "enabled": True})
     account.worker("RANKER", fallback_model="cloud-mini")
     used = account.call("POST", "/models/cloud-mini/remove", expect=409, json={"revision": account.revision()})

@@ -197,68 +197,50 @@ def _cached(key: tuple, ttl: int, build):
 
 # ───────────── model assignment: configured → requested → actual ─────────────
 
-def gateway_state(db: Session, user_id: int) -> dict[str, Any]:
-    """How this account's workers reach a model right now: LiteLLM gateway mode or a direct provider."""
+def ai_state(db: Session, user_id: int) -> dict[str, Any]:
+    """What this account's workers use right now: the provider, the default model and the configuration version."""
     from app.services.ai_config import resolve as resolve_ai_config
     from app.services.user_settings import ai_overrides, execution_mode_for
 
     ai = resolve_ai_config(get_settings(), ai_overrides(db, user_id))
-    gateway = ai["llm_provider"] == "litellm"
-    version = model_resolution.active_snapshot(user_id)[0] if gateway else None
-    return {"mode": "litellm" if gateway else "direct", "provider": ai["llm_provider"],
-            "default_model": None if gateway else (ai.get("model") or None),
-            "stage_models": {} if gateway else dict(ai.get("stage_models") or {}),
-            "config_version": version, "execution_mode": execution_mode_for(db, user_id)}
+    return {"provider": ai["llm_provider"], "default_model": ai["model"] or None,
+            "config_version": model_resolution.active_snapshot(user_id)[0] if ai["llm_provider"] != "mock" else None,
+            "execution_mode": execution_mode_for(db, user_id), "defaults": ai}
 
 
-def worker_assignment(worker_type: str, gateway: dict[str, Any], user_id: int) -> dict[str, Any]:
+def worker_assignment(worker_type: str, state: dict[str, Any], user_id: int) -> dict[str, Any]:
     """What one worker is configured to use. Never what answered: that is telemetry (see `observed_models`)."""
+    from app.services.ai_config import default_chain
+
     worker = WORKERS.get(worker_type)
     base = {"worker_type": worker_type, "label": worker_label(worker_type),
-            "has_prompt": bool(worker and worker.prompts)}
-    if gateway["execution_mode"] == "claude_desktop" and worker_type in DESKTOP_WORKERS:
+            "has_prompt": bool(worker and worker.prompts), "provider": state["provider"]}
+    if state["execution_mode"] == "claude_desktop" and worker_type in DESKTOP_WORKERS:
         base["executed_by"] = "claude_desktop"
-    if gateway["provider"] == model_resolution.OPENROUTER:
-        version, snapshot = model_resolution.active_snapshot(user_id, model_resolution.OPENROUTER)
-        resolved = model_resolution.resolve(snapshot, worker_type, version)
-        backups = resolved.chain()
-        return {**base, "mode": resolved.mode or "FIXED", "provider": "openrouter",
-                "configured": resolved.configured or gateway["default_model"],
-                "resolved_model": resolved.model or (None if resolved.configured else gateway["default_model"]),
-                "fallback_model": backups[0] if backups else None, "escalation": None, "enabled": resolved.enabled,
-                "config_version": version,
-                "note": resolved.note if resolved.configured else "Follows the default OpenRouter model"}
-    if gateway["mode"] != "litellm":
-        task = WORKER_TASK.get(worker_type, "default")
-        model = gateway["stage_models"].get(task) or gateway["default_model"]
-        return {**base, "mode": "DIRECT", "provider": gateway["provider"], "configured": model, "resolved_model": model,
-                "fallback_model": None, "escalation": None, "enabled": True, "config_version": None,
-                "note": f"Direct provider mode: the {task} model from Settings"}
-    version, snapshot = model_resolution.active_snapshot(user_id)
-    resolved = model_resolution.resolve(snapshot, worker_type, version)
+    version, snapshot = (None, {}) if state["provider"] == "mock" else model_resolution.active_snapshot(user_id)
+    resolved = model_resolution.resolve(snapshot, worker_type, version,
+                                        default_chain(state["defaults"], worker.default_stage if worker else None))
     escalation = None
     if resolved.escalation:
         escalation = {"model": resolved.escalation.model, "label": resolved.escalation.label,
                       "conditions": list(resolved.escalation.conditions),
                       "confidence_threshold": resolved.escalation.confidence_threshold}
-    served = resolved.caps(resolved.model)
-    provider = (((snapshot.get("models") or {}).get(resolved.model or "") or {}).get("provider") or "custom"
-                if served.get("connection_id") is not None else "litellm")
-    return {**base, "mode": resolved.mode or "TIER", "provider": provider, "configured": resolved.configured,
-            "resolved_model": resolved.model, "fallback_model": resolved.fallback_model, "escalation": escalation,
-            "enabled": resolved.enabled, "config_version": version, "note": resolved.note,
+    backups = resolved.chain()
+    return {**base, "mode": resolved.mode or "FIXED", "configured": resolved.configured,
+            "resolved_model": resolved.model, "fallback_model": backups[0] if backups else None,
+            "escalation": escalation, "enabled": resolved.enabled, "config_version": version, "note": resolved.note,
             "max_concurrency": resolved.max_concurrency, "timeout_seconds": resolved.timeout_seconds}
 
 
 def assignments(db: Session, user_id: int) -> dict[str, Any]:
-    """Every worker's assignment under the account's active configuration, plus how requests reach a model."""
-    gateway = gateway_state(db, user_id)
-    return {"gateway": gateway,
-            "workers": {w: worker_assignment(w, gateway, user_id) for w in WORKERS}}
+    """Every worker's assignment under the account's active configuration, plus the state they follow."""
+    state = ai_state(db, user_id)
+    return {"ai": {k: v for k, v in state.items() if k != "defaults"},
+            "workers": {w: worker_assignment(w, state, user_id) for w in WORKERS}}
 
 
 def _model_health(db: Session, user_id: int) -> dict[str, dict[str, Any]]:
-    rows = db.execute(_owned(select(AIModel.litellm_model_name, AIModel.health_status, AIModel.health_checked_at,
+    rows = db.execute(_owned(select(AIModel.model_name, AIModel.health_status, AIModel.health_checked_at,
                                     AIModel.enabled), AIModel.user_id, user_id)).all()
     return {r[0]: {"health_status": r[1], "health_checked_at": _iso(r[2]), "enabled": r[3]} for r in rows}
 
@@ -272,8 +254,7 @@ LLM_COLUMNS = (LLMRequestLog.id, LLMRequestLog.created_at, LLMRequestLog.complet
                LLMRequestLog.structured_output_retry_count, LLMRequestLog.validation_failure_reason,
                LLMRequestLog.schema_enforcement, LLMRequestLog.error_type, LLMRequestLog.provider,
                LLMRequestLog.model, LLMRequestLog.requested_model, LLMRequestLog.configured_model,
-               LLMRequestLog.model_mode, LLMRequestLog.model_group, LLMRequestLog.routing_tier,
-               LLMRequestLog.routing_cause, LLMRequestLog.fallback_used, LLMRequestLog.escalated,
+               LLMRequestLog.model_mode, LLMRequestLog.routing_cause, LLMRequestLog.escalated,
                LLMRequestLog.escalation_reason, LLMRequestLog.confidence, LLMRequestLog.config_version,
                LLMRequestLog.context_utilization_percent, LLMRequestLog.workflow_type,
                LLMRequestLog.workflow_entity_id, LLMRequestLog.trace_id, LLMRequestLog.prompt_name,
@@ -320,7 +301,7 @@ def llm_metrics(items: list[Any]) -> dict[str, Any]:
     failed = sum(r.status == "FAILED" for r in items)
     latencies = [r.latency_ms for r in items if r.latency_ms is not None]
     checked = [r for r in items if r.structured_output_valid is not None]
-    routed = [r for r in items if llm_telemetry.by_backup(r) is not None]
+    backups = sum(llm_telemetry.by_backup(r) for r in items)
     first = [r for r in items if not r.escalated]
     costs = [float(r.estimated_cost) for r in items if r.estimated_cost is not None]
     inputs = [r.input_tokens for r in items if r.input_tokens is not None]
@@ -347,8 +328,8 @@ def llm_metrics(items: list[Any]) -> dict[str, Any]:
         "schema_failures": sum(r.structured_output_valid is False for r in checked),
         "schema_failure_rate": _rate(sum(r.structured_output_valid is False for r in checked), len(checked)),
         "schema_pass_rate": _rate(sum(r.structured_output_valid is True for r in checked), len(checked)),
-        "fallbacks": sum(llm_telemetry.by_backup(r) is True for r in routed),
-        "fallback_rate": _rate(sum(llm_telemetry.by_backup(r) is True for r in routed), len(routed)),
+        "fallbacks": backups,
+        "fallback_rate": _rate(backups, sum(r.status != "FAILED" for r in items)),
         "escalations": sum(bool(r.escalated) for r in items),
         "escalation_rate": _rate(sum(bool(r.escalated) for r in items), len(first)),
         "failovers": perf["reliability"]["failover_requests"], "failover_rate": perf["reliability"]["failover_rate"],
@@ -565,7 +546,7 @@ def node_status(node: topo.Node, *, live: dict[str, int], recent_llm: list[Any],
         if rate >= p.degraded_failure_rate:
             reasons.append(f"{rate:.0%} of {len(recent_tasks)} finished tasks failed in the past {p.window_hours}h")
     for a in worker_assignments:
-        if a.get("enabled", True) and a.get("has_prompt") and a.get("mode") != "DIRECT" \
+        if a.get("enabled", True) and a.get("has_prompt") \
                 and not a.get("executed_by") and not a.get("resolved_model"):
             reasons.append(f"No model can be resolved for {a['label']}" + (f" ({a['note']})" if a.get("note") else ""))
         health = model_health.get(a.get("resolved_model") or "")
@@ -638,7 +619,7 @@ def _build_graph(db: Session, scope: Scope) -> dict[str, Any]:
         }
     statuses = Counter(n["status"] for n in nodes.values())
     return {"generated_at": _iso(now), "scope": scope.public(), "topology": topo.public(),
-            "gateway": config["gateway"], "nodes": nodes, "edges": edges,
+            "ai": config["ai"], "nodes": nodes, "edges": edges,
             "system": {"statuses": dict(statuses),
                        "status": "ERROR" if statuses.get("ERROR") else "DEGRADED" if statuses.get("DEGRADED")
                        else "BUSY" if statuses.get("BUSY") else "HEALTHY" if statuses.get("HEALTHY") else "NO_DATA"}}
@@ -824,8 +805,8 @@ def llm_card(r: Any) -> dict[str, Any]:
     return {"id": r.id, "at": _iso(r.created_at), "stage": r.stage, "worker_type": r.worker_type,
             "status": r.status, "error_type": r.error_type, "provider": r.provider, "model_mode": r.model_mode,
             "configured_model": r.configured_model, "requested_model": r.requested_model,
-            "actual_model": r.model, "model_group": r.model_group, "routing_tier": r.routing_tier,
-            "routing_cause": r.routing_cause, "fallback_used": r.fallback_used, "escalated": bool(r.escalated),
+            "actual_model": r.model,
+            "routing_cause": r.routing_cause, "fallback_used": llm_telemetry.by_backup(r), "escalated": bool(r.escalated),
             "escalation_reason": r.escalation_reason, "latency_ms": r.latency_ms, "input_tokens": r.input_tokens,
             "output_tokens": r.output_tokens, "retry_count": r.retry_count,
             "schema_valid": r.structured_output_valid, "validation_failure_reason": r.validation_failure_reason,
@@ -1052,7 +1033,7 @@ def _llm_summary(rows: list[Any]) -> dict[str, Any] | None:
     return {"calls": len(rows), "failed": sum(r.status == "FAILED" for r in rows),
             "retries": sum((r.retry_count or 0) > 0 or bool(r.structured_output_retry_count) for r in rows),
             "escalations": sum(bool(r.escalated) for r in rows),
-            "fallbacks": sum(llm_telemetry.by_backup(r) is True for r in rows), "latest": llm_card(latest)}
+            "fallbacks": sum(llm_telemetry.by_backup(r) for r in rows), "latest": llm_card(latest)}
 
 
 def _step(node_id: str, status: str, *, at: datetime | None = None, done_at: datetime | None = None,
@@ -1222,7 +1203,7 @@ def packet(db: Session, job: Job, user_id: int, f: JobFacts | None = None) -> di
         if recent and recent[0].model:
             model, model_source = recent[0].model, "telemetry"
         elif node.workers:
-            a = worker_assignment(node.workers[0], gateway_state(db, user_id), user_id)
+            a = worker_assignment(node.workers[0], ai_state(db, user_id), user_id)
             if a.get("resolved_model"):
                 model, model_source = a["resolved_model"], "assignment"
     state = job.state.value if hasattr(job.state, "value") else job.state

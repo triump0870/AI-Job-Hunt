@@ -118,7 +118,7 @@ def test_an_interrupt_survives_a_restart_and_resumes_without_reading_a_secret(se
 
     user = make_user(sessions)
     with support.as_user(sessions, user) as db:  # the account has real-looking saved credentials
-        set_user_keys(db, {"openai": support.SECRETS["openai"], "anthropic": support.SECRETS["anthropic"]}, user)
+        set_user_keys(db, {"openrouter": support.SECRETS["openai"]}, user)
         db.commit()
     pk = support.start(sessions, user, {"kind": "review", "items": 3})
     marker = tmp_path / "marker"

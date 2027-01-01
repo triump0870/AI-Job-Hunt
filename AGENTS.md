@@ -37,7 +37,7 @@ Before implementing a change, locate its owner and search all callers. Do not cr
 
 1. **Tenant isolation.** User-owned models are registered in `app/tenancy.py::OWNED_MODELS`; explicitly filter telemetry and any intentionally unregistered tables by `user_id`. Never leak one account's resume, answers, credentials, cookies, postings, or traces to another. The single reviewed exception is `worker_insights.platform_model_stats`: per-provider-model rates only, behind a minimum-accounts threshold and `PLATFORM_MODEL_STATS_ENABLED`; do not widen it or add another cross-account read without the same safeguards and tests.
 2. **Instrumented outbound calls.** Production HTTP uses `external_client` and SDK boundaries use `external_operation` / `track_external_call`. No unmanaged HTTP clients in `app/`; preserve `tests/test_external_api_guard.py`.
-3. **Centralized generation.** All production model generation uses `LLMClient.generate_prompt` and registered prompts; LangGraph uses `GatewayChatModel`. Models, parameters, fallbacks and escalation are configuration, never hard-coded worker choices. Preserve LiteLLM routing when enabled.
+3. **Centralized generation.** All production model generation uses `LLMClient.generate_prompt` and registered prompts; LangGraph uses `GatewayChatModel`. Models, parameters, fallbacks and escalation are configuration, never hard-coded worker choices. OpenRouter is the only model provider (`mock` is for tests): do not add another provider, proxy or SDK.
 4. **Grounded candidate facts.** Resume extraction preserves source text and provenance. Unverified, rejected, or held-back facts must not become applicant claims. Tailoring cannot invent qualifications, dates, achievements, work authorization, salary, degrees, or certifications.
 5. **Canonical workflow transitions.** Business state changes only through owning services and `work_queue.transition`; the graph coordinates, it does not bypass them. Models recommend; Python decides.
 6. **Idempotent, leased effects.** All post-network/model worker writes must be lease-guarded. Graph side effects use `effects.once` / `effects.within` as applicable. Kill must prevent further business writes; retries respect task lifecycle and cooldowns.
@@ -77,7 +77,7 @@ The semantic classifier must **not** invent candidate preferences. Read the acco
 
 - Register workers in `app/services/ai_workers.py`; reusable prompts and typed contracts live in `app/prompts/`. Bump prompt versions when behavior changes and add golden fixtures.
 - `WorkerModelConfig` and active `AIConfigVersion` determine models. Change via draft → preview → validate → apply, preserving versioning and rollback behavior. Do not write config tables directly.
-- Quality escalation and infrastructure failover remain separate; failed gateway routing must not silently change worker assignments.
+- Quality escalation and infrastructure failover remain separate; a failed request must not silently change worker assignments.
 - Observe provider limits and cooldowns. Never guess reset times, cost, context limits, or model capabilities. `NULL` means unknown.
 - A context budget may deterministically trim optional text but never remove required requirements or the evidence necessary to validate outputs.
 - Prefer smaller models for bounded classification and stronger models for nuanced ranking or synthesis based on evaluation evidence, not a hard-coded provider name.

@@ -10,12 +10,12 @@ Profile, preferences, resume text and AI drafts are independent (worker, approva
 
 Profile, preference, AI and worker-setting saves refresh the workspace summary so the shell shows the saved identity, model, approval mode, and auto-search counts. A summary-refresh failure is reported separately from a successful save and does not restore an already-saved draft. 
 
-The UI saves changed fields only. Pending chip input is committed before saving, including locations with commas. Valid numeric zero values count toward completeness. Making a resume active warns before replacing unsaved resume text. Uploads, saved text and file deletes never change the active resume: saved text becomes a new, inactive version, an upload is inactive unless it is the first resume, and deleting a file keeps its version (and any draft). Parsing evidence requires saved text. Advanced AI overrides and master text are collapsible.
+The UI saves changed fields only. Pending chip input is committed before saving, including locations with commas. Valid numeric zero values count toward completeness. Making a resume active warns before replacing unsaved resume text. Uploads, saved text and file deletes never change the active resume: saved text becomes a new, inactive version, an upload is inactive unless it is the first resume, and deleting a file keeps its version (and any draft). Parsing evidence requires saved text. Master text is collapsible.
 
-`app/static/ai_models.js` owns AI Orchestration → Models & routing (workers, models and tiers, route and
-connection, version history; see the README's "LiteLLM & AI Model Configuration"). It loads after `settings.js`,
+`app/static/ai_models.js` owns AI Orchestration → Models & routing (workers, models and tiers, failover,
+version history; see the README's "AI model configuration"). It loads after `settings.js`,
 registers its renderer and actions in settings' tables, and talks only to `/api/settings/ai`. A change is saved to the
-draft and applied at once, as one version that can be rolled back; the direct-provider editor above is in its Settings
+draft and applied at once, as one version that can be rolled back; the Model defaults form is in its Settings
 tab.
 
 `app/static/resume_data.js` owns the Resumes section: the list of resumes (each with its file, data progress and

@@ -229,29 +229,6 @@ describe('Description state badges', () => {
   });
 });
 
-describe('Overview · AI gateway switch', () => {
-  const gateway = over => ({ gateway_enabled: false, direct_provider: 'openrouter', direct_label: 'OpenRouter',
-    direct_model: 'openrouter/free', direct_ready: true, litellm_ready: true, litellm_base_url: 'http://localhost:4000', ...over });
-  const render = g => { ui.D.gateway = g; const div = document.createElement('div'); div.innerHTML = runInContext('renderGatewaySwitch()', ui.ctx); return div; };
-  const buttons = root => [...root.querySelectorAll('.seg button')];
-
-  it('offers LiteLLM and the chosen direct provider, and marks the one in use', () => {
-    const root = render(gateway());
-    expect(buttons(root).map(b => b.textContent.trim())).toEqual(['LiteLLM gateway', 'OpenRouter (direct)']);
-    expect(buttons(root).map(b => b.getAttribute('aria-pressed'))).toEqual(['false', 'true']);
-    expect(root.textContent).toContain('calls OpenRouter directly, default model openrouter/free');
-    expect(buttons(root)[0].dataset.act).toBe('set-gateway');
-    expect(buttons(root)[0].dataset.on).toBe('1');
-  });
-
-  it('will not switch to a route that is not set up, and says what is missing', () => {
-    const root = render(gateway({ gateway_enabled: true, direct_ready: false }));
-    expect(buttons(root)[1].disabled).toBe(true);
-    expect(root.textContent).toContain('OpenRouter needs an API key first');
-    expect(render(gateway({ litellm_ready: false })).querySelector('.seg button').disabled).toBe(true);
-  });
-});
-
 describe('Monitoring · prompt capture and links to logs', () => {
   const html = code => { const div = document.createElement('div'); div.innerHTML = runInContext(code, ui.ctx); return div; };
 

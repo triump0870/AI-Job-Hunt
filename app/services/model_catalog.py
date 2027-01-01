@@ -104,7 +104,7 @@ def estimate_cost(provider: str | None, model: str | None, *, input_tokens: int 
                   cache_read_tokens: int | None = None, cache_write_tokens: int | None = None,
                   provider_reported_cost: float | Decimal | None = None, at: datetime | None = None) -> CostEstimate:
     """Estimated USD cost of one request. Never guesses: missing tokens or prices give cost None."""
-    if provider and model and is_free_model(provider, model):
+    if provider and model and is_free_model(model):
         return CostEstimate(Decimal(0), "free")
     if provider_reported_cost is not None:
         return CostEstimate(Decimal(str(provider_reported_cost)), "provider_reported")

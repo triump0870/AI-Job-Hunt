@@ -4,24 +4,23 @@ import pytest
 from sqlalchemy import delete
 
 from app.db import SessionLocal
-from app.models import AIModel, LLMRequestLog, User
+from app.models import LLMRequestLog, User
 from app.services import model_health, model_market, worker_insights
 from app.settings import get_settings
-from tests.litellm_fake import deployment
 
 PREFIX = "insights-test-"
 
 
 def snapshot(**ranker):
     chat = {"enabled": True, "model_type": "CUSTOM", "context_window": 131072, "supports_structured_output": True}
-    return {"models": {"Groq": dict(chat), "roomy": dict(chat, context_window=262144), "steady": dict(chat),
+    return {"models": {"current": dict(chat), "roomy": dict(chat, context_window=262144), "steady": dict(chat),
                        "spare": dict(chat), "extra": dict(chat),
                        "tiny": dict(chat, context_window=2048),
                        "prose": dict(chat, supports_structured_output=False),
                        "router": dict(chat, context_window=None), "maybe": dict(chat, supports_structured_output=None),
                        "vectors": dict(chat, model_type="EMBEDDING"), "off": dict(chat, enabled=False)},
-            "tiers": {}, "routing": {},
-            "workers": {"RANKER": {"mode": "FIXED", "primary_model": "Groq", "enabled": True, **ranker},
+            "tiers": {},
+            "workers": {"RANKER": {"mode": "FIXED", "primary_model": "current", "enabled": True, **ranker},
                         "REVIEWER": {"mode": "FIXED", "primary_model": "roomy", "enabled": True},
                         "EMBEDDER": {"mode": "FIXED", "primary_model": "vectors", "enabled": True}}}
 
@@ -42,12 +41,12 @@ def owner():
 
 
 def log(user, model, n=1, *, worker="RANKER", status="SUCCEEDED", error=None, tokens_in=1000, latency=100,
-        fallback_used=None, valid=None, estimate=None, tokens_out=None, message=None):
+        cause=None, valid=None, estimate=None, tokens_out=None, message=None):
     with SessionLocal() as db:
         for _ in range(n):
-            db.add(LLMRequestLog(request_id=f"{PREFIX}{uuid.uuid4()}", user_id=user, provider="litellm",
+            db.add(LLMRequestLog(request_id=f"{PREFIX}{uuid.uuid4()}", user_id=user, provider="openrouter",
                                  stage="OTHER", requested_model=model, model=model, worker_type=worker,
-                                 status=status, error_type=error, fallback_used=fallback_used,
+                                 status=status, error_type=error, routing_cause=cause,
                                  structured_output_valid=valid, input_tokens=tokens_in, output_tokens=tokens_out,
                                  error_message=message,
                                  estimated_context_tokens=estimate, latency_ms=latency,
@@ -62,19 +61,20 @@ def report(owner, **ranker):
 
 def test_best_ranks_the_workers_own_models_and_needs_enough_requests(owner):
     log(owner, "steady", 30)
-    log(owner, "Groq", 20)
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 20)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT")
     log(owner, "spare", 25)
-    log(owner, "spare", 5, fallback_used=True)  # a fallback's answer counts against the requested model
+    log(owner, "spare", 5, status="FAILED", error="RATE_LIMIT")
+    log(owner, "extra", 5, cause="FALLBACK")  # a backup's answer is the backup's own, here too few to rank
     log(owner, "roomy", 5)  # too few to rank
     log(owner, "extra", 30, status="FAILED", error="CONFIGURATION")  # a setup error says nothing about a model
     worker = report(owner)["workers"]["RANKER"]
-    assert [b["model"] for b in worker["best"]] == ["steady", "spare", "Groq"]
-    steady, spare, groq = worker["best"]
-    assert steady["success_pct"] == 100 and steady["samples"] == 30 and steady["score"] > spare["score"] > groq["score"]
-    assert groq["is_current"] and groq["apply"] is None and worker["current_stats"]["success_pct"] == 66.7
+    assert [b["model"] for b in worker["best"]] == ["steady", "spare", "current"]
+    steady, spare, current = worker["best"]
+    assert steady["success_pct"] == 100 and steady["samples"] == 30 and steady["score"] > spare["score"] > current["score"]
+    assert current["is_current"] and current["apply"] is None and worker["current_stats"]["success_pct"] == 66.7
     # spare answered only 83% of its requests: it is ranked, but never added as a backup or offered as a switch.
-    assert steady["apply"] == {"model_mode": "FIXED", "primary_model": "steady", "fallback_model": "Groq",
+    assert steady["apply"] == {"model_mode": "FIXED", "primary_model": "steady", "fallback_model": "current",
                                "secondary_models": []}
     assert spare["apply"] is None
 
@@ -104,8 +104,8 @@ def test_another_accounts_requests_never_appear(owner):
 
 
 def test_a_model_that_did_well_in_another_worker_is_suggested_with_the_switch(owner):
-    log(owner, "Groq", 20)
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 20)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT")
     log(owner, "roomy", 40, worker="REVIEWER", valid=True)
     log(owner, "steady", 10, worker="REVIEWER")  # too little evidence anywhere
     worker = report(owner, fallback_model="spare", secondary_models=["roomy", "extra"])["workers"]["RANKER"]
@@ -113,22 +113,22 @@ def test_a_model_that_did_well_in_another_worker_is_suggested_with_the_switch(ow
     suggestion = worker["suggestions"][0]
     assert suggestion["workers"] == ["Reviewer"] and suggestion["stats"]["samples"] == 40
     # The model it used becomes the first backup; the rest keep their order; the new model is not its own backup.
-    assert suggestion["apply"] == {"model_mode": "FIXED", "primary_model": "roomy", "fallback_model": "Groq",
+    assert suggestion["apply"] == {"model_mode": "FIXED", "primary_model": "roomy", "fallback_model": "current",
                                    "secondary_models": ["spare", "extra"]}
 
 
 def test_nothing_is_suggested_over_a_model_that_is_already_doing_as_well(owner):
-    log(owner, "Groq", 30)
+    log(owner, "current", 30)
     log(owner, "roomy", 40, worker="REVIEWER")
     assert report(owner)["workers"]["RANKER"]["suggestions"] == []
 
 
 def test_a_model_in_use_with_too_few_requests_here_is_judged_on_all_its_requests(owner):
-    log(owner, "Groq", 5)  # too few for this worker to rank it
-    log(owner, "Groq", 30, worker="REVIEWER")  # but it does fine elsewhere
+    log(owner, "current", 5)  # too few for this worker to rank it
+    log(owner, "current", 30, worker="REVIEWER")  # but it does fine elsewhere
     log(owner, "roomy", 40, worker="REVIEWER")
     assert report(owner)["workers"]["RANKER"]["suggestions"] == []  # roomy is no better than what it uses
-    log(owner, "Groq", 30, worker="REVIEWER", status="FAILED", error="TIMEOUT")
+    log(owner, "current", 30, worker="REVIEWER", status="FAILED", error="TIMEOUT")
     assert [s["model"] for s in report(owner)["workers"]["RANKER"]["suggestions"]] == ["roomy"]
 
 
@@ -142,13 +142,13 @@ def suggestions(owner, **ranker):
 
 
 def test_an_unknown_context_window_is_offered_only_once_the_model_answered_a_request_that_large(owner):
-    log(owner, "Groq", 20, tokens_in=25000, tokens_out=1000)
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT", estimate=25000)
+    log(owner, "current", 20, tokens_in=25000, tokens_out=1000)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT", estimate=25000)
     log(owner, "router", 40, worker="REVIEWER", tokens_in=20000, tokens_out=500)  # big, but smaller than a typical one
     names, rejected = suggestions(owner)
     assert names == [] and rejected["CONTEXT_UNKNOWN"] == 1
-    log(owner, "router", 1, worker="REVIEWER", tokens_in=26000, tokens_out=1000, fallback_used=True)
-    assert suggestions(owner)[0] == []  # a fallback answered that one: it proves nothing about the router
+    log(owner, "router", 1, worker="REVIEWER", tokens_in=26000, status="FAILED", error="TIMEOUT")
+    assert suggestions(owner)[0] == []  # one it did not answer proves nothing
     log(owner, "router", 1, worker="REVIEWER", tokens_in=26000, tokens_out=1000)
     worker = report(owner)["workers"]["RANKER"]
     assert [(s["model"], s["flags"]) for s in worker["suggestions"]] == [("router", ["CAPACITY_PROVEN"])]
@@ -156,8 +156,8 @@ def test_an_unknown_context_window_is_offered_only_once_the_model_answered_a_req
 
 
 def test_a_model_that_refused_a_request_this_size_is_never_offered(owner):
-    log(owner, "Groq", 20, tokens_in=9000, tokens_out=500)
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT", estimate=9000)
+    log(owner, "current", 20, tokens_in=9000, tokens_out=500)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT", estimate=9000)
     log(owner, "roomy", 40, worker="REVIEWER", tokens_in=9000)
     assert suggestions(owner)[0] == ["roomy"]
     log(owner, "roomy", 1, worker="REVIEWER", status="FAILED", error="RATE_LIMIT", message=TOO_LARGE.format(n=9200))
@@ -166,8 +166,8 @@ def test_a_model_that_refused_a_request_this_size_is_never_offered(owner):
 
 
 def test_unknown_json_support_is_offered_only_once_the_models_own_answers_proved_it(owner):
-    log(owner, "Groq", 20)
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 20)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT")
     log(owner, "maybe", 40, worker="REVIEWER")  # answered, but nobody judged its JSON
     names, rejected = suggestions(owner)
     assert names == [] and rejected["STRUCTURED_OUTPUT_UNKNOWN"] == 1
@@ -179,32 +179,11 @@ def test_unknown_json_support_is_offered_only_once_the_models_own_answers_proved
     assert [(s["model"], s["flags"]) for s in worker["suggestions"]] == [("maybe", ["JSON_PROVEN"])]
 
 
-def test_a_fallbacks_valid_json_is_no_proof_for_the_model_that_was_asked(owner):
-    # 270 answers nobody judged, and 30 judged valid that a LiteLLM fallback gave: 90% success, no JSON of its own.
-    log(owner, "Groq", 30)
-    log(owner, "Groq", 20, status="FAILED", error="TIMEOUT")
-    log(owner, "maybe", 270, worker="REVIEWER")
-    log(owner, "maybe", 30, worker="REVIEWER", fallback_used=True, valid=True)
-    worker = report(owner)["workers"]["RANKER"]
-    assert "maybe" not in [s["model"] for s in worker["suggestions"]]
-    assert worker["screened"]["rejected"].get("STRUCTURED_OUTPUT_UNKNOWN") == 1
-
-
-def test_a_fallbacks_large_answer_is_no_proof_of_capacity(owner):
-    log(owner, "Groq", 30, tokens_in=20000, tokens_out=500)
-    log(owner, "Groq", 20, status="FAILED", error="TIMEOUT", tokens_in=20000)
-    log(owner, "router", 30, worker="REVIEWER", tokens_in=12000, tokens_out=500)  # comparable, but smaller
-    log(owner, "router", 3, worker="REVIEWER", tokens_in=30000, tokens_out=500, fallback_used=True)
-    worker = report(owner)["workers"]["RANKER"]
-    assert "router" not in [s["model"] for s in worker["suggestions"]]
-    assert worker["screened"]["rejected"].get("CONTEXT_UNKNOWN") == 1
-
-
 def test_prompts_the_provider_did_not_count_still_size_the_worker(owner):
     # Ranker sends about 25,000 tokens, known only from our estimate. A 16K model that did well on 14K prompts
     # elsewhere must not be offered: the registry minimum alone would have let it through.
-    log(owner, "Groq", 30, tokens_in=None, estimate=25000, tokens_out=500)
-    log(owner, "Groq", 20, status="FAILED", error="TIMEOUT", tokens_in=None, estimate=25000)
+    log(owner, "current", 30, tokens_in=None, estimate=25000, tokens_out=500)
+    log(owner, "current", 20, status="FAILED", error="TIMEOUT", tokens_in=None, estimate=25000)
     log(owner, "small16k", 40, worker="REVIEWER", tokens_in=14000, tokens_out=500)
     snap = snapshot()
     snap["models"]["small16k"] = dict(snap["models"]["steady"], context_window=16384)
@@ -219,7 +198,7 @@ def test_a_slower_equally_reliable_model_from_another_worker_is_not_called_bette
     # On this worker the model in use (200 ms) is slower than the fastest proven one (100 ms), which costs it score
     # in "best". A 300 ms model from another worker must not look better just because it is measured against 200 ms.
     log(owner, "steady", 30, latency=100)
-    log(owner, "Groq", 30, latency=200)
+    log(owner, "current", 30, latency=200)
     log(owner, "spare", 40, worker="REVIEWER", latency=300)
     worker = report(owner)["workers"]["RANKER"]
     assert worker["current_stats"]["score"] == 85.0  # the speed term, against the fastest model here
@@ -227,8 +206,8 @@ def test_a_slower_equally_reliable_model_from_another_worker_is_not_called_bette
 
 
 def test_a_more_reliable_model_from_another_worker_is_still_suggested_whatever_its_speed(owner):
-    log(owner, "Groq", 24, latency=100)
-    log(owner, "Groq", 6, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 24, latency=100)
+    log(owner, "current", 6, status="FAILED", error="TIMEOUT")
     log(owner, "spare", 40, worker="REVIEWER", latency=900)
     worker = report(owner)["workers"]["RANKER"]
     assert [(s["model"], s["basis"], s["score"]) for s in worker["suggestions"]] == [("spare", "OTHER_WORKERS", 100.0)]
@@ -236,13 +215,10 @@ def test_a_more_reliable_model_from_another_worker_is_still_suggested_whatever_i
 
 def test_platform_figures_are_compared_without_the_speed_term_too(owner, monkeypatch):
     log(owner, "steady", 30, latency=100)
-    log(owner, "Groq", 30, latency=200)  # 100% reliable; 85 only because of speed
-    snap = snapshot()
-    snap["models"]["spare"].update(provider="groq", underlying_model="llama-x")
+    log(owner, "current", 30, latency=200)  # 100% reliable; 85 only because of speed
     monkeypatch.setattr(worker_insights, "platform_model_stats", lambda **_: {
-        "groq/llama-x": {"success_pct": 96.0, "schema_valid_pct": None, "avg_ms": 300, "score": 97.6}})
-    with SessionLocal() as db:
-        worker = worker_insights.report(db, owner, snap)["workers"]["RANKER"]
+        "spare": {"success_pct": 96.0, "schema_valid_pct": None, "avg_ms": 300, "score": 97.6}})
+    worker = report(owner)["workers"]["RANKER"]
     assert "spare" not in [s["model"] for s in worker["suggestions"]]  # 97.6 does not beat a model that never failed
 
 
@@ -257,8 +233,8 @@ def test_a_model_that_fails_often_is_never_suggested_even_with_nothing_to_compar
 
 
 def test_another_workers_small_requests_say_nothing_about_a_worker_with_large_ones(owner):
-    log(owner, "Groq", 20, tokens_in=25000)
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT", estimate=25000)
+    log(owner, "current", 20, tokens_in=25000)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT", estimate=25000)
     log(owner, "roomy", 200, worker="REVIEWER", tokens_in=1300)  # a classifier's prompts
     names, rejected = suggestions(owner)
     assert names == [] and "LOW_SUCCESS" not in rejected and "NOT_BETTER" not in rejected  # simply not evidence
@@ -272,24 +248,24 @@ def test_another_workers_small_requests_say_nothing_about_a_worker_with_large_on
 
 
 def test_going_back_to_a_model_is_offered_only_when_it_did_better_than_the_one_in_use(owner):
-    log(owner, "Groq", 30)
+    log(owner, "current", 30)
     log(owner, "steady", 28)
     log(owner, "steady", 2, status="FAILED", error="TIMEOUT")
     best = {b["model"]: b["apply"] for b in report(owner)["workers"]["RANKER"]["best"]}
-    assert best == {"Groq": None, "steady": None}
+    assert best == {"current": None, "steady": None}
 
 
 def test_the_catalog_never_speaks_for_a_model_whose_fit_rests_on_a_stand_in(owner, monkeypatch):
-    log(owner, "Groq", 30, tokens_in=1000, tokens_out=100)
+    log(owner, "current", 30, tokens_in=1000, tokens_out=100)
     log(owner, "router", 5, worker="REVIEWER", tokens_in=2000, tokens_out=100)  # proves capacity, not quality
-    monkeypatch.setattr(worker_insights, "_catalog_scores", lambda *a: {"Groq": 40.0, "router": 90.0, "roomy": 41.0})
+    monkeypatch.setattr(worker_insights, "_catalog_scores", lambda *a: {"current": 40.0, "router": 90.0, "roomy": 41.0})
     assert suggestions(owner)[0] == []  # router's window is not a known fact; roomy is not clearly better
     monkeypatch.setattr(worker_insights, "_catalog_scores", lambda *a: {"router": 90.0, "roomy": 90.0})
     assert suggestions(owner)[0] == []  # the model in use is not on the catalog's scale: nothing to beat
 
 
 def test_models_that_cannot_do_the_workers_job_are_never_suggested(owner):
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT")
     for name in ("tiny", "prose", "vectors", "off"):  # too small, no JSON, an embedding model, disabled
         log(owner, name, 40, worker="REVIEWER")
     worker = report(owner)["workers"]["RANKER"]
@@ -301,23 +277,23 @@ def test_models_that_cannot_do_the_workers_job_are_never_suggested(owner):
 
 
 def test_a_switch_never_repeats_a_model_and_keeps_at_most_four_backups(owner):
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT")
     log(owner, "roomy", 40, worker="REVIEWER")
     chain = report(owner, fallback_model="steady", secondary_models=["steady", "spare", "extra", "roomy", "off"])
     change = chain["workers"]["RANKER"]["suggestions"][0]["apply"]
-    assert [change["fallback_model"], *change["secondary_models"]] == ["Groq", "steady", "spare", "extra"]
+    assert [change["fallback_model"], *change["secondary_models"]] == ["current", "steady", "spare", "extra"]
 
 
 def test_a_tier_workers_model_is_kept_as_the_first_backup(owner):
     log(owner, "roomy", 40, worker="REVIEWER")
     snap = snapshot()
-    snap["tiers"] = {"FAST": {"model": "Groq", "enabled": True}}
+    snap["tiers"] = {"FAST": {"model": "current", "enabled": True}}
     snap["workers"]["RANKER"] = {"mode": "TIER", "tier": "FAST", "enabled": True}
     with SessionLocal() as db:
         worker = worker_insights.report(db, owner, snap)["workers"]["RANKER"]
-    assert worker["current"] == "Groq"
+    assert worker["current"] == "current"
     assert worker["suggestions"][0]["apply"] == {"model_mode": "FIXED", "primary_model": "roomy",
-                                                 "fallback_model": "Groq", "secondary_models": []}
+                                                 "fallback_model": "current", "secondary_models": []}
 
 
 def test_the_embedder_gets_no_suggestions(owner):
@@ -327,8 +303,8 @@ def test_the_embedder_gets_no_suggestions(owner):
 
 
 def test_the_catalog_ranks_models_nobody_here_has_measured(owner, monkeypatch):
-    log(owner, "Groq", 30)
-    monkeypatch.setattr(worker_insights, "_catalog_scores", lambda *a: {"Groq": 40.0, "roomy": 80.0, "spare": 30.0,
+    log(owner, "current", 30)
+    monkeypatch.setattr(worker_insights, "_catalog_scores", lambda *a: {"current": 40.0, "roomy": 80.0, "spare": 30.0,
                                                                        "tiny": 99.0})
     suggestions = report(owner)["workers"]["RANKER"]["suggestions"]
     assert [(s["model"], s["basis"], s["catalog_score"]) for s in suggestions] == [("roomy", "CATALOG", 80.0)]
@@ -343,7 +319,7 @@ def test_loading_the_tab_never_fetches_a_catalog(owner, monkeypatch):
 
     monkeypatch.setattr(model_market, "_fetchers", refuse)
     monkeypatch.setattr(model_market, "_states", {})
-    log(owner, "Groq", 30)
+    log(owner, "current", 30)
     assert report(owner)["workers"]["RANKER"]["suggestions"] == []
     assert all(state.data is None for state in model_market.load(owner, cached_only=True).values())
 
@@ -357,31 +333,28 @@ def test_a_failure_never_breaks_the_screen(owner, monkeypatch):
 
 @pytest.fixture
 def accounts():
-    made, underlying = [], f"openai/{PREFIX}{uuid.uuid4().hex}"
+    made, name = [], f"openai/{PREFIX}{uuid.uuid4().hex}"
     with SessionLocal() as db:
-        for i in range(3):
+        for _ in range(3):
             user = User(email=f"{PREFIX}{uuid.uuid4().hex}@example.com", password_hash="!")
             db.add(user)
             db.flush()
-            db.add(AIModel(user_id=user.id, litellm_model_name=f"alias {i}", provider="Groq",
-                           underlying_model=underlying.upper() if i else underlying))
             made.append(user.id)
         db.commit()
-    yield made, f"groq/{underlying}"
+    yield made, name
     with SessionLocal() as db:
         db.execute(delete(LLMRequestLog).where(LLMRequestLog.user_id.in_(made)))
-        db.execute(delete(AIModel).where(AIModel.user_id.in_(made)))
         db.execute(delete(User).where(User.id.in_(made)))
         db.commit()
 
 
 def test_platform_figures_need_enough_accounts_and_carry_only_rates(accounts, monkeypatch):
     users, key = accounts
-    for i, user in enumerate(users[:2]):
-        log(user, f"alias {i}", 30, valid=True)
-    log(users[0], "alias 0", 10, status="FAILED", error="TIMEOUT")
+    for user in users[:2]:
+        log(user, key, 30, valid=True)
+    log(users[0], key, 10, status="FAILED", error="TIMEOUT")
     assert key not in worker_insights.platform_model_stats(refresh=True)  # two accounts: one could be singled out
-    log(users[2], "alias 2", 30, valid=False)
+    log(users[2], key.upper(), 30, valid=False)
     figures = worker_insights.platform_model_stats(refresh=True)[key]
     assert figures == {"success_pct": 90.0, "schema_valid_pct": 66.7, "avg_ms": 100, "score": 85.7}
     assert worker_insights.platform_model_stats()[key] == figures  # cached
@@ -392,12 +365,11 @@ def test_platform_figures_need_enough_accounts_and_carry_only_rates(accounts, mo
 
 
 def test_a_model_that_did_well_across_accounts_is_suggested(owner, monkeypatch):
-    log(owner, "Groq", 10, status="FAILED", error="TIMEOUT")
-    log(owner, "Groq", 20)
+    log(owner, "current", 10, status="FAILED", error="TIMEOUT")
+    log(owner, "current", 20)
     snap = snapshot()
-    snap["models"]["roomy"].update(provider="groq", underlying_model="OpenAI/Shared")
     monkeypatch.setattr(worker_insights, "platform_model_stats", lambda: {
-        "groq/openai/shared": {"success_pct": 99.0, "schema_valid_pct": None, "avg_ms": 400, "score": 99.4}})
+        "roomy": {"success_pct": 99.0, "schema_valid_pct": None, "avg_ms": 400, "score": 99.4}})
     with SessionLocal() as db:
         suggestions = worker_insights.report(db, owner, snap)["workers"]["RANKER"]["suggestions"]
     assert [(s["model"], s["basis"]) for s in suggestions] == [("roomy", "PLATFORM")]
@@ -406,10 +378,9 @@ def test_a_model_that_did_well_across_accounts_is_suggested(owner, monkeypatch):
 
 # ───────────── the API ─────────────
 
-def test_the_api_reports_insights_and_a_switch_applies_as_one_version(account, litellm):
-    chat = {"max_input_tokens": 128000, "supports_response_schema": True}
-    litellm.deployments += [deployment(name, f"groq/{name}", info=chat) for name in ("first", "second", "third")]
-    account.call("POST", "/models/sync")
+def test_the_api_reports_insights_and_a_switch_applies_as_one_version(account, openrouter):
+    for name in ("first", "second", "third"):
+        account.add_model(name, context_window=128000, supports_structured_output=True)
     account.worker("RANKER", model_mode="FIXED", primary_model="first", fallback_model="third")
     version = account.apply()["version"]
     log(account.user_id, "first", 10, status="FAILED", error="TIMEOUT")

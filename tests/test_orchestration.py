@@ -1,7 +1,7 @@
 """AI Orchestration: topology, node status, model assignment and history, live packets, job paths and traces.
 
 Orchestration is a read-only projection, so these tests write business and telemetry rows directly (as the workers and
-the instrumentation layer would) and read the API back. No model, LiteLLM or website is called. They run on the
+the instrumentation layer would) and read the API back. No model or website is called. They run on the
 default test database (SQLite or TEST_DATABASE_URL); every test uses its own fresh accounts.
 """
 from __future__ import annotations
@@ -21,10 +21,10 @@ from app.db import SessionLocal
 from app.main import app
 from app.models import (
     AIConfigVersion,
-    AppSetting,
     Application,
     ApplicationCommunicationEvent,
     ApplicationEvent,
+    AppSetting,
     ExternalAPIRequestLog,
     FollowUp,
     Job,
@@ -83,8 +83,8 @@ def add_job(db, uid, **fields):
 
 
 def llm_row(uid, **fields):
-    values = dict(request_id=str(uuid.uuid4()), user_id=uid, stage="RANKER", provider="litellm",
-                  requested_model="tier-2", model="ollama/gpt-oss:20b", prompt_name="ranking", prompt_version="v2",
+    values = dict(request_id=str(uuid.uuid4()), user_id=uid, stage="RANKER", provider="openrouter",
+                  requested_model="tier-2", model="vendor/gpt-oss-20b", prompt_name="ranking", prompt_version="v2",
                   input_tokens=4000, output_tokens=700, total_tokens=4700, usage_source="provider_reported",
                   latency_ms=8000, estimated_cost=Decimal(0), cost_source="free", status="SUCCEEDED", retry_count=0,
                   structured_output_valid=True, structured_output_retry_count=0, cached=False,
@@ -94,14 +94,12 @@ def llm_row(uid, **fields):
     return LLMRequestLog(**values)
 
 
-def snapshot(workers, tiers=None, routing=None, models=None):
-    return {"schema": 1, "models": models or {}, "tiers": tiers or {}, "workers": workers,
-            "routing": routing or {"auto_router_enabled": False, "auto_router_model_name": None,
-                                   "classifier": "HEURISTIC", "tier_models": {}, "send_metadata": True}}
+def snapshot(workers, tiers=None, models=None):
+    return {"schema": 2, "models": models or {}, "tiers": tiers or {}, "workers": workers}
 
 
-def gateway_mode(db, uid):
-    db.add(AppSetting(user_id=uid, llm_provider="litellm", preferences={"ai": {"llm_provider": "litellm"}}))
+def openrouter_mode(db, uid, **ai):
+    db.add(AppSetting(user_id=uid, preferences={"ai": {"llm_provider": "openrouter", **ai}}))
 
 
 def add_version(db, uid, number, snap, at, changed_by="me@jobhunt.test"):
@@ -138,18 +136,16 @@ def test_the_topology_registry_is_consistent_and_honest_about_kinds():
 
 def test_fixed_and_tier_assignments_come_from_the_active_version(user_id):
     with SessionLocal() as db:
-        gateway_mode(db, user_id)
+        openrouter_mode(db, user_id)
         add_version(db, user_id, 1, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "phi-4"}}),
                     utcnow() - timedelta(days=3))
         add_version(db, user_id, 2, snapshot(
             {"RANKER": {"mode": "FIXED", "primary_model": "gpt-oss-20b", "fallback_model": "qwen-32b"},
              "TAILOR": {"mode": "TIER", "tier": "PRIMARY_REASONING"},
-             "INBOX_CLASSIFIER": {"mode": "AUTO_ROUTER", "tier": "FAST"},
+             "INBOX_CLASSIFIER": {"mode": "TIER", "tier": "FAST"},
              "REVIEWER": {"mode": "TIER", "tier": "DEEP_REVIEW", "enabled": False}},
             tiers={"PRIMARY_REASONING": {"model": "tier-2", "enabled": True},
-                   "FAST": {"model": "tier-1", "enabled": True}},
-            routing={"auto_router_enabled": True, "auto_router_model_name": "jobhunt-auto", "classifier": "HEURISTIC",
-                     "tier_models": {"SIMPLE": "llama3.2:3b", "COMPLEX": "gpt-oss-20b"}, "send_metadata": True}),
+                   "FAST": {"model": "tier-1", "enabled": True}}),
             utcnow() - timedelta(days=1))
         db.commit()
         workers = orchestration.assignments(db, user_id)["workers"]
@@ -158,31 +154,21 @@ def test_fixed_and_tier_assignments_come_from_the_active_version(user_id):
         ("FIXED", "gpt-oss-20b", "gpt-oss-20b", "qwen-32b")
     assert ranker["config_version"] == 2
     assert (tailor["mode"], tailor["configured"], tailor["resolved_model"]) == ("TIER", "PRIMARY_REASONING", "tier-2")
-    # A version from before the auto router was removed is read in today's shape: the worker's own tier.
     assert (inbox["mode"], inbox["configured"], inbox["resolved_model"]) == ("TIER", "FAST", "tier-1")
     assert workers["REVIEWER"]["enabled"] is False
 
 
-def test_the_openrouter_route_reports_its_own_setup(user_id):
+def test_a_worker_nobody_assigned_a_model_follows_the_default(user_id):
     with SessionLocal() as db:
-        db.add(AppSetting(user_id=user_id, llm_provider="openrouter",
-                          preferences={"ai": {"llm_provider": "openrouter", "model": "vendor/default",
-                                              "stage_models": {"rank": "vendor/rank"}}}))
+        openrouter_mode(db, user_id, model="vendor/default")
+        add_version(db, user_id, 1, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "vendor/rank"}}), utcnow())
         db.commit()
-        workers = orchestration.assignments(db, user_id)["workers"]
-    # The stage model became the Ranker's own; nobody assigned the parser one, so it follows the default.
-    assert workers["RANKER"]["mode"] == "FIXED" and workers["RANKER"]["resolved_model"] == "openrouter/vendor/rank"
-    assert workers["JD_PARSER"]["resolved_model"] == "vendor/default"
-
-
-def test_a_direct_provider_without_a_catalog_reports_the_settings_stage_model(user_id):
-    with SessionLocal() as db:
-        db.add(AppSetting(user_id=user_id, llm_provider="openai",
-                          preferences={"ai": {"llm_provider": "openai", "model": "gpt-default",
-                                              "stage_models": {"rank": "gpt-rank"}}}))
-        db.commit()
-        workers = orchestration.assignments(db, user_id)["workers"]
-    assert workers["RANKER"]["mode"] == "DIRECT" and workers["RANKER"]["resolved_model"] == "gpt-rank"
+        out = orchestration.assignments(db, user_id)
+    assert (out["ai"]["provider"], out["ai"]["default_model"], out["ai"]["config_version"]) == (
+        "openrouter", "vendor/default", 1)
+    assert "defaults" not in out["ai"]
+    assert out["workers"]["RANKER"]["mode"] == "FIXED" and out["workers"]["RANKER"]["resolved_model"] == "vendor/rank"
+    assert out["workers"]["JD_PARSER"]["resolved_model"] == "vendor/default"
 
 
 def test_configured_requested_and_actual_models_stay_separate_and_unknown_is_never_inferred(user_id):
@@ -197,9 +183,9 @@ def test_configured_requested_and_actual_models_stay_separate_and_unknown_is_nev
 
 def test_node_metrics_respect_the_range_and_count_fallbacks_and_schema_failures(user_id):
     with SessionLocal() as db:
-        db.add_all([llm_row(user_id, latency_ms=1000), llm_row(user_id, latency_ms=3000, fallback_used=True),
+        db.add_all([llm_row(user_id, latency_ms=1000), llm_row(user_id, latency_ms=3000, routing_cause="FALLBACK"),
                     llm_row(user_id, status="FAILED", error_type="SCHEMA_VALIDATION", structured_output_valid=False,
-                            fallback_used=False, estimated_cost=None, cost_source="unknown"),
+                            estimated_cost=None, cost_source="unknown"),
                     llm_row(user_id, created_at=utcnow() - timedelta(days=20))])  # outside the 7-day range
         db.commit()
         g = orchestration.graph(db, scope(user_id))
@@ -208,7 +194,7 @@ def test_node_metrics_respect_the_range_and_count_fallbacks_and_schema_failures(
     assert llm["fallbacks"] == 1 and llm["fallback_rate"] == 0.5
     assert llm["schema_failures"] == 1 and llm["unpriced_requests"] == 1 and llm["estimated_cost"] == 0.0
     assert llm["low_sample"] is True
-    assert g["nodes"]["ranker"]["observed_models"] == ["ollama/gpt-oss:20b"]
+    assert g["nodes"]["ranker"]["observed_models"] == ["vendor/gpt-oss-20b"]
 
 
 def test_one_historic_failure_never_makes_a_node_error(user_id):
@@ -236,7 +222,7 @@ def test_consecutive_recent_failures_make_a_node_error_and_a_failure_rate_degrad
 
 def test_nodes_without_data_say_so_and_disabled_workers_are_disabled(user_id):
     with SessionLocal() as db:
-        gateway_mode(db, user_id)
+        openrouter_mode(db, user_id)
         add_version(db, user_id, 1, snapshot({"REVIEWER": {"mode": "TIER", "tier": "DEEP_REVIEW", "enabled": False},
                                               "RANKER": {"mode": "TIER", "tier": "MISSING"}}), utcnow())
         db.commit()
@@ -396,13 +382,13 @@ def test_live_lists_active_packets_and_polling_stops_when_nothing_runs(user_id, 
         db.add_all([JobRankingTask(user_id=user_id, job_id=a.id, status="PROCESSING", attempt_count=1,
                                    started_at=utcnow() - timedelta(seconds=7)),
                     JobDescriptionParseTask(user_id=user_id, job_id=b.id, description_hash="h", status="PENDING")])
-        db.add(llm_row(user_id, workflow_type="job", workflow_entity_id=a.id, model="ollama/gpt-oss:20b",
+        db.add(llm_row(user_id, workflow_type="job", workflow_entity_id=a.id, model="vendor/gpt-oss-20b",
                        created_at=utcnow()))
         db.commit()
     out = client.get("/api/orchestration/live").json()
     assert out["active"] is True and [p["activity"] for p in out["packets"]] == ["RUNNING", "QUEUED"]
     first = out["packets"][0]
-    assert (first["company"], first["node_id"], first["model"]) == ("Grab", "ranker", "ollama/gpt-oss:20b")
+    assert (first["company"], first["node_id"], first["model"]) == ("Grab", "ranker", "vendor/gpt-oss-20b")
     assert out["counts"]["jd_parser"]["queued"] == 1
     assert out["total_running"] == 1 and out["total_queued"] == 1
 
@@ -453,7 +439,7 @@ def test_job_trace_merges_every_source_in_order_without_payloads(user_id, signed
     sources = [e["source"] for e in out["events"]]
     assert {"workflow", "task", "llm", "external", "log"} <= set(sources)
     llm = next(e for e in out["events"] if e["source"] == "llm")["llm"]
-    assert llm["actual_model"] == "ollama/gpt-oss:20b" and llm["requested_model"] == "tier-2"
+    assert llm["actual_model"] == "vendor/gpt-oss-20b" and llm["requested_model"] == "tier-2"
     assert out["trace_ids"] == [trace]
     body = json.dumps(out)
     assert PROMPT_TEXT not in body and SECRET not in body
@@ -480,8 +466,8 @@ def test_other_accounts_jobs_are_invisible(user_id, signed_in):
 
 def test_node_detail_has_its_numbers_and_recent_activity(user_id, signed_in):
     with SessionLocal() as db:
-        db.add_all([llm_row(user_id, fallback_used=True, escalated=True, escalation_reason="LOW_CONFIDENCE"),
-                    llm_row(user_id, status="FAILED", error_type="TIMEOUT", retry_count=1, fallback_used=False)])
+        db.add_all([llm_row(user_id, routing_cause="FALLBACK", escalated=True, escalation_reason="LOW_CONFIDENCE"),
+                    llm_row(user_id, status="FAILED", error_type="TIMEOUT", retry_count=1)])
         job = add_job(db, user_id)
         db.add(JobRankingTask(user_id=user_id, job_id=job.id, status="FAILED", error_category="TIMEOUT",
                               last_error=f"provider said Authorization: Bearer {SECRET}", attempt_count=3,

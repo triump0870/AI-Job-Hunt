@@ -103,15 +103,12 @@ from app.services import (
     tracing,
 )
 from app.services.ai_config import PROVIDERS as AI_PROVIDERS
-from app.services.ai_config import STAGES as AI_STAGES
 from app.services.ai_config import env_defaults as ai_env_defaults
 from app.services.ai_config import resolve as resolve_ai_config
-from app.services.ai_model_config import catalog_ready, route_changed
 from app.services.approval import ApprovalRefused
 from app.services.contacts import recruiters_of, set_primary_recruiter
 from app.services.exports import markdown_to_simple_pdf
 from app.services.knowledge import question_key
-from app.services.model_resolution import route_of
 from app.services.sources import (
     board_teams,
     import_greenhouse,
@@ -335,7 +332,6 @@ def dashboard(request: Request, db: Session = Depends(get_user_db)):
 def settings_get(db: Session = Depends(get_user_db)):
     value = settings_for(db)
     keys = key_status(db)
-    configured = {name: keys[name]["configured"] for name in ("openrouter", "openai", "anthropic", "gemini", "apify")}
     overrides = (value.preferences or {}).get("ai") or {}
     effective = resolve_ai_config(settings, overrides)
     return {"llm_provider": effective["llm_provider"], "model": effective["model"],
@@ -350,16 +346,11 @@ def settings_get(db: Session = Depends(get_user_db)):
             # The default length of tailored resumes (app.services.resume_length): pages, budgets and presets.
             "tailoring_length": tailoring_length_for(db),
             "ranking_interval_server_minutes": server_settings.value("ranking_interval_minutes"),
-            "configured": {**configured, "mock": True, "litellm": catalog_ready(db, value.user_id)},
+            "configured": {**{name: key["configured"] for name, key in keys.items()}, "mock": True},
             "keys": keys,
             "secret_storage": bool(settings.secret_key),
             # Raw saved values (blank = inherit) plus the server defaults, for the editor.
-            # In gateway mode the form shows the direct provider the gateway switch returns to, not "litellm".
-            "ai": {"saved": {"llm_provider": (overrides.get("previous_provider") or ""
-                                              if (overrides.get("llm_provider") or "") == "litellm"
-                                              else overrides.get("llm_provider") or ""),
-                             "model": overrides.get("model") or "",
-                             "stage_models": overrides.get("stage_models") or {},
+            "ai": {"saved": {"llm_provider": overrides.get("llm_provider") or "", "model": overrides.get("model") or "",
                              "require_free": overrides.get("require_free")},
                    "env": ai_env_defaults(settings), "effective": effective}}
 
@@ -373,20 +364,9 @@ def settings_put(payload: SettingsIn, db: Session = Depends(get_user_db)):
         raise HTTPException(422, "Unsupported application mode")
     if payload.execution_mode is not None and payload.execution_mode not in EXECUTION_MODES:
         raise HTTPException(422, "Unsupported execution mode")
-    unknown = set(payload.stage_models) - {stage for stage, _ in AI_STAGES}
-    if unknown:
-        raise HTTPException(422, f"Unknown stage(s): {', '.join(sorted(unknown))}")
     value = settings_for(db)
     execution_mode = payload.execution_mode or execution_mode_for(db)
-    ai = {"llm_provider": provider, "model": payload.model.strip(),
-          "stage_models": {k: v.strip()[:300] for k, v in payload.stage_models.items() if v.strip()},
-          "require_free": payload.require_free}
-    # The route (LiteLLM or direct) is chosen only with the gateway switch (PUT /api/settings/ai/gateway). While the
-    # gateway is on, this form edits the direct provider that turning it off returns to — never the route itself.
-    saved_ai = (value.preferences or {}).get("ai") or {}
-    if resolve_ai_config(settings, saved_ai)["llm_provider"] == "litellm":
-        ai["previous_provider"] = provider if provider != "litellm" else saved_ai.get("previous_provider", "")
-        ai["llm_provider"] = "litellm"
+    ai = {"llm_provider": provider, "model": payload.model.strip(), "require_free": payload.require_free}
     ceilings = processing_maximums()
     limits = {**processing_limits(db),
               **{name: min(asked, ceilings[name]) for name in PROCESSING_LIMITS
@@ -424,12 +404,9 @@ def settings_put(payload: SettingsIn, db: Session = Depends(get_user_db)):
                          "processing": limits, "auto_tailor": auto_tailor, "tailoring": tailoring,
                          "rate_limits": {k: v for k, v in rate_limits.public().items() if k != "ladder"}}
     effective = resolve_ai_config(settings, ai)
-    moved = route_of(resolve_ai_config(settings, saved_ai)["llm_provider"]) != route_of(effective["llm_provider"])
     value.llm_provider, value.model = effective["llm_provider"], effective["model"][:300]
     value.application_mode, value.min_review_score = payload.application_mode, payload.min_review_score
     db.commit()
-    if moved:
-        route_changed(db, value.user_id)
     return settings_get(db)
 
 
@@ -450,9 +427,8 @@ def settings_patch(payload: SettingsPatch, db: Session = Depends(get_user_db)):
     row = lock_settings_row(db, row)
     changes = payload.model_dump(exclude_unset=True)
     ai = dict((row.preferences or {}).get("ai") or {})
-    stages = {**ai.get("stage_models", {}), **changes.pop("stage_models", {})}
     saved = backoff.policy_for(db, row.user_id)
-    current = {**ai, "stage_models": stages, "application_mode": row.application_mode,
+    current = {**ai, "application_mode": row.application_mode,
                "min_review_score": row.min_review_score, "execution_mode": execution_mode_for(db),
                **processing_limits(db),
                "rate_limit_backoff": saved.enabled, "rate_limit_base_seconds": saved.base_seconds,

@@ -13,10 +13,10 @@ let ui, fetchMock, context;
 function response(data, status = 200) { return { ok: status < 400, status, text: async () => JSON.stringify(data) }; }
 function data() {
   return { profile: { name: 'Alex Morgan', headline: 'Engineering leader', email: 'alex@example.com', phone: '123', location: 'Mumbai', linkedin_url: '', github_url: '', master_resume: 'My resume', target_roles: ['Lead'], preferred_locations: ['Mumbai, India'], work_authorization: 'Citizen', compensation_notes: 'INR 75 lakh', search_preferences: { total_experience: 0, notice_period: 0, primary_skills: ['Python'] } },
-    summary: { profile: { name: 'Alex Morgan', headline: 'Engineering leader' }, counts: {}, model: 'default-model', llm_provider: 'openai', application_mode: 'manual_approval', auto_search: { schedule: 'daily', setups: 1, roles: 1, locations: 1, next_run: null, last_run: null } },
+    summary: { profile: { name: 'Alex Morgan', headline: 'Engineering leader' }, counts: {}, model: 'default-model', llm_provider: 'openrouter', application_mode: 'manual_approval', auto_search: { schedule: 'daily', setups: 1, roles: 1, locations: 1, next_run: null, last_run: null } },
     resumes: [], prefs: { weekly_target: 10, followup_days: 7, warn_closing: false },
-    settings: { secret_storage: true, ranking_concurrency: 5, tailoring_concurrency: 2, processing_maximums: { ranking_concurrency: 5, tailoring_concurrency: 2 }, rate_limits: { enabled: true, base_seconds: 30, multiplier: 2, max_seconds: 900, ladder: [30, 60, 120, 240, 480] }, keys: Object.fromEntries(['openai', 'openrouter', 'anthropic', 'apify'].map(k => [k, { configured: k === 'openai', hint: k === 'openai' ? '…1234' : '' }])), configured: { openai: true, mock: true }, application_mode: 'manual_approval', min_review_score: 70,
-      ai: { saved: { llm_provider: '', model: '', require_free: null, stage_models: {} }, env: { llm_provider: 'openai', models: { openai: 'default-model' }, require_free: true, stage_models: {} } } } };
+    settings: { secret_storage: true, ranking_concurrency: 5, tailoring_concurrency: 2, processing_maximums: { ranking_concurrency: 5, tailoring_concurrency: 2 }, rate_limits: { enabled: true, base_seconds: 30, multiplier: 2, max_seconds: 900, ladder: [30, 60, 120, 240, 480] }, keys: Object.fromEntries(['openai', 'openrouter', 'anthropic', 'apify'].map(k => [k, { configured: k === 'openai', hint: k === 'openai' ? '…1234' : '' }])), configured: { openrouter: true, mock: true }, application_mode: 'manual_approval', min_review_score: 70,
+      ai: { saved: { llm_provider: '', model: '', require_free: null }, env: { llm_provider: 'openrouter', model: 'default-model', require_free: true } } } };
 }
 function section(id) { ui.S.settingsSection = id; ui.render(); }
 // Approvals, tailoring and cadence live on Running workers → Settings (the `workers` form).
@@ -148,10 +148,10 @@ describe('focused settings UI', () => {
     expect(ui.settingsCanLeave('overview')).toBe(true); expect(ui.S.forms.profile).toBeUndefined();
   });
   it('saves one provider without changing or exposing another', async () => {
-    section('api-keys'); ui.A['settings-key-edit']({ dataset: { id: 'openai' } });
-    input('keys-openai', 'sk-test-only'); fetchMock.mockResolvedValueOnce(response(ui.D.settings));
+    section('api-keys'); ui.A['settings-key-edit']({ dataset: { id: 'openrouter' } });
+    input('keys-openrouter', 'sk-test-only'); fetchMock.mockResolvedValueOnce(response(ui.D.settings));
     await ui.settingsSave('keys');
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ openai: 'sk-test-only' });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ openrouter: 'sk-test-only' });
     expect(ui.S.forms.keys).toBeUndefined(); expect(document.body.textContent).not.toContain('sk-test-only');
   });
   it('validates password matching and retains server errors', async () => {
@@ -165,11 +165,10 @@ describe('focused settings UI', () => {
     fetchMock.mockResolvedValueOnce(response({ ok: true })); await ui.settingsSave('account');
     expect(ui.S.forms.account).toBeUndefined();
   });
-  it('serializes clearing AI overrides as inheritance, including stage clearing', async () => {
-    section('ai'); ui.D.settings.ai.saved.stage_models.rank = 'saved-model';
-    ui.setF('ai', 'stage_rank', ''); ui.setF('ai', 'model', 'my-model');
+  it('serializes clearing AI overrides as inheritance', async () => {
+    section('ai'); ui.setF('ai', 'model', ' my-model ');
     ui.setF('ai', 'require_free', 'false');
-    expect(ui.settingsPayload('ai')).toEqual({ model: 'my-model', require_free: false, stage_models: { rank: '' } });
+    expect(ui.settingsPayload('ai')).toEqual({ model: 'my-model', require_free: false });
     ui.D.settings.ai.saved.require_free = true; ui.setF('ai', 'require_free', '');
     expect(ui.settingsPayload('ai').require_free).toBeNull();
     fetchMock.mockResolvedValueOnce(response(ui.D.settings)); await ui.settingsSave('ai');
@@ -308,14 +307,14 @@ describe('focused settings UI', () => {
     expect(document.querySelectorAll('[data-auth-row]').length).toBe(2);
   });
   it('removes a saved key only after confirmation and clears cancelled editors', async () => {
-    section('api-keys'); ui.A['settings-key-edit']({ dataset: { id: 'openai' } });
-    input('keys-openai', 'discard-this');
-    ui.A['settings-key-edit']({ dataset: { id: 'openai' } }); expect(ui.S.forms.keys).toBeUndefined();
-    confirm.mockReturnValueOnce(false); await ui.A['key-remove']({ dataset: { id: 'openai' } });
+    section('api-keys'); ui.A['settings-key-edit']({ dataset: { id: 'openrouter' } });
+    input('keys-openrouter', 'discard-this');
+    ui.A['settings-key-edit']({ dataset: { id: 'openrouter' } }); expect(ui.S.forms.keys).toBeUndefined();
+    confirm.mockReturnValueOnce(false); await ui.A['key-remove']({ dataset: { id: 'openrouter' } });
     expect(fetchMock).not.toHaveBeenCalled();
     fetchMock.mockResolvedValueOnce(response(ui.D.settings));
-    await ui.A['key-remove']({ dataset: { id: 'openai' } });
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ openai: '' });
+    await ui.A['key-remove']({ dataset: { id: 'openrouter' } });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ openrouter: '' });
   });
   it('blocks navigation during saves and disables unavailable key storage', () => {
     ui.S.busy['settings-profile'] = true;

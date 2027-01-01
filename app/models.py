@@ -4,8 +4,25 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import (JSON, Boolean, CheckConstraint, Date, DateTime, Enum, Float, ForeignKey, Index, Integer, Numeric,
-                        String, Text, UniqueConstraint, false, text, true)
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Date,
+    DateTime,
+    Enum,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    false,
+    text,
+    true,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.db import Base
@@ -67,7 +84,6 @@ class User(Base):
     search_profiles: Mapped[list[SearchProfile]] = relationship(back_populates="user", passive_deletes=True)
     saved_searches: Mapped[list[SavedSearch]] = relationship(back_populates="user", passive_deletes=True)
     provider_cooldowns: Mapped[list[ProviderCooldown]] = relationship(back_populates="user", passive_deletes=True)
-    provider_rate_windows: Mapped[list[ProviderRateWindow]] = relationship(back_populates="user", passive_deletes=True)
     model_route_states: Mapped[list[ModelRouteState]] = relationship(back_populates="user", passive_deletes=True)
     failover_events: Mapped[list[FailoverEvent]] = relationship(back_populates="user", passive_deletes=True)
     agent_threads: Mapped[list[AgentThread]] = relationship(back_populates="user", passive_deletes=True)
@@ -117,14 +133,11 @@ class User(Base):
                                                                                 passive_deletes=True)
     conversation_actions: Mapped[list[ConversationAction]] = relationship(back_populates="user", passive_deletes=True)
     mcp_tokens: Mapped[list[McpToken]] = relationship(back_populates="user", passive_deletes=True)
-    litellm_connection: Mapped[LiteLLMConnection | None] = relationship(back_populates="user", uselist=False,
-                                                                         passive_deletes=True)
-    ai_connections: Mapped[list[AIConnection]] = relationship(back_populates="user", passive_deletes=True)
+    ai_config_state: Mapped[AIConfigState | None] = relationship(back_populates="user", uselist=False,
+                                                                  passive_deletes=True)
     ai_models: Mapped[list[AIModel]] = relationship(back_populates="user", passive_deletes=True)
     model_tiers: Mapped[list[ModelTier]] = relationship(back_populates="user", passive_deletes=True)
     worker_model_configs: Mapped[list[WorkerModelConfig]] = relationship(back_populates="user", passive_deletes=True)
-    ai_routing_config: Mapped[AIRoutingConfig | None] = relationship(back_populates="user", uselist=False,
-                                                                      passive_deletes=True)
     ai_config_versions: Mapped[list[AIConfigVersion]] = relationship(back_populates="user", passive_deletes=True)
     ai_config_audit: Mapped[list[AIConfigAuditEntry]] = relationship(back_populates="user", passive_deletes=True)
     gmail_connection: Mapped[GmailConnection | None] = relationship(back_populates="user", uselist=False,
@@ -202,9 +215,6 @@ class AppSetting(Base):
     preferences: Mapped[dict[str, Any] | None] = mapped_column(JSON, default=dict, nullable=True)
     # The user's own API keys, encrypted with SECRET_KEY (app.security). Never returned by the API.
     openrouter_api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
-    openai_api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
-    anthropic_api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
-    gemini_api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     apify_api_token_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 
@@ -1887,43 +1897,31 @@ class LLMRequestLog(Base):
     debug_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     debug_response: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Model routing (app.services.model_resolution): which worker asked, what it was configured to use, and what
-    # actually answered. NULL on requests made before AI model configuration existed, and on direct-provider mode
-    # for the routing columns that only a gateway reports.
+    # actually answered. NULL on requests made before AI model configuration existed.
     worker_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    model_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)  # FIXED | TIER | AUTO_ROUTER
+    model_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)  # FIXED | TIER
     configured_model: Mapped[str | None] = mapped_column(String(200), nullable=True)  # the logical assignment
     config_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # The saved connection that served it (ai_connections.id; a plain id, so the log outlives it). NULL: the account's
-    # LiteLLM, or a direct provider.
-    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # What LiteLLM reported: its call id, the model group (alias) that answered, and the auto router's decision.
-    litellm_call_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    model_group: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    routing_tier: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    generation_id: Mapped[str | None] = mapped_column(String(80), nullable=True, index=True)  # OpenRouter's own id
+    # FAILOVER (the worker's model was resting, so another was asked), FALLBACK (it did not answer, so a backup did).
     routing_cause: Mapped[str | None] = mapped_column(String(60), nullable=True)
-    failed_over_from: Mapped[str | None] = mapped_column(String(200), nullable=True)  # FAILOVER: the resting model
-    # Infrastructure fallback (LiteLLM answered from another model group) and quality escalation (Job Hunt OS asked
-    # a stronger model because the first answer was not good enough) are separate facts on purpose.
-    fallback_used: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    failed_over_from: Mapped[str | None] = mapped_column(String(200), nullable=True)  # the model it stands in for
+    # Quality escalation: a stronger model was asked because the first answer was not good enough.
     escalated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     escalation_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
-    # Structured output (app.prompts.contracts): how the worker's contract was enforced (native_schema, json_mode,
+    # Structured output (app.prompts.contracts): how the worker's contract was enforced (json_mode,
     # prompt_only, none), why an answer failed it (INVALID_JSON, WRONG_OUTPUT_SCHEMA, POSSIBLE_CROSS_WORKER_OUTPUT,
     # SEMANTIC_VALIDATION), and which context builder version prepared the input. NULL on older rows.
     schema_enforcement: Mapped[str | None] = mapped_column(String(20), nullable=True)
     validation_failure_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
     context_builder_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
-    # Performance facts (app.services.model_performance). Each is NULL unless the provider or gateway reported it or
+    # Performance facts (app.services.model_performance). Each is NULL unless the provider reported it or
     # Job Hunt OS measured it: NULL means unknown, never zero.
     #   ttft_ms          time to first token; only a streaming adapter can report it (none streams today)
-    #   generation_ms    the model call's own duration as LiteLLM reports it (response duration minus gateway overhead)
     #   queue_wait_ms    time spent waiting for the worker's max-concurrency slot (measured; NULL when no limit is set)
-    #   gateway_overhead_ms  LiteLLM's own overhead as reported in x-litellm-overhead-duration-ms
     ttft_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    generation_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     queue_wait_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    gateway_overhead_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     reasoning_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     service_tier: Mapped[str | None] = mapped_column(String(30), nullable=True)  # as the provider reported it
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
@@ -1965,8 +1963,8 @@ EXTERNAL_STATUSES = ("SUCCEEDED", "FAILED")
 EXTERNAL_ERROR_TYPES = ("TIMEOUT", "CONNECTION", "DNS", "RATE_LIMIT", "CLIENT_ERROR", "SERVER_ERROR",
                         "INVALID_RESPONSE", "RETRY_EXHAUSTED", "CONFIGURATION", "SDK_ERROR", "OTHER")
 # Providers seen so far. Deliberately NOT a database constraint: a new integration must not need a migration.
-KNOWN_EXTERNAL_PROVIDERS = ("APIFY", "OPENROUTER", "OPENAI", "ANTHROPIC", "GEMINI", "LITELLM", "OLLAMA", "EMAIL",
-                            "GMAIL", "GOOGLE_OAUTH", "SEARCH", "JOB_BOARD", "WEB", "CUSTOM", "OTHER")
+KNOWN_EXTERNAL_PROVIDERS = ("APIFY", "OPENROUTER", "EMAIL", "GMAIL",
+                            "GOOGLE_OAUTH", "SEARCH", "JOB_BOARD", "WEB", "CUSTOM", "OTHER")
 SYSTEM_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 SYSTEM_LOG_CATEGORIES = ("EXTERNAL_API", "LLM", "SCHEDULER", "WORKFLOW", "APIFY", "APPLICATION", "EMAIL", "SYSTEM")
 
@@ -2076,35 +2074,6 @@ class ProviderCooldown(Base):
     # Calls not made because the cooldown was still running — what the backoff saved.
     calls_skipped: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_limited_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
-
-
-class ProviderRateWindow(Base):
-    """What a provider last said about one account's per-minute token window for one model (app.services.token_pacing).
-
-    Read from the rate-limit headers of each response (Groq, OpenAI: `x-ratelimit-*-tokens`) and lowered by what each
-    request sent since then reserves, so a request that would certainly be refused for the minute is held until the
-    window resets instead. The provider's next answer overwrites the figures: they are a cache, never configuration.
-    """
-
-    __tablename__ = "provider_rate_windows"
-    __table_args__ = (UniqueConstraint("user_id", "provider", name="uq_provider_rate_windows_user_provider"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = _owner("provider_rate_windows")
-    user: Mapped[User] = relationship(back_populates="provider_rate_windows")
-    provider: Mapped[str] = mapped_column(String(230))  # MODEL:<model> (external_api.cooldown_provider)
-    tokens_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    tokens_remaining: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    tokens_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # Tokens reserved by requests sent but not answered yet: kept off the provider's figure, which has not seen them.
-    tokens_reserved: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    # The request counters, with the window they count: Groq's are per day, OpenAI's per minute. Shown, never paced on.
-    requests_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    requests_remaining: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    requests_reset_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    requests_window: Mapped[str | None] = mapped_column(String(10), nullable=True)  # "day", "minute" or unknown
-    observed_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 
 
@@ -2324,102 +2293,44 @@ class McpToken(Base):
 
 # ───────────── AI model configuration (AI Orchestration → Models) ─────────────
 # PostgreSQL is the source of truth for what an account wants its AI workers to use. The editable rows below are
-# the *desired* (draft) configuration; an Apply validates them, pushes the parts that live inside LiteLLM, and
-# freezes the result as an AIConfigVersion. Workers only ever read the latest version (the *active* one).
+# the *desired* (draft) configuration; an Apply validates them and freezes the result as an AIConfigVersion. Workers only ever read the latest version (the *active* one).
 
-AI_MODEL_TYPES = ("FAST", "BALANCED", "REASONING", "DEEP_REASONING", "EMBEDDING", "AUTO_ROUTER", "CUSTOM")
-WORKER_MODEL_MODES = ("FIXED", "TIER", "AUTO_ROUTER")
+AI_MODEL_TYPES = ("FAST", "BALANCED", "REASONING", "DEEP_REASONING", "EMBEDDING", "CUSTOM")
+WORKER_MODEL_MODES = ("FIXED", "TIER")
 REASONING_EFFORTS = ("low", "medium", "high")
-LITELLM_CONNECTION_STATUSES = ("UNKNOWN", "CONNECTED", "DISCONNECTED", "AUTH_FAILED", "UNAVAILABLE")
-LITELLM_SYNC_MODES = ("disabled", "admin_api", "config_file")
-AI_SYNC_STATUSES = ("SYNCED", "PENDING", "APPLYING", "OUT_OF_SYNC", "FAILED")
 AI_CONFIG_SOURCES = ("USER", "SYSTEM", "MIGRATION")
-AUTO_ROUTER_CLASSIFIERS = ("DISABLED", "HEURISTIC", "HEURISTIC_V2", "LLM", "CUSTOM")
 MODEL_HEALTH_STATUSES = ("UNKNOWN", "HEALTHY", "UNHEALTHY")
 AI_AUDIT_RESULTS = ("SUCCEEDED", "FAILED", "REJECTED")
 
 
-class LiteLLMConnection(Base):
-    """How one account reaches its LiteLLM proxy, and the synchronization state of its AI configuration.
+class AIConfigState(Base):
+    """The lock and the edit counter of one account's AI configuration (app.services.ai_model_config).
 
-    The API key is encrypted with SECRET_KEY (app.security) and never returned by the API. `draft_revision`
-    increases on every edit to the desired configuration, so an Apply can tell that what it previewed is still
-    what it is about to deploy.
+    `draft_revision` increases on every edit to the desired configuration, so an Apply can tell that what it previewed
+    is still what it is about to make active.
     """
 
-    __tablename__ = "litellm_connections"
-    __table_args__ = (
-        CheckConstraint(f"status IN ({_values(LITELLM_CONNECTION_STATUSES)})", name="ck_litellm_connections_status"),
-        CheckConstraint(f"sync_status IN ({_values(AI_SYNC_STATUSES)})", name="ck_litellm_connections_sync_status"),
-        CheckConstraint(f"sync_mode IN ({_values(LITELLM_SYNC_MODES)})", name="ck_litellm_connections_sync_mode"),
-    )
+    __tablename__ = "ai_config_states"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = _owner("litellm_connections", unique=True)
-    base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
-    sync_mode: Mapped[str] = mapped_column(String(20), default="disabled")
-    status: Mapped[str] = mapped_column(String(20), default="UNKNOWN")
-    litellm_version: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    last_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_discovery_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    sync_status: Mapped[str] = mapped_column(String(20), default="SYNCED")
-    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    last_sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    applying_since: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    user_id: Mapped[int] = _owner("ai_config_states", unique=True)
     draft_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 
-    user: Mapped[User] = relationship(back_populates="litellm_connection")
-
-
-class AIConnection(Base):
-    """A provider an account reaches itself: an address and a key (app.services.ai_connections). A model in the catalog
-    names the connection that serves it; one that names none goes to the account's LiteLLM (LiteLLMConnection).
-
-    The key is encrypted with SECRET_KEY and never returned. A removed connection keeps its row, without its key, so
-    older configuration versions still say what they used.
-    """
-
-    __tablename__ = "ai_connections"
-    __table_args__ = (
-        CheckConstraint(f"status IN ({_values(LITELLM_CONNECTION_STATUSES)})", name="ck_ai_connections_status"),
-        Index("uq_ai_connections_user_name", "user_id", "name", unique=True,
-              postgresql_where=text("removed_at IS NULL"), sqlite_where=text("removed_at IS NULL")),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = _owner("ai_connections")
-    name: Mapped[str] = mapped_column(String(100))
-    preset: Mapped[str] = mapped_column(String(30))  # llm.providers.connections.CONNECTION_PRESETS
-    base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)  # NULL: the preset's own address
-    api_key_enc: Mapped[str | None] = mapped_column(Text, nullable=True)  # NULL: the preset's key from Settings
-    status: Mapped[str] = mapped_column(String(20), default="UNKNOWN")
-    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    last_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
-    removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
-
-    user: Mapped[User] = relationship(back_populates="ai_connections")
+    user: Mapped[User] = relationship(back_populates="ai_config_state")
 
 
 class AIModel(Base):
-    """One model an account can assign to workers: a stable name (alias) and what is known about it.
+    """One OpenRouter model an account can assign to workers, and what is known about it.
 
-    Discovered facts (provider, underlying model, context window, capabilities, health) come from LiteLLM and,
-    for Ollama deployments, from Ollama itself. A fact nobody reported stays NULL: unknown, never guessed.
-    `overrides` holds what the user asserted instead. A `managed` model is one Job Hunt OS deploys into LiteLLM
-    itself from `deployment_params` (for example a local Ollama model); other models are only referenced.
+    Facts (context window, capabilities, limits) come from OpenRouter's model list; a fact nobody reported stays NULL:
+    unknown, never guessed. `overrides` holds what the user asserted instead.
     """
 
     __tablename__ = "ai_models"
     __table_args__ = (
-        UniqueConstraint("user_id", "litellm_model_name", name="uq_ai_models_user_name"),
+        UniqueConstraint("user_id", "model_name", name="uq_ai_models_user_name"),
         CheckConstraint(f"model_type IN ({_values(AI_MODEL_TYPES)})", name="ck_ai_models_model_type"),
         CheckConstraint(f"health_status IN ({_values(MODEL_HEALTH_STATUSES)})", name="ck_ai_models_health_status"),
     )
@@ -2427,45 +2338,30 @@ class AIModel(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("ai_models")
     display_name: Mapped[str] = mapped_column(String(200), default="")
-    litellm_model_name: Mapped[str] = mapped_column(String(200))
-    # Where requests go: a saved connection and the name that provider knows the model by. NULL = the account's
-    # LiteLLM, which knows it by `litellm_model_name`. Workers name only the alias, so moving it changes nothing else.
-    connection_id: Mapped[int | None] = mapped_column(
-        ForeignKey("ai_connections.id", ondelete="SET NULL", name="fk_ai_models_connection_id"), nullable=True)
-    upstream_model: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    provider: Mapped[str | None] = mapped_column(String(60), nullable=True)
-    underlying_model: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    model_name: Mapped[str] = mapped_column(String(200))  # its OpenRouter id, e.g. vendor/model:free
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     model_type: Mapped[str] = mapped_column(String(20), default="CUSTOM")
     supports_structured_output: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     supports_tools: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     supports_reasoning: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     supports_vision: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    # The context the deployment actually runs with (Ollama num_ctx when set) and the model's own maximum.
+    # The context requests get, and the model's own maximum.
     context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # EMBEDDING models only: the length of the vectors it returns (LiteLLM model_info.output_vector_size, or measured
-    # by an explicit model test). NULL = unknown, and an embedding model of unknown size cannot be applied.
+    # EMBEDDING models only: the length of the vectors it returns, measured by an explicit model test or set by the
+    # user. NULL = unknown, and an embedding model of unknown size cannot be applied.
     embedding_dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Auto routers only: the models LiteLLM says it sends requests to, its LLM classifier included. Discovered, not
-    # configuration. NULL = unknown.
-    router_models: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     overrides: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # Failover for every worker that uses this model (app.services.failover): the models tried, in order, when it is
     # rate limited or failing, and how long it rests before it is tried again (NULL = the account's failover
     # setting). Configuration: versioned with the rest.
     fallback_models: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     rest_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Removed from Job Hunt OS by a person (ai_model_config.remove_model): out of the configuration and every picker,
-    # and a sync leaves it removed. NULL = in use. A discovered model stays in LiteLLM.
+    # Removed from Job Hunt OS by a person (ai_model_config.remove_model): out of the configuration and every
+    # picker. NULL = in use.
     removed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    managed: Mapped[bool] = mapped_column(Boolean, default=False)
-    # Managed models only: the LiteLLM deployment (litellm_params) Job Hunt OS deploys. Never a literal secret —
-    # credentials must be LiteLLM `os.environ/NAME` references, which validation enforces.
-    deployment_params: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    present_in_litellm: Mapped[bool] = mapped_column(Boolean, default=False)
-    source: Mapped[str] = mapped_column(String(20), default="DISCOVERED")  # DISCOVERED | USER | SEED
+    source: Mapped[str] = mapped_column(String(20), default="OPENROUTER")  # OPENROUTER | USER
     health_status: Mapped[str] = mapped_column(String(20), default="UNKNOWN")
     health_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     health_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -2481,15 +2377,13 @@ class ModelTier(Base):
     """A logical tier (FAST, PRIMARY_REASONING, …) that workers can point at instead of naming a model."""
 
     __tablename__ = "model_tiers"
-    __table_args__ = (UniqueConstraint("user_id", "route", "name", name="uq_model_tiers_user_name"),)
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_model_tiers_user_name"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("model_tiers")
-    # The AI route whose setup this belongs to: "litellm" or "openrouter" (model_resolution.ROUTES).
-    route: Mapped[str] = mapped_column(String(20), default="litellm", server_default="litellm")
     name: Mapped[str] = mapped_column(String(60))
     description: Mapped[str] = mapped_column(String(300), default="")
-    litellm_model_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
@@ -2501,12 +2395,12 @@ class WorkerModelConfig(Base):
     """Which model one AI worker uses and how it calls it. Blank generation settings mean "the model's default".
 
     `escalation` is the worker's quality-escalation policy (app.services.model_resolution), deliberately separate
-    from `fallback_model`, which is LiteLLM's infrastructure fallback for timeouts, rate limits and outages.
+    from `fallback_model`, the backup for timeouts, rate limits and outages.
     """
 
     __tablename__ = "worker_model_configs"
     __table_args__ = (
-        UniqueConstraint("user_id", "route", "worker_type", name="uq_worker_model_configs_user_worker"),
+        UniqueConstraint("user_id", "worker_type", name="uq_worker_model_configs_user_worker"),
         CheckConstraint(f"model_mode IN ({_values(WORKER_MODEL_MODES)})", name="ck_worker_model_configs_model_mode"),
         CheckConstraint(f"reasoning_effort IN ({_values(REASONING_EFFORTS)})",
                         name="ck_worker_model_configs_reasoning_effort"),
@@ -2514,8 +2408,6 @@ class WorkerModelConfig(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("worker_model_configs")
-    # The AI route whose setup this belongs to: "litellm" or "openrouter" (model_resolution.ROUTES).
-    route: Mapped[str] = mapped_column(String(20), default="litellm", server_default="litellm")
     worker_type: Mapped[str] = mapped_column(String(40))
     model_mode: Mapped[str] = mapped_column(String(20), default="TIER")
     primary_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
@@ -2542,37 +2434,6 @@ class WorkerModelConfig(Base):
     user: Mapped[User] = relationship(back_populates="worker_model_configs")
 
 
-class AIRoutingConfig(Base):
-    """Whether an account's requests carry Job Hunt OS metadata (`send_metadata`).
-
-    The other columns described a LiteLLM auto router Job Hunt OS no longer deploys. Nothing reads them; they are
-    dropped in a later release, so this one can be rolled back."""
-
-    __tablename__ = "ai_routing_configs"
-    __table_args__ = (
-        CheckConstraint(f"classifier IN ({_values(AUTO_ROUTER_CLASSIFIERS)})", name="ck_ai_routing_configs_classifier"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    user_id: Mapped[int] = _owner("ai_routing_configs", unique=True)
-    auto_router_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    auto_router_model_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    # True: Job Hunt OS deploys the router into LiteLLM from the settings below. False: it uses a router someone
-    # already defined in LiteLLM under that name, and only routes workers to it.
-    manage_auto_router: Mapped[bool] = mapped_column(Boolean, default=True)
-    classifier: Mapped[str] = mapped_column(String(20), default="HEURISTIC")
-    classifier_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    classifier_plugin: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    tier_models: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)  # SIMPLE/MEDIUM/COMPLEX/REASONING
-    default_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    # Send Job Hunt OS request metadata (worker, workflow, retry number, …) with every LiteLLM request.
-    send_metadata: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
-
-    user: Mapped[User] = relationship(back_populates="ai_routing_config")
-
-
 class AIConfigVersion(Base):
     """An applied AI configuration, frozen. Never updated: a rollback creates a new version from an old snapshot.
 
@@ -2587,15 +2448,12 @@ class AIConfigVersion(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("ai_config_versions")
-    # The AI route whose setup this belongs to: "litellm" or "openrouter" (model_resolution.ROUTES).
-    route: Mapped[str] = mapped_column(String(20), default="litellm", server_default="litellm")
     version_number: Mapped[int] = mapped_column(Integer)
     configuration_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     changed_by: Mapped[str] = mapped_column(String(320), default="")
     source: Mapped[str] = mapped_column(String(20), default="USER")
     change_summary: Mapped[str] = mapped_column(Text, default="")
     changes: Mapped[list[Any]] = mapped_column(JSON, default=list)
-    sync_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     restored_from_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
@@ -2603,7 +2461,7 @@ class AIConfigVersion(Base):
 
 
 class AIConfigAuditEntry(Base):
-    """Every attempt to change the AI configuration or its LiteLLM state, including the ones that failed."""
+    """Every attempt to change the AI configuration, including the ones that failed."""
 
     __tablename__ = "ai_config_audit"
     __table_args__ = (
@@ -2614,13 +2472,12 @@ class AIConfigAuditEntry(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = _owner("ai_config_audit")
-    action: Mapped[str] = mapped_column(String(30))  # SEED | APPLY | ROLLBACK | VERIFY | DISCOVER | CONNECTION
+    action: Mapped[str] = mapped_column(String(30))  # SEED | APPLY | ROLLBACK | DISCOVER | REMOVE | RESTORE …
     source: Mapped[str] = mapped_column(String(20), default="USER")
     actor: Mapped[str] = mapped_column(String(320), default="")
     result: Mapped[str] = mapped_column(String(20), default="SUCCEEDED")
     version_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     changes: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
-    sync_result: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 

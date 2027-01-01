@@ -1,15 +1,15 @@
-"""A LangChain-compatible chat model that is only a door into the existing LLM gateway.
+"""A LangChain-compatible chat model that is only a door into the existing LLM layer.
 
     graph node → GatewayChatModel(user_id, prompt, call).invoke(prompt_messages(prompt))
                → LLMClient.for_user(...).generate_prompt(prompt, call)      ← app/services/llm/, unchanged
-               → worker resolution, active AIConfigVersion, failover, escalation, LiteLLM fallbacks,
+               → worker resolution, active AIConfigVersion, failover, backups, escalation,
                  contract validation and correction retry, LLMRequestLog + ExternalAPIRequestLog
 
 It adds nothing to routing and records nothing itself, so a call made through it is the same call, with the same
 rows, as one made directly. There is no `model` argument: the worker's model comes from its configuration. The prompt
 must be a registered app/prompts prompt, bound when the model is made; the messages a graph passes must be exactly
-that prompt's messages, so no prompt text can be written in a graph node. The gateway answers JSON objects only:
-tool binding and structured-output helpers are not supported (they would need a gateway that does not exist yet).
+that prompt's messages, so no prompt text can be written in a graph node. LLMClient answers JSON objects only:
+tool binding and structured-output helpers are not supported (LLMClient offers neither).
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ from app.prompts.common import Prompt
 from app.services.ai_workers import worker_for_prompt
 from app.services.llm import LLMClient, LLMConfigError
 
-ROUTING_FIELDS = ("worker_type", "mode", "configured", "requested_model", "model_group", "routing_tier",
+ROUTING_FIELDS = ("worker_type", "mode", "configured", "requested_model",
                   "fallback_used", "escalated", "escalation_reason", "config_version", "latency_ms")
 
 

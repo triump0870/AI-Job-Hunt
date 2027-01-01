@@ -18,10 +18,8 @@ from app.services.ai_config import resolve as resolve_ai_config
 from app.settings import get_settings
 from app.tenancy import require_user_id
 
-KEY_COLUMNS = {"openrouter": "openrouter_api_key_enc", "openai": "openai_api_key_enc",
-               "anthropic": "anthropic_api_key_enc", "gemini": "gemini_api_key_enc", "apify": "apify_api_token_enc"}
-KEY_LABELS = {"openrouter": "OpenRouter", "openai": "OpenAI", "anthropic": "Anthropic", "gemini": "Gemini",
-              "apify": "Apify"}
+KEY_COLUMNS = {"openrouter": "openrouter_api_key_enc", "apify": "apify_api_token_enc"}
+KEY_LABELS = {"openrouter": "OpenRouter", "apify": "Apify"}
 
 Row = TypeVar("Row", CandidateProfile, AppSetting)
 
@@ -62,7 +60,7 @@ def profile_for(db: Session, user_id: int | None = None) -> CandidateProfile:
 def settings_for(db: Session, user_id: int | None = None) -> AppSetting:
     settings = get_settings()
     return _get_or_create(db, AppSetting, _owner(db, user_id), llm_provider=settings.llm_provider,
-                          model=getattr(settings, f"{settings.llm_provider}_model", "") or "")
+                          model=settings.openrouter_model)
 
 
 # Who does the tailoring and review reasoning: the configured model API (backend workers) or Claude Desktop over MCP.
@@ -175,14 +173,8 @@ def set_user_keys(db: Session, updates: dict[str, str | None], user_id: int | No
 
 
 def ai_ready(db: Session, user_id: int) -> tuple[bool, str]:
-    """Whether this account's chosen AI provider can be called, so workers never burn attempts on a missing key."""
+    """Whether this account's models can be called, so workers never burn attempts on a missing key."""
     provider = resolve_ai_config(get_settings(), ai_overrides(db, user_id))["llm_provider"]
-    if provider == "litellm":
-        from app.services.ai_model_config import catalog_ready
-
-        if catalog_ready(db, user_id):
-            return True, ""
-        return False, "No LiteLLM base URL or connection saved in AI Orchestration → Models"
     if provider == "mock" or user_keys(db, user_id).get(provider):
         return True, ""
     return False, f"No {KEY_LABELS.get(provider, provider)} API key saved in Settings"

@@ -5,7 +5,6 @@ SQLite.
 """
 import asyncio
 import re
-import sys
 import threading
 import time
 import uuid
@@ -29,7 +28,6 @@ from app.services.lifecycle import ErrorCategory
 from app.services.lifecycle import WorkflowState as S
 from app.services.llm import (LLMClient, LLMConfigError, LLMRateLimitError, LLMResponseError, LLMResult,
                               LLMTimeoutError)
-from app.services.llm.errors import provider_error
 from app.services.llm.output import extract_json
 from app.services.user_settings import set_user_keys, settings_for
 from app.settings import get_settings
@@ -739,12 +737,7 @@ def test_a_resume_deleted_while_ranking_hands_the_task_back(pg_sessions, owner, 
 
 
 def test_free_only_protection_blocks_a_paid_rank_model_before_any_request(pg_sessions, owner, monkeypatch):
-    class NoNetwork:
-        def __init__(self, **_):
-            raise AssertionError("no request may be made")
-
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=NoNetwork))
-    monkeypatch.setattr(get_settings(), "rank_model", "anthropic/paid-model")
+    monkeypatch.setattr(get_settings(), "openrouter_model_rank", "vendor/paid-model")
     with pg_sessions() as db:
         set_user_keys(db, {"openrouter": "sk-or-v1-owner"}, user_id=owner)
         settings_for(db, owner).preferences = {"ai": {"llm_provider": "openrouter", "require_free": True}}
@@ -753,7 +746,7 @@ def test_free_only_protection_blocks_a_paid_rank_model_before_any_request(pg_ses
     assert rank(pg_sessions)["waiting"] == 1
     with pg_sessions() as db:
         task, job = tasks_of(db, job_id)[0], db.get(Job, job_id)
-        assert task.attempt_count == 0 and task.status == "PENDING" and "OPENROUTER_REQUIRE_FREE" in task.last_error
+        assert task.attempt_count == 0 and task.status == "PENDING" and "free-only guard is on" in task.last_error
         assert job.state is S.RANK_PENDING and job.fit_score is None
 
 
@@ -866,10 +859,7 @@ def test_stage_routing_ignores_markers_inside_the_job_description():
     profile = SimpleNamespace(name="A", headline="", target_roles=[], preferred_locations=[], work_authorization="",
                               search_preferences={}, location="")
     prompt = build_ranking_prompt(candidate_profile=profile, resume=RESUME, evidence=[], job=job)
-    client = LLMClient(overrides={"llm_provider": "openrouter", "stage_models": {"rank": "rank/model:free",
-                                                                                 "tailor": "tailor/model:free"}},
-                       keys={})
-    assert client.model_for("rank") == ("openrouter", "rank/model:free")
+    client = LLMClient(overrides={"llm_provider": "openrouter", "model": "vendor/model:free"}, keys={})
     with pytest.raises(LLMConfigError):
         client.generate_prompt(prompt)  # no key: refused before any request, whatever the posting says
     mock = LLMClient(overrides={"llm_provider": "mock"}).generate_prompt(prompt)
@@ -878,31 +868,20 @@ def test_stage_routing_ignores_markers_inside_the_job_description():
 
 # ───────────── the LLM layer and the API (SQLite is fine) ─────────────
 
-def test_provider_errors_are_typed():
-    class APITimeoutError(Exception):
-        pass
-
-    class RateLimitError(Exception):
-        status_code = 429
-
-    assert isinstance(provider_error("OpenAI", "m", APITimeoutError("slow")), LLMTimeoutError)
-    assert isinstance(provider_error("OpenAI", "m", RateLimitError("busy")), LLMRateLimitError)
-    assert type(provider_error("OpenAI", "m", ConnectionError("down"))).__name__ == "LLMError"
+def test_unusable_answers_and_a_paid_model_are_typed_errors():
     for text in ("no json here", '{"broken": ', "[1, 2]"):
         with pytest.raises(LLMResponseError):
             extract_json(text)
-    with pytest.raises(LLMConfigError, match="REQUIRE_FREE"):
-        LLMClient(overrides={"llm_provider": "openrouter", "model": "vendor/paid"}, keys={"openrouter": "k"}) \
-            .generate_json("s", "FIT_ANALYSIS\n")
+    with pytest.raises(LLMConfigError, match="free-only guard is on"):
+        LLMClient(overrides={"llm_provider": "openrouter", "model": "vendor/paid", "require_free": True},
+                  keys={"openrouter": "k"}).generate_json("s", "FIT_ANALYSIS\n")
 
 
-def test_rank_model_setting_applies_to_any_provider(monkeypatch):
-    monkeypatch.setattr(get_settings(), "rank_model", "gpt-rank")
-    client = LLMClient(overrides={"llm_provider": "openai"}, keys={"openai": "k"})
-    assert client.model_for("rank") == ("openai", "gpt-rank")
-    assert client.model_for("tailor")[1] != "gpt-rank"
-    saved = LLMClient(overrides={"llm_provider": "openai", "stage_models": {"rank": "saved-rank"}})
-    assert saved.model_for("rank") == ("openai", "saved-rank")  # a model saved in Settings wins
+def test_the_servers_rank_model_is_the_rankers_default_only(monkeypatch):
+    monkeypatch.setattr(get_settings(), "openrouter_model_rank", "vendor/rank")
+    client = LLMClient(overrides={"llm_provider": "openrouter", "model": "vendor/default"}, keys={"openrouter": "k"})
+    assert client.default_models("RANKER")[0] == "vendor/rank"
+    assert client.default_models("TAILOR")[0] == "vendor/default"
 
 
 def test_creating_and_requesting_jobs_through_the_api_never_calls_the_ranker(monkeypatch):

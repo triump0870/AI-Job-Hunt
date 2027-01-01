@@ -17,11 +17,11 @@ yet, and how to add a stage. The rules a change has to keep are in AGENTS.md ("A
 | `applications`, `application_events`, `followups` | Approval, submission, tracker stage moves, follow-ups | Approval → Application → Inbox → Interview / Outcome / Follow-up edges and the job path after QUALIFIED |
 | `application_communication_events` | Inbox classification, stage decision, user corrections | Trace classification events (type only) |
 | `search_runs` | Apify runs in flight | Discovery "running" count |
-| `llm_request_logs` | Per-call stage, worker, configured / requested / actual model, model group, fallback, escalation, schema result, latency, tokens, cost, trace id, job/application | AI node metrics, recent activity, actual model on packets and steps, trace LLM events |
+| `llm_request_logs` | Per-call stage, worker, configured / requested / actual model, fallback, escalation, schema result, latency, tokens, cost, trace id, job/application | AI node metrics, recent activity, actual model on packets and steps, trace LLM events |
 | `external_api_request_logs` | Per-call provider, operation, status, latency, retries, job/application, trace id | External node health (Apify, job boards, WEB `jd_recovery_*`, Gmail), trace external events |
 | `system_logs` | Failures, scheduler runs, milestones, by trace id and entity | Trace log events |
 | `ai_config_versions` + `model_resolution.active_snapshot` / `resolve` | The applied configuration per account | Current assignment (FIXED / TIER, fallback, escalation) |
-| `ai_config.resolve` + `user_settings.ai_overrides` | Direct-provider mode, its default and stage models (Models & routing) | Assignment on OpenAI, Anthropic and Gemini (`DIRECT`); on OpenRouter, the model of a worker with none of its own |
+| `ai_config.resolve` + `user_settings.ai_overrides` | The default model, and each worker's server default (Models & routing → Settings) | The model of a worker with none of its own |
 | `ai_models.health_status` | The last health check of each model | DEGRADED when a worker's model failed its check |
 | `monitoring.percentile`, `external_monitoring.health` | Shared aggregate helpers | Reused for every latency percentile and external health block |
 
@@ -70,9 +70,8 @@ work joins the topology the same way as any other stage: its node, its edges, an
 ## Models & routing
 
 AI Orchestration has two workspaces: **Pipeline** (the graph above) and **Models & routing** (`#orchestration/models`,
-`app/static/ai_models.js`), which moved here from Settings. It shows the route (LiteLLM gateway or direct provider), how
-a request finds its model (worker → fixed model or tier → model → fallback), each worker's assignment as a
-card, the model catalog, tiers, the LiteLLM connection and the version history.
+`app/static/ai_models.js`), which moved here from Settings. It shows each worker's
+model and backups, the model catalog and tiers, failover, the default model and the version history.
 Every edit goes to the draft; **Preview → Apply** makes it a new version. A node's **Change model** button opens its
 worker's editor there. Old `#settings/ai` links redirect.
 

@@ -981,37 +981,3 @@ def describe_fields(contract: type[BaseModel], *, skip: tuple[str, ...] = ()) ->
 
 
 _KEEP = {"type", "properties", "items", "enum", "required", "anyOf", "additionalProperties"}
-
-
-def _strict(node: Any) -> tuple[Any, bool]:
-    """A copy limited to widely supported keywords, every object closed and fully required. The second value is False
-    when some object is free-form (a provider's strict mode cannot express it)."""
-    if isinstance(node, list):
-        parts = [_strict(v) for v in node]
-        return [p for p, _ in parts], all(ok for _, ok in parts)
-    if not isinstance(node, dict):
-        return node, True
-    out, ok = {}, True
-    for key, value in node.items():
-        if key not in _KEEP or key == "additionalProperties":
-            continue
-        if key == "properties":
-            parts = {name: _strict(child) for name, child in value.items()}
-            out[key] = {name: part for name, (part, _) in parts.items()}
-            ok = ok and all(child_ok for _, child_ok in parts.values())
-        else:
-            out[key], child_ok = _strict(value)
-            ok = ok and child_ok
-    if out.get("type") == "object":
-        if "properties" in out:
-            out["additionalProperties"] = False
-            out["required"] = list(out["properties"])
-        else:
-            ok = False
-    return out, ok
-
-
-def response_format(contract: type[BaseModel]) -> dict[str, Any]:
-    """An OpenAI-style `json_schema` response format (LiteLLM translates it for other providers)."""
-    schema, strict = _strict(resolved_schema(contract))
-    return {"type": "json_schema", "json_schema": {"name": contract.__name__, "schema": schema, "strict": strict}}

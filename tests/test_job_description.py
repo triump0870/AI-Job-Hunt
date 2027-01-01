@@ -1,4 +1,5 @@
 """Structured job descriptions: parsing, requirement evidence, corrections, async tasks and job context."""
+import json
 import uuid
 
 import pytest
@@ -1072,7 +1073,9 @@ def test_a_wrong_shape_in_the_structured_description_is_a_schema_failure_inside_
     """A small model answering education_requirements as an object: the gateway sees it as the schema failure it is,
     logs it so, and asks once more with the exact problem, instead of logging a success the task cannot use."""
     from app.models import LLMRequestLog
-    from app.services.llm import LLMClient, LLMSchemaError
+    from app.services.llm import LLMSchemaError
+    from app.services.llm.providers.base import ChatResponse
+    from app.services.llm.providers.mock import Mock
 
     answers = [
         {"structured_description": {"education_requirements": {"Minimum education": "Bachelor's degree"}},
@@ -1081,12 +1084,10 @@ def test_a_wrong_shape_in_the_structured_description_is_a_schema_failure_inside_
     ]
     sent = []
 
-    def model(self, provider, system, user_message, task, model_name, config, attempt):
-        from app.services.llm import LLMResult
-        sent.append(user_message)
-        attempt.sent, attempt.model = True, "small-model"
-        return LLMResult(answers[len(sent) - 1], "mock", "small-model")
-    monkeypatch.setattr(LLMClient, "_dispatch", model)
+    def model(self, request):
+        sent.append(request.user)
+        return ChatResponse(text=json.dumps(answers[len(sent) - 1]), model="small-model")
+    monkeypatch.setattr(Mock, "chat", model)
     job_id = add_job(user)
     with session(user) as db:
         parsed = jd.parse_now(db, db.get(Job, job_id))

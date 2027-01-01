@@ -956,7 +956,7 @@ def _constraints(query: str | None = None, provider: str | list[str] | None = No
                  exclude_provider: str | list[str] | None = None, free_only: bool = False,
                  min_context: int | None = None, needs_structured_output: bool = False, needs_tools: bool = False,
                  needs_reasoning: bool = False, max_input_cost_per_million: float | None = None,
-                 max_cost_per_request: float | None = None, in_gateway_only: bool = False) -> Any:
+                 max_cost_per_request: float | None = None, in_catalog_only: bool = False) -> Any:
     from app.services.model_market import Constraints
 
     def names(value: Any) -> tuple[str, ...]:
@@ -971,7 +971,7 @@ def _constraints(query: str | None = None, provider: str | list[str] | None = No
                        exclude_providers=names(exclude_provider), free_only=bool(free_only), min_context=min_context,
                        needs_structured_output=bool(needs_structured_output), needs_tools=bool(needs_tools),
                        needs_reasoning=bool(needs_reasoning), max_input_cost_per_million=max_input_cost_per_million,
-                       max_cost_per_request=max_cost_per_request, in_gateway_only=bool(in_gateway_only))
+                       max_cost_per_request=max_cost_per_request, in_catalog_only=bool(in_catalog_only))
 
 
 def list_model_sources(db: Session, refresh: bool = False) -> dict[str, Any]:
@@ -986,7 +986,7 @@ def list_model_sources(db: Session, refresh: bool = False) -> dict[str, Any]:
 def search_models(db: Session, query: str | None = None, provider: str | list[str] | None = None,
                   free_only: bool = False, min_context: int | None = None, needs_structured_output: bool = False,
                   needs_tools: bool = False, needs_reasoning: bool = False,
-                  max_input_cost_per_million: float | None = None, in_gateway_only: bool = False,
+                  max_input_cost_per_million: float | None = None, in_catalog_only: bool = False,
                   limit: int = 20) -> dict[str, Any]:
     from app.services import model_market
 
@@ -994,12 +994,11 @@ def search_models(db: Session, query: str | None = None, provider: str | list[st
     constraints = _constraints(query=query, provider=provider, free_only=free_only, min_context=min_context,
                                needs_structured_output=needs_structured_output, needs_tools=needs_tools,
                                needs_reasoning=needs_reasoning, max_input_cost_per_million=max_input_cost_per_million,
-                               in_gateway_only=in_gateway_only)
+                               in_catalog_only=in_catalog_only)
     found = model_market.catalog(db, _account(db))
     rows = [row for row in found.rows if model_market.matches(row, constraints)[0]]
     # Yours first, then the cheapest known input price; unknown prices last.
-    rows.sort(key=lambda r: (not r.in_gateway, r.input_per_million is None, r.input_per_million or 0,
-                             r.platform, r.model_id))
+    rows.sort(key=lambda r: (not r.in_catalog, r.input_per_million is None, r.input_per_million or 0, r.model_id))
     return {"ok": True, "count": len(rows), "models": [r.public() for r in rows[:limit]],
             "truncated": len(rows) > limit, "sources": found.sources, "note": MARKET_NOTE}
 
@@ -1009,7 +1008,7 @@ def suggest_models(db: Session, worker_type: str | None = None, use_case: str | 
                    exclude_provider: str | list[str] | None = None, free_only: bool = False,
                    min_context: int | None = None, needs_structured_output: bool = False, needs_tools: bool = False,
                    needs_reasoning: bool = False, max_cost_per_request: float | None = None,
-                   in_gateway_only: bool = False, limit: int = 5) -> dict[str, Any]:
+                   in_catalog_only: bool = False, limit: int = 5) -> dict[str, Any]:
     from app.services import model_market, model_resolution
 
     user_id = _account(db)
@@ -1021,7 +1020,7 @@ def suggest_models(db: Session, worker_type: str | None = None, use_case: str | 
     constraints = _constraints(provider=provider, exclude_provider=exclude_provider, free_only=free_only,
                                min_context=min_context, needs_structured_output=needs_structured_output,
                                needs_tools=needs_tools, needs_reasoning=needs_reasoning,
-                               max_cost_per_request=max_cost_per_request, in_gateway_only=in_gateway_only)
+                               max_cost_per_request=max_cost_per_request, in_catalog_only=in_catalog_only)
     found = model_market.catalog(db, user_id)
     snapshot = model_resolution.active_snapshot(user_id)[1]
     try:
@@ -1036,8 +1035,8 @@ def suggest_models(db: Session, worker_type: str | None = None, use_case: str | 
     current = model_market.current_model(found.rows, user_id, worker_type, needs) if worker_type else None
     model_market.compare(ranked["suggestions"], current)
     for item in ranked["suggestions"][:model_market.ENDPOINTS_LIMIT]:
-        if item["platform"] == "openrouter":  # live per-provider uptime and latency, for the final few only
-            item["openrouter_endpoints"] = model_market.openrouter_endpoints(item["model_id"], user_id)
+        # Live per-provider uptime and latency, for the final few only.
+        item["openrouter_endpoints"] = model_market.openrouter_endpoints(item["id"], user_id)
     return {"ok": True, "worker_type": worker_type, "use_case": needs.label, "objective": objective,
             "requirements": {"structured_output": needs.structured_output, "min_context": needs.min_context,
                              "typical_input_tokens": needs.input_tokens, "typical_output_tokens": needs.output_tokens,
@@ -1051,23 +1050,19 @@ def get_model_details(db: Session, model_id: str) -> dict[str, Any]:
     from app.services import model_market
 
     if not isinstance(model_id, str) or not model_id.strip() or len(model_id) > 300:
-        raise ToolError("model_id must be an id from search_models or suggest_models, e.g. openrouter/openai/gpt-4o, "
-                        "or a gateway model name")
+        raise ToolError("model_id must be an id from search_models or suggest_models, e.g. openai/gpt-oss-120b")
     wanted = model_id.strip()
     found = model_market.catalog(db, _account(db))
-    rows = [r for r in found.rows if f"{r.platform}/{r.model_id}".lower() == wanted.lower()
-            or wanted in r.gateway_names]
-    if not rows:  # the same model on every platform that serves it
+    rows = [r for r in found.rows if r.key == wanted.lower()]
+    if not rows:  # every variant of the same model
         base = model_market.base_name(wanted)
         rows = [r for r in found.rows if model_market.base_name(r.model_id) == base][:20]
     if not rows:
         raise ToolError(f"No model {wanted} in any source; try search_models")
     out = []
     for row in rows:
-        item = row.public()
-        if row.platform == "openrouter":
-            item["openrouter_endpoints"] = model_market.openrouter_endpoints(row.model_id, db.info["user_id"])
-        out.append(item)
+        out.append({**row.public(),
+                    "openrouter_endpoints": model_market.openrouter_endpoints(row.model_id, db.info["user_id"])})
     return {"ok": True, "count": len(out), "models": out, "sources": found.sources, "note": MARKET_NOTE}
 
 

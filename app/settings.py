@@ -24,62 +24,33 @@ class Settings(BaseSettings):
     # Secure cookie flag. Unset = on when the request arrives over HTTPS.
     session_cookie_secure: bool | None = None
 
-    # LLM provider: litellm | openai | anthropic | openrouter | gemini | mock. `litellm` is gateway mode: every
-    # worker's model comes from AI Orchestration → Models and every request goes through the LiteLLM proxy.
+    # Who answers AI requests: openrouter, or mock (no API calls, for development and tests). Every worker's model comes
+    # from AI Orchestration → Models & routing; a worker with none uses OPENROUTER_MODEL.
     llm_provider: str = "openrouter"
     upload_dir: str = "./data/resumes"
     max_resume_upload_mb: int = 8
 
-    openai_api_key: str | None = None
-    openai_model: str = "gpt-5.6-luna"
-
-    anthropic_api_key: str | None = None
-    anthropic_model: str = "claude-sonnet-5"
-
-    # Direct Gemini (Google AI Studio / Gemini API key)
-    gemini_api_key: str | None = None
-    gemini_model: str = "gemini-2.5-flash"
-
-    # OpenRouter is OpenAI-compatible. `openrouter/free` automatically routes
-    # among currently available free models that can satisfy the request.
+    # OpenRouter. `openrouter/free` picks among the free models that can answer the request. OPENROUTER_API_KEY is
+    # copied (encrypted) into the first account only; every other account saves its own in Settings → API keys.
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "openrouter/free"
+    # A different default for the ranking, tailoring, review and follow-up workers.
     openrouter_model_rank: str | None = None
-    # Provider-independent model for the rank stage (any provider). A model saved in Settings still wins.
-    rank_model: str | None = None
-    # The same for the other stages. In LiteLLM gateway mode they seed the matching workers' model assignments
-    # the first time an account's AI model configuration is created (app.services.ai_model_config).
-    tailor_model: str | None = None
-    review_model: str | None = None
-    followup_model: str | None = None
     openrouter_model_tailor: str | None = None
     openrouter_model_review: str | None = None
     openrouter_model_followup: str | None = None
+    # Asked in order when the default model does not answer (comma separated).
     openrouter_fallback_models: str = ""
     openrouter_require_free: bool = True
     openrouter_max_tokens: int = 5000
     openrouter_site_url: str | None = None
     openrouter_app_name: str = "Job Hunt OS"
-    # Every provider call: request timeout and SDK-level retries (the workers retry on their own too).
+    # Every AI request: its timeout, and how often a model that did not answer is asked again (the workers retry on
+    # their own too).
     llm_request_timeout_seconds: int = 120
     llm_max_retries: int = 1
 
-    # LiteLLM gateway (AI Orchestration → Models). These are bootstrap values: an account's saved connection wins.
-    # LITELLM_API_KEY is copied (encrypted) into the FIRST account only, like the provider keys above.
-    litellm_base_url: str | None = None
-    litellm_api_key: str | None = None
-    # Used when a worker has no usable assignment yet (for example a tier nobody has mapped to a model).
-    litellm_default_model: str | None = None
-    # Seed values for the default tiers, as LiteLLM model names (aliases), e.g. tier-1-fast. Blank = unmapped.
-    litellm_tier_fast: str | None = None
-    litellm_tier_primary: str | None = None
-    litellm_tier_deep: str | None = None
-    # The local Ollama server whose models are suggested as local models. Operator-level: the app only
-    # ever fetches this URL, never one a user types in.
-    ollama_base_url: str = "http://localhost:11434"
-    # Management calls (discovery, connection test); inference uses llm_request_timeout_seconds.
-    litellm_admin_timeout_seconds: int = 15
     # How long a worker's resolved model configuration is cached in-process. Every applied change clears the
     # cache at once in this process; other processes pick it up within this many seconds.
     ai_config_cache_seconds: int = 30
@@ -96,7 +67,7 @@ class Settings(BaseSettings):
     # Model prices and context windows (app.services.model_catalog). Blank uses app/model_catalog.json.
     model_catalog_file: str | None = None
     # The model market (app.services.model_market, MCP search_models / suggest_models): public model catalogs read
-    # for suggestions only, cached in-process. Off: only your gateway, your local Ollama and your own telemetry.
+    # for suggestions only, cached in-process. Off: only your own catalog and telemetry.
     model_market_enabled: bool = True
     model_market_cache_hours: float = 6
     # Worker model suggestions (AI Orchestration → Workers) may also use how a model did across every account on this
@@ -104,15 +75,8 @@ class Settings(BaseSettings):
     # account's usage can be read from it. Off: suggestions come from the account's own requests and the catalogs.
     platform_model_stats_enabled: bool = True
     platform_model_stats_min_accounts: int = 3
-    # Optional catalog keys, used only to list models (never to call one). Without a key that source is "not
-    # configured" (Groq, Artificial Analysis) or tried without one (Ollama Cloud); nothing is guessed in its place.
+    # Optional key for Artificial Analysis benchmark scores in model suggestions. Without it they are left out.
     artificial_analysis_api_key: str | None = None
-    groq_api_key: str | None = None
-    ollama_api_key: str | None = None
-
-    # Google ADK / Vertex AI Agent Engine. Authentication and project/location
-    # are read by the Google SDK from standard GOOGLE_* environment variables.
-    gemini_agent_model: str = "gemini-2.5-flash"
 
     apify_api_token: str | None = None
     apify_actor_id: str = "openclawai/job-board-scraper"
@@ -511,7 +475,7 @@ class Settings(BaseSettings):
     # Candidate knowledge retrieval (RAG, app.services.rag_retrieval). RAG_RETRIEVAL_MODE: off (default; the context
     # builders select evidence exactly as before), shadow (they still do, and the retrieval result is computed beside
     # it and compared in Monitoring → Logs, ids only), on (job contexts take their evidence from retrieval, scoped to
-    # the job's own resume). RAG_VECTOR_ENABLED adds embeddings (the configured EMBEDDER model, through LiteLLM) to
+    # the job's own resume). RAG_VECTOR_ENABLED adds embeddings (the configured EMBEDDER model) to
     # the keyword search and runs the rag_index job; without it retrieval is full-text only.
     rag_retrieval_mode: str = "off"
     rag_vector_enabled: bool = False

@@ -85,7 +85,7 @@ beforeEach(() => {
         row({ task_id: 52, job_id: 9, kind: 'reviewing', status: 'SUCCEEDED', stage: 'done', can_kill: false, reviewer_score: 82, finished_at: '2026-10-04T11:00:00' })] }
       : url.startsWith('/api/workers/indexing') ? (routes.indexingUrl = url, { kind: 'indexing', status_counts: { all: 2 }, rows: [
         row({ task_id: 61, job_id: null, kind: 'indexing', title: 'Evidence #12', company: 'index v3 (building)', subject: { type: 'evidence', id: 12, index_version: 3, sensitive: false },
-          model: { model: 'text-embedding-3-small', route: 'LITELLM', route_label: 'LiteLLM', source: 'next', backups: [] } }),
+          model: { model: 'openai/text-embedding-3-small', route: 'OPENROUTER', route_label: 'OpenRouter', source: 'next', backups: [] } }),
         row({ task_id: 62, job_id: null, kind: 'indexing', status: 'STOPPED', title: 'Saved answer #4', company: 'index v3 (building)', can_kill: false, can_run_now: true,
           last_error: 'Stopped by you', subject: { type: 'knowledge_answer', id: 4, index_version: 3, sensitive: true } })] })
       : url.startsWith('/api/workers/resume_parsing') ? (routes.resumeUrl = url, { kind: 'resume_parsing', status_counts: { all: 1 }, rows: [
@@ -217,8 +217,8 @@ describe('Running workers', () => {
   it('shows each active task’s model and route, and what moved it off its model', async () => {
     const base = parsing();
     base.rows = [
-      row({ model: { model: 'nemotron-3-super:cloud', route: 'LITELLM', route_label: 'LiteLLM', via: 'tier DEEP_REVIEW', source: 'used', backups: ['Openrouter'] },
-        model_change: { kind: 'FAILOVER', from: 'nemotron-3-super:cloud', to: 'Openrouter', reason: 'its model was resting' } }),
+      row({ model: { model: 'nvidia/nemotron-3-super', route: 'OPENROUTER', route_label: 'OpenRouter', via: 'tier DEEP_REVIEW', source: 'used', backups: ['openrouter/free'] },
+        model_change: { kind: 'FAILOVER', from: 'nvidia/nemotron-3-super', to: 'Openrouter', reason: 'its model was resting' } }),
       row({ task_id: 12, status: 'QUEUED', can_kill: false, can_run_now: true, attempt: 0,
         model: { model: 'openrouter/free', route: 'OPENROUTER', route_label: 'OpenRouter', via: null, source: 'next', backups: [] }, model_change: null }),
       row({ task_id: 13, status: 'FAILED', can_kill: false, can_run_now: true })];
@@ -226,18 +226,18 @@ describe('Running workers', () => {
     const w = await open();
     const rows = [...w.querySelectorAll('.wk-row')];
     expect(w.querySelector('.wk-head').textContent).toContain('Model & route');
-    expect(rows[0].querySelector('.wk-route').textContent).toBe('LiteLLM');
-    expect(rows[0].querySelector('.wk-model').textContent).toContain('nemotron-3-super:cloud');
+    expect(rows[0].querySelector('.wk-route').textContent).toBe('OpenRouter');
+    expect(rows[0].querySelector('.wk-model').textContent).toContain('nvidia/nemotron-3-super');
     expect(rows[0].querySelector('.wk-model small').textContent).toBe('in use · tier DEEP_REVIEW');
     expect(rows[0].querySelector('.wk-change').classList.contains('t-bad')).toBe(true);
     expect(rows[0].querySelector('.wk-change').textContent).toContain('Failed over');
-    expect(rows[0].querySelector('.wk-change s').textContent).toBe('nemotron-3-super:cloud');
+    expect(rows[0].querySelector('.wk-change s').textContent).toBe('nvidia/nemotron-3-super');
     expect(rows[0].querySelector('.wk-change').title).toContain('its model was resting');
     expect(rows[1].querySelector('.wk-route.direct').textContent).toBe('OpenRouter');
     expect(rows[1].querySelector('.wk-model small').textContent).toBe('next request');
     expect(rows[1].querySelector('.wk-change').textContent).toContain('No change');
     expect(rows[2].querySelector('.wk-model.empty')).not.toBeNull();  // a finished task shows no model
-    base.rows = [row({ task_id: 14, status: 'COMPLETED', model: { model: 'old-model', route: 'LITELLM', route_label: 'LiteLLM', via: null, source: 'used', backups: [] }, model_change: null }),
+    base.rows = [row({ task_id: 14, status: 'COMPLETED', model: { model: 'old-model', route: 'OPENROUTER', route_label: 'OpenRouter', via: null, source: 'used', backups: [] }, model_change: null }),
       row({ task_id: 15, status: 'FAILED', model: { model: null, source: 'none' }, model_change: null })];
     const done = [...(await open()).querySelectorAll('.wk-row')];
     expect(done[0].querySelector('.wk-model small').textContent).toBe('used');
@@ -267,7 +267,7 @@ describe('Running workers', () => {
     expect(rows.map(r => r.querySelector('.small.b').textContent.trim())).toEqual(['Evidence #12 · index v3 (building)', 'Saved answer #4 · index v3 (building) question only']);
     expect(rows.every(r => !r.querySelector('[data-act="open-job"]'))).toBe(true);
     expect(rows[0].querySelector('[data-act="wk-kill"]')).not.toBeNull();
-    expect(rows[0].textContent).toContain('text-embedding-3-small');
+    expect(rows[0].textContent).toContain('openai/text-embedding-3-small');
     expect(rows[1].querySelector('[data-act="wk-run-now"]')).not.toBeNull();
     expect(rows[1].querySelector('[data-wk-select="indexing"]')).not.toBeNull();  // a stopped entry can be retried in bulk
     expect(v.querySelector('#wk-q-indexing').getAttribute('placeholder')).toContain('#source id');
@@ -645,7 +645,7 @@ describe('Running workers', () => {
   });
 
   it('selects failed tasks and retries them in bulk', async () => {
-    const failed = (id, extra = {}) => row({ task_id: id, job_id: id, title: `Job ${id}`, status: 'FAILED', can_kill: false, can_run_now: true, last_error: 'ollama.com:443', ...extra });
+    const failed = (id, extra = {}) => row({ task_id: id, job_id: id, title: `Job ${id}`, status: 'FAILED', can_kill: false, can_run_now: true, last_error: 'openrouter.ai:443', ...extra });
     routes.parsing = { ...parsing(), rows: [row(), failed(21), failed(22), failed(23), failed(24, { retried_by: { task_id: 40, status: 'QUEUED' }, can_run_now: false })] };
     const v = await open();
     const boxes = () => [...view().querySelectorAll('[data-wk-select="parsing"]')];
@@ -686,7 +686,7 @@ describe('Running workers', () => {
   });
 
   it('explains a waiting or retrying task in full behind an ⓘ', async () => {
-    const long = 'LLMRateLimitError: LiteLLM request failed for model=Auto-Router: litellm.RateLimitError: Ollama_chatException - timed out waiting for a concurrent request';
+    const long = 'LLMRateLimitError: OpenRouter request failed for model=openrouter/free: Provider returned error — timed out waiting for a concurrent request';
     routes.parsing = { ...parsing(), rows: [row({ task_id: 31, status: 'RETRYING', attempt: 2, max_attempts: 3, last_error: long, error_category: 'RATE_LIMITED', next_attempt_at: '2099-01-01T00:00:00', reason: 'description_changed', can_run_now: true }),
       row({ task_id: 32, status: 'QUEUED', attempt: 0, last_error: null, can_kill: false, can_run_now: true })] };
     const v = await open();

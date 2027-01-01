@@ -1,5 +1,5 @@
-"""EmbeddingService: configured (never hard-coded), served through LiteLLM's instrumented client, size-checked, and
-recorded with the cost LiteLLM reported (NULL when it reported none) and never the text."""
+"""EmbeddingService: configured (never hard-coded), asked of OpenRouter over the instrumented client, size-checked, and
+recorded with the cost OpenRouter reported (NULL when it reported none) and never the text."""
 from __future__ import annotations
 
 import json
@@ -13,7 +13,6 @@ from app.services import model_resolution
 from app.services.embeddings import EmbeddingError, EmbeddingService, EmbeddingUnavailable
 from app.settings import get_settings
 from tests.conftest import make_user
-from tests.litellm_fake import embedding_deployment
 
 SECRET_TEXT = "Reduced incidents by 45% at Acme — confidential phrasing 7f3a"
 
@@ -24,10 +23,14 @@ def service(user_id: int) -> EmbeddingService:
         return EmbeddingService.for_user(db, user_id)
 
 
-def configure(acct, litellm, name="embed-small", size=16, *, apply=True):
-    litellm.deployments.append(embedding_deployment(name, "openai/text-embedding-3-small", size))
-    acct.gateway(True)
-    acct.call("POST", "/models/sync")
+def embedder(acct, openrouter, name, size=16):
+    """An embedding model in the catalog; `size` is what the catalog knows, and OpenRouter's vectors have 8 without it."""
+    openrouter.embedders[name] = size or 8
+    acct.add_model(name, model_type="EMBEDDING", embedding_dimensions=size)
+
+
+def configure(acct, openrouter, name="embed-small", size=16, *, apply=True):
+    embedder(acct, openrouter, name, size)
     acct.worker("EMBEDDER", model_mode="FIXED", primary_model=name, enabled=True)
     if apply:
         acct.apply()
@@ -49,16 +52,7 @@ def test_mock_provider_embeds_locally_with_the_configured_test_size():
     assert svc.embed_query("Kafka pipelines") == vectors[0]
 
 
-def test_a_direct_provider_has_no_embeddings(monkeypatch):
-    monkeypatch.setattr(get_settings(), "llm_provider", "openai")
-    user_id = make_user(SessionLocal)
-    with pytest.raises(EmbeddingUnavailable) as caught:
-        service(user_id)
-    assert caught.value.code == "UNSUPPORTED_PROVIDER"
-
-
 def test_the_embedder_is_seeded_off_and_never_borrows_a_chat_tier(account):
-    account.gateway(True)
     worker = next(w for w in account.get("")["workers"] if w["worker_type"] == "EMBEDDER")
     assert worker["capability"] == "EMBEDDING" and worker["config"]["enabled"] is False
     assert worker["resolved"]["model"] is None
@@ -69,16 +63,8 @@ def test_the_embedder_is_seeded_off_and_never_borrows_a_chat_tier(account):
     assert account.call("POST", "/preview")["can_apply"] is True  # an unconfigured embedder blocks nothing
 
 
-def test_discovery_learns_an_embedding_model_and_its_vector_size(account, litellm):
-    litellm.deployments.append(embedding_deployment("embed-small", "openai/text-embedding-3-small", 16))
-    account.gateway(True)
-    account.call("POST", "/models/sync")
-    model = next(m for m in account.get("")["models"] if m["name"] == "embed-small")
-    assert (model["model_type"], model["embedding_dimensions"]) == ("EMBEDDING", 16)
-
-
-def test_validation_keeps_embedding_and_chat_models_apart(account, litellm):
-    configure(account, litellm, apply=False)
+def test_validation_keeps_embedding_and_chat_models_apart(account, openrouter):
+    configure(account, openrouter, apply=False)
     account.worker("RANKER", model_mode="FIXED", primary_model="embed-small")
     errors = account.call("POST", "/preview")["validation"]["errors"]
     assert any(e["path"].startswith("workers.RANKER") and "embedding model" in e["message"] for e in errors)
@@ -89,9 +75,9 @@ def test_validation_keeps_embedding_and_chat_models_apart(account, litellm):
                for e in errors)
 
 
-def test_no_chat_failover_slot_may_hold_an_embedding_model(account, litellm):
-    litellm.deployments.append(embedding_deployment("embed-other", "openai/other", 16))
-    configure(account, litellm, apply=False)
+def test_no_chat_failover_slot_may_hold_an_embedding_model(account, openrouter):
+    embedder(account, openrouter, "embed-other")
+    configure(account, openrouter, apply=False)
     # A chat primary with an embedding model as its fallback or a secondary: failover would send it a chat request.
     account.worker("RANKER", model_mode="FIXED", primary_model="tier-1-fast", fallback_model="embed-small",
                    secondary_models=["embed-other"])
@@ -105,8 +91,8 @@ def test_no_chat_failover_slot_may_hold_an_embedding_model(account, litellm):
                for e in errors)
 
 
-def test_an_embedding_model_of_unknown_size_cannot_be_applied_until_a_test_measures_it(account, litellm):
-    configure(account, litellm, name="embed-nosize", size=None, apply=False)
+def test_an_embedding_model_of_unknown_size_cannot_be_applied_until_a_test_measures_it(account, openrouter):
+    configure(account, openrouter, name="embed-nosize", size=None, apply=False)
     errors = account.call("POST", "/preview")["validation"]["errors"]
     assert any("vector size" in e["message"] for e in errors)
     tested = account.call("POST", "/models/embed-nosize/test")
@@ -114,40 +100,40 @@ def test_an_embedding_model_of_unknown_size_cannot_be_applied_until_a_test_measu
     assert account.call("POST", "/preview")["can_apply"] is True
 
 
-def test_an_embedder_has_no_fallbacks(account, litellm):
-    litellm.deployments.append(embedding_deployment("embed-other", "openai/other", 16))
-    configure(account, litellm, apply=False)
+def test_an_embedder_has_no_fallbacks(account, openrouter):
+    embedder(account, openrouter, "embed-other")
+    configure(account, openrouter, apply=False)
     account.worker("EMBEDDER", fallback_model="embed-other")
     errors = account.call("POST", "/preview")["validation"]["errors"]
     assert any(e["path"] == "workers.EMBEDDER.fallback_model" for e in errors)
 
 
-def test_embeddings_go_through_litellm_with_reported_cost_and_no_text_in_telemetry(account, litellm):
-    configure(account, litellm)
+def test_embeddings_go_through_openrouter_with_reported_cost_and_no_text_in_telemetry(account, openrouter):
+    configure(account, openrouter)
     svc = service(account.user_id)
-    assert (svc.identity.provider, svc.identity.model, svc.identity.dimensions) == ("litellm", "embed-small", 16)
+    assert (svc.identity.provider, svc.identity.model, svc.identity.dimensions) == ("openrouter", "embed-small", 16)
     result = svc.embed_documents([SECRET_TEXT, "Go services"])
     assert len(result.vectors) == 2 and all(len(v) == 16 for v in result.vectors)
-    assert result.answered_model == "openai/text-embedding-3-small" and result.input_tokens == 14
-    assert litellm.embed_bodies[-1]["model"] == "embed-small"
+    assert result.answered_model == "embed-small" and result.input_tokens == 14
+    assert openrouter.embed_bodies[-1]["model"] == "embed-small"
     [row] = rows(account.user_id)
-    assert (row.provider, row.operation, row.status) == ("LITELLM", "embed_documents", "SUCCEEDED")
+    assert (row.provider, row.operation, row.status) == ("OPENROUTER", "embed_documents", "SUCCEEDED")
     assert float(row.estimated_cost) == pytest.approx(0.00002) and row.cost_source == "provider_reported"
     meta = row.request_metadata or {}
-    assert meta["model"] == "embed-small" and meta["answered_model"] == "openai/text-embedding-3-small"
+    assert meta["model"] == "embed-small" and meta["answered_model"] == "embed-small"
     stored = json.dumps({"meta": row.request_metadata, "payload": row.payload, "error": row.error_message})
     assert "confidential phrasing" not in stored
 
 
 @pytest.mark.parametrize("switch", ["account", "server"])
-def test_payload_capture_never_keeps_embedding_text_or_vectors(account, litellm, monkeypatch, switch):
+def test_payload_capture_never_keeps_embedding_text_or_vectors(account, openrouter, monkeypatch, switch):
     from app.services import llm_telemetry
 
     if switch == "account":  # the account's own capture switch (Monitoring → Logs)
         monkeypatch.setattr(llm_telemetry, "account_captures", lambda user_id: True)
     else:  # EXTERNAL_API_DEBUG_PAYLOADS, for every account
         monkeypatch.setattr(get_settings(), "external_api_debug_payloads", True)
-    configure(account, litellm)
+    configure(account, openrouter)
     service(account.user_id).embed_documents([SECRET_TEXT])
     [row] = rows(account.user_id)
     assert row.status == "SUCCEEDED" and row.payload is None and (row.request_size_bytes or 0) > 0
@@ -156,25 +142,25 @@ def test_payload_capture_never_keeps_embedding_text_or_vectors(account, litellm,
     assert "confidential phrasing" not in json.dumps({"meta": meta, "payload": row.payload}, default=str)
 
 
-def test_unreported_cost_stays_unknown(account, litellm):
-    configure(account, litellm)
-    litellm.embed_cost = None
+def test_unreported_cost_stays_unknown(account, openrouter):
+    configure(account, openrouter)
+    openrouter.embed_cost = None
     service(account.user_id).embed_query("Kafka")
     [row] = rows(account.user_id)
     assert row.estimated_cost is None and row.cost_source == "unknown"
 
 
-def test_a_vector_of_the_wrong_size_is_refused(account, litellm):
-    configure(account, litellm)
-    litellm.embed_size_override = 8
+def test_a_vector_of_the_wrong_size_is_refused(account, openrouter):
+    configure(account, openrouter)
+    openrouter.embed_size_override = 8
     with pytest.raises(EmbeddingError) as caught:
         service(account.user_id).embed_documents(["Kafka"])
     assert caught.value.code == "DIMENSION_MISMATCH"
 
 
-def test_a_rate_limit_rests_only_the_embedding_model(account, litellm):
-    configure(account, litellm)
-    litellm.rate_limited.add("embed-small")
+def test_a_rate_limit_rests_only_the_embedding_model(account, openrouter):
+    configure(account, openrouter)
+    openrouter.rate_limited.add("embed-small")
     svc = service(account.user_id)
     with pytest.raises(EmbeddingError) as caught:
         svc.embed_documents(["Kafka"])
@@ -182,20 +168,25 @@ def test_a_rate_limit_rests_only_the_embedding_model(account, litellm):
     with pytest.raises(EmbeddingError) as again:  # cooling down: not even sent
         svc.embed_documents(["Kafka"])
     assert again.value.code == "RATE_LIMITED"
-    assert len(litellm.embed_bodies) == 1
-    from app.services.ai_model_config import gateway_settings
-    from app.services.litellm_client import LiteLLMAPI
-
-    with SessionLocal() as db:
-        url, key = gateway_settings(db, account.user_id)
-    with LiteLLMAPI(url, key, user_id=account.user_id, service="llm") as api:  # a chat model is not blocked
-        assert api.chat({"model": "tier-1-fast", "messages": []}, metadata={"model": "tier-1-fast"}).body["choices"]
+    assert len(openrouter.embed_bodies) == 1
+    assert account.call("POST", "/models/tier-1-fast/test")["success"]  # a chat model is not blocked
 
 
-def test_the_embedder_worker_test_checks_the_size_against_the_configuration(account, litellm):
-    configure(account, litellm)
+def test_an_index_built_through_another_provider_is_rebuilt_never_queried(account, openrouter):
+    from types import SimpleNamespace
+
+    configure(account, openrouter)
+    old = SimpleNamespace(provider="litellm", model="embed-small", underlying_model=None, dimensions=16,
+                          doc_format_version=1)
+    with SessionLocal() as db, pytest.raises(EmbeddingUnavailable) as caught:
+        EmbeddingService.for_version(db, account.user_id, old)
+    assert caught.value.code == "UNSUPPORTED_PROVIDER" and openrouter.embed_bodies == []
+
+
+def test_the_embedder_worker_test_checks_the_size_against_the_configuration(account, openrouter):
+    configure(account, openrouter)
     out = account.call("POST", "/workers/EMBEDDER/test", json={"configuration": "draft"})
     assert out["success"] and out["embedding_dimensions"] == 16
-    litellm.embed_size_override = 8
+    openrouter.embed_size_override = 8
     out = account.call("POST", "/workers/EMBEDDER/test", json={"configuration": "draft"})
     assert not out["success"] and "8-dimension" in out["error"]

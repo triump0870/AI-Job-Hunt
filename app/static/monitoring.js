@@ -29,7 +29,7 @@ const MON_EXT_ERRORS = { TIMEOUT: 'Timeouts', RATE_LIMIT: 'Rate limits (429)', C
 
 // How a request's output contract was enforced, and why an answer failed it (app.prompts.contracts).
 const MON_SCHEMA_ENFORCEMENT = {
-  native_schema: 'JSON Schema enforced by the provider', json_mode: 'JSON mode; contract checked by Job Hunt OS',
+  json_mode: 'JSON mode; contract checked by Job Hunt OS',
   prompt_only: 'contract in the prompt; checked by Job Hunt OS', none: 'no contract',
 };
 function monSchemaReason(reason) {
@@ -112,7 +112,7 @@ const monStage = s => MON_STAGES[s] || s;
    Six dimensions, never one score. Every number is an aggregate of raw request rows (/api/monitoring/performance);
    a dash means the provider did not report it, not zero. */
 const MON_PERF_BY = [['model', 'Model'], ['provider', 'Provider'], ['worker', 'Worker'], ['stage', 'Stage'], ['prompt_version', 'Prompt version'],
-  ['config_version', 'Config version'], ['routing_tier', 'Routing tier'], ['day', 'Day'], ['hour', 'Hour']];
+  ['config_version', 'Config version'], ['day', 'Day'], ['hour', 'Hour']];
 const monRate = v => v == null ? '—' : v < 10 ? v.toFixed(1) : String(Math.round(v));
 const monPerMin = v => v == null ? '—' : v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2);
 const monCost = v => v == null ? 'unknown' : monUSD(v);
@@ -127,7 +127,7 @@ const MON_PERF_DIMS = {
     ['Off config', g => g.reliability.model_mismatch_samples ? `${monPct(g.reliability.model_mismatch_rate)} of ${g.reliability.model_mismatch_samples}` : '—'],
     ['Escalation', g => monPct(g.reliability.escalation_rate)], ['Schema pass', g => monPct(g.reliability.schema_pass_rate)]]],
   latency: ['Latency', [['Requests', g => g.requests.toLocaleString()], ['p50', g => monMs(g.latency.p50_ms)], ['p75', g => monMs(g.latency.p75_ms)], ['p95', g => monMs(g.latency.p95_ms)],
-    ['p99', g => monMs(g.latency.p99_ms)], ['TTFT p50', g => monMs(g.latency.ttft_p50_ms)], ['Generation', g => monMs(g.latency.generation_avg_ms)],
+    ['p99', g => monMs(g.latency.p99_ms)], ['TTFT p50', g => monMs(g.latency.ttft_p50_ms)],
     ['Queue wait p95', g => monMs(g.latency.queue_wait_p95_ms)],
     ['Retrieval p50 / p95', g => g.latency.retrieval_samples ? `${monMs(g.latency.retrieval_p50_ms)} / ${monMs(g.latency.retrieval_p95_ms)}` : '—'], ['Tok/s', g => monRate(g.latency.tokens_per_sec)], ['ms / out token', g => g.latency.ms_per_output_token ?? '—']]],
   throughput: ['Throughput', [['Requests', g => g.requests.toLocaleString()], ['Req/min', g => monPerMin(g.throughput.requests_per_min)], ['Req/hour', g => monPerMin(g.throughput.requests_per_hour)],
@@ -232,40 +232,16 @@ function renderMonitoring() {
   return `<div class="stack">${tabs}${body}</div>`;
 }
 
-// Published free-plan examples supplied on 15 Nov 2026. These are reference data only.
-const GROQ_FREE_LIMITS = [
-  ['canopylabs/orpheus-arabic-saudi', 10, 100, 1200, 3600],
-  ['canopylabs/orpheus-v1-english', 10, 100, 1200, 3600],
-  ['meta-llama/llama-prompt-guard-2-22m', 30, 14400, 15000, 500000],
-  ['meta-llama/llama-prompt-guard-2-86m', 30, 14400, 15000, 500000],
-  ['openai/gpt-oss-120b', 30, 1000, 8000, 200000],
-  ['openai/gpt-oss-20b', 30, 1000, 8000, 200000],
-  ['openai/gpt-oss-safeguard-20b', 3, 1000, 2000, 200000],
-  ['qwen/qwen3.8-27b', 30, 1000, 8000, 200000],
-  ['whisper-large-v3', 20, 2000, null, null, 7200, 28800],
-  ['whisper-large-v3-turbo', 20, 2000, null, null, 7200, 28800],
-];
 const monCount = value => value == null ? '—' : value.toLocaleString();
 
 function monLimitReadings(snapshots) {
   const rows = [];
   for (const s of snapshots) {
-    const add = (window, limit, left, reset) => rows.push([s.provider, s.model || '—', window,
-      monCount(limit), monCount(left), reset || '—', fmtDateTime(s.observed_at)]);
-    const seconds = value => value == null ? null : `${monCount(value)} s`;
-    if ([s.requests_limit, s.requests_remaining, s.requests_reset_seconds].some(v => v != null)) {
-      add(s.requests_window ? `Requests / ${s.requests_window}` : 'Requests (window unknown)',
-        s.requests_limit, s.requests_remaining, seconds(s.requests_reset_seconds));
-    }
-    if ([s.tokens_per_minute_limit, s.tokens_per_minute_remaining, s.tokens_reset_seconds].some(v => v != null)) {
-      add('Tokens / minute', s.tokens_per_minute_limit, s.tokens_per_minute_remaining, seconds(s.tokens_reset_seconds));
-    }
-    if (s.retry_after_seconds != null) add('Retry after', null, null, seconds(s.retry_after_seconds));
-    if (s.requests_remaining == null && s.tokens_per_minute_remaining == null && (s.limit != null || s.remaining != null || s.reset_at)) {
-      add('Unspecified quota', s.limit, s.remaining, fmtDateTime(s.reset_at));
-    }
+    const seconds = s.retry_after_seconds;
+    rows.push([s.provider, s.model || '—', monCount(s.limit), monCount(s.remaining),
+      seconds != null ? `Retry after ${monCount(seconds)} s` : fmtDateTime(s.reset_at) || '—', fmtDateTime(s.observed_at)]);
   }
-  return rows.length ? monTable(['Provider', 'Model or route', 'Window', 'Limit', 'Remaining', 'Reset / wait at observation', 'Observed'], rows)
+  return rows.length ? monTable(['Provider', 'Model', 'Limit', 'Remaining', 'Reset / wait at observation', 'Observed'], rows)
     : '<p class="small muted">No quota headers recorded in the last 24 hours.</p>';
 }
 
@@ -291,22 +267,16 @@ function renderMonLimits() {
   const models = data.providers.flatMap(p => p.models.map(m => [p.provider, m.model, monCount(m.calls_minute), monCount(m.calls_day)]));
   return `<section class="card pad16"><div class="row between wrap gap8"><div class="card-title">Provider calls</div>
     ${btn(label('monRefresh', 'Refresh', 'Refreshing…'), 'mon-refresh', {}, 'sm', isBusy('monRefresh'))}</div>
-    <p class="card-sub mb12">Calls recorded for your account in rolling windows ending ${esc(fmtDateTime(data.as_of))}.
-    SDK and gateway retries inside a single recorded call count once. LiteLLM includes calls with an unidentified upstream provider.</p>
+    <p class="card-sub mb12">Calls recorded for your account in rolling windows ending ${esc(fmtDateTime(data.as_of))}.</p>
     ${data.recording_enabled === false ? '<p class="small">External API recording is currently off.</p>' : ''}
     ${data.providers.length ? monTable(['Provider', 'Last 60 seconds', 'Last 24 hours', 'HTTP 429s · 24 hours'],
       data.providers.map(p => [p.provider, monCount(p.calls_minute), monCount(p.calls_day), monCount(p.http_429_day)]))
       : '<p class="small muted">No provider calls recorded in the last 24 hours.</p>'}
-    ${models.length ? `<details class="mt12"><summary>Calls by model or route</summary>${monTable(['Provider', 'Model or route', 'Last 60 seconds', 'Last 24 hours'], models)}</details>` : ''}</section>
+    ${models.length ? `<details class="mt12"><summary>Calls by model</summary>${monTable(['Provider', 'Model', 'Last 60 seconds', 'Last 24 hours'], models)}</details>` : ''}</section>
     <section class="card pad16"><div class="card-title">Last reported quotas</div>
-    <p class="card-sub mb12">Latest response with quota details for each model or route in the last 24 hours. Remaining amounts and reset intervals are readings at the time shown.</p>
+    <p class="card-sub mb12">Latest response with quota details for each model in the last 24 hours.</p>
     ${monLimitReadings(data.snapshots)}</section>
-    ${monOpenRouterQuota()}
-    <details class="card pad16"><summary class="card-title">Groq free-plan limits by model</summary>
-    <p class="card-sub mb12">Published free-plan figures from 15 Nov 2026. Your organization may have different limits.
-    <a href="https://console.groq.com/docs/rate-limits" target="_blank" rel="noopener">Groq limits</a></p>
-    ${monTable(['Model', 'Requests / min', 'Requests / day', 'Tokens / min', 'Tokens / day', 'Audio sec / hour', 'Audio sec / day'],
-      GROQ_FREE_LIMITS.map(([name, rpm, rpd, tpm, tpd, ash, asd]) => [name, ...[rpm, rpd, tpm, tpd, ash, asd].map(monCount)]))}</details>`;
+    ${monOpenRouterQuota()}`;
 }
 
 /* Overview: the few numbers that say whether the whole system is healthy, from both telemetry tables. */
@@ -425,17 +395,15 @@ function renderMonLlm() {
     ${renderMonRequests()}`;
 }
 
-// Model routing through the LiteLLM gateway: which worker used which model, the auto router's tiers, quality
-// escalation and infrastructure fallback — kept apart, because they answer different questions.
+// Model routing: which worker used which model, quality escalation and backups that answered — kept apart, because they answer different questions.
 function renderMonRouting(r) {
   if (!r || !r.requests) return '';
   const workers = r.workers.map(x => ({ ...x, _label: monWorker(x.worker_type) }));
-  const tiers = r.auto_router.requests ? `<div class="xs muted mt8">Auto Router tiers (${r.auto_router.requests} requests): ${r.auto_router.tiers.map(t => `${esc(t.tier)} ${monPct(t.share, 0)}`).join(' · ')}</div>` : '';
   const escalations = r.escalations.length ? `<div class="xs muted mt8">Escalations: ${r.escalations.map(e => `${esc(monWorker(e.worker_type))} ${e.requests}× (${esc(e.reason)})`).join(' · ')}</div>` : '';
   const notes = [r.slowest_model && `Slowest model (p95): ${r.slowest_model}`, r.most_schema_failures && `Most schema failures: ${r.most_schema_failures}`].filter(Boolean);
   return `<div class="mon-grid">${monCard('routing', 'Model routing', 'Inference time by worker (wall-clock latency) · escalation and fallback are counted separately',
     monBars(workers, x => x.inference_ms, x => monPct(x.inference_share, 0), x => `${monWorker(x.worker_type)} · ${x.requests} requests · models ${x.models.map(m => m[0]).join(', ') || '—'} · escalated ${monPct(x.escalation_rate)} · fallback ${monPct(x.fallback_rate)} · p95 ${monMs(x.p95_latency_ms)}`, { labelWidth: 150, valueWidth: 52 })
-      + tiers + escalations + (notes.length ? `<div class="xs muted mt8">${esc(notes.join(' · '))}</div>` : ''),
+      + escalations + (notes.length ? `<div class="xs muted mt8">${esc(notes.join(' · '))}</div>` : ''),
     monTable(['Worker', 'Requests', 'Configured', 'Actual model', 'Off config', 'Escalated', 'Fallback', 'Failover', 'Schema failures', 'p50 / p95 / p99', 'Inference share'], workers.map(x => [monWorker(x.worker_type), x.requests, x.configured.map(m => m[0]).join(', ') || '—', x.models.map(m => m[0]).join(', ') || '—', x.model_mismatch_samples ? monPct(x.model_mismatch_rate) : '—', monPct(x.escalation_rate), monPct(x.fallback_rate), monPct(x.failover_rate), monPct(x.schema_failure_rate), `${monMs(x.p50_latency_ms)} / ${monMs(x.p95_latency_ms)} / ${monMs(x.p99_latency_ms)}`, monPct(x.inference_share)])))}
     ${monCard('routing-models', 'Models behind the workers', 'Per model: schema failures, latency and share of inference time',
       monBars(r.models.map(x => ({ ...x, _label: x.model })), x => x.inference_ms, x => monPct(x.inference_share, 0), x => `${x.model} · ${x.requests} requests · schema failures ${monPct(x.schema_failure_rate)} · p95 ${monMs(x.p95_latency_ms)}`, { labelWidth: 170, valueWidth: 52 }),
@@ -807,10 +775,9 @@ function renderMonRequestModal() {
         ${row('Cached tokens', x.cache_read_tokens == null ? '—' : `${monTokens(x.cache_read_tokens)} read${x.cache_write_tokens ? ` · ${monTokens(x.cache_write_tokens)} written` : ''}`)}
         ${row('Latency', monMs(x.latency_ms))}${row('Estimated cost', `${monUSD(x.estimated_cost)} <span class="faint">(${esc(x.cost_source.replace(/_/g, ' '))}${x.pricing_effective_from ? `, prices from ${esc(x.pricing_effective_from)}` : ''})</span>`)}
         ${x.worker_type ? `${row('Worker', esc(monWorker(x.worker_type)))}${row('Configured', `${esc(x.configured_model || '—')} <span class="faint">(${esc((x.model_mode || '').replace('_', ' ').toLowerCase() || 'mode unknown')}${x.config_version ? `, config v${x.config_version}` : ''})</span>`)}
-        ${row('Requested model', esc(x.requested_model || '—'))}${row('Model group that answered', esc(x.model_group || '—'))}
-        ${row('Routing tier', esc(x.routing_tier || '—') + (x.routing_cause ? ` <span class="faint">(${esc(x.routing_cause)})</span>` : ''))}${row('Fallback', x.routing_cause === 'FALLBACK' ? `backup for ${esc(x.failed_over_from || 'the primary model')}` : x.fallback_used == null ? 'not reported' : x.fallback_used ? 'LiteLLM used the fallback model' : 'no')}
+        ${row('Requested model', esc(x.requested_model || '—'))}${row('Fallback', x.routing_cause === 'FALLBACK' ? `backup for ${esc(x.failed_over_from || 'the primary model')}` : x.routing_cause === 'FAILOVER' ? `stood in for ${esc(x.failed_over_from || 'a resting model')}` : 'no')}
         ${row('Escalation', x.escalated ? `escalated (${esc(x.escalation_reason || '')})` : 'no')}${row('Confidence', x.confidence == null ? '—' : String(x.confidence))}
-        ${row('LiteLLM call id', `<span class="mono">${esc(x.litellm_call_id || '—')}</span>`)}${row('External API request', `<span class="mono">${esc(x.external_request_id || '—')}</span>`)}
+        ${row('OpenRouter generation id', `<span class="mono">${esc(x.generation_id || '—')}</span>`)}${row('External API request', `<span class="mono">${esc(x.external_request_id || '—')}</span>`)}
         ${row('Trace', `<span class="mono">${esc(x.trace_id || '—')}</span>`)}` : ''}
         ${row('Retry count', x.retry_count)}${row('Structured output', x.structured_output_valid == null ? 'not checked' : x.structured_output_valid ? 'valid' : `invalid${x.validation_failure_reason ? ` (${esc(monSchemaReason(x.validation_failure_reason))})` : ''}${x.structured_output_retry_count ? ` · ${x.structured_output_retry_count} earlier failure${x.structured_output_retry_count === 1 ? '' : 's'}` : ''}`)}
         ${row('Schema enforcement', esc(MON_SCHEMA_ENFORCEMENT[x.schema_enforcement] || x.schema_enforcement || 'not recorded'))}${row('Context builder', esc(x.context_builder_version || '—'))}

@@ -1,14 +1,10 @@
-"""Provider-independent LLM layer: one call shape for the LiteLLM gateway, OpenRouter, OpenAI, Anthropic, Gemini
-and the no-cost mock.
+"""The LLM layer: every AI request goes to OpenRouter with the account's own key, or to the no-cost mock.
 
-LiteLLM gateway mode (LLM_PROVIDER / Settings provider `litellm`) is the preferred mode: every request goes to the
-LiteLLM proxy, and the worker's model and generation settings come from AI Orchestration → Models
-(app.services.model_resolution) rather than from any name in code. In that mode nothing here calls Ollama, OpenAI,
-Anthropic, OpenRouter or Gemini directly. The direct-provider modes remain for installs without a gateway.
+The worker's model, backups and generation settings come from AI Orchestration → Models & routing
+(app.services.model_resolution), never from a name in code.
 
-    client.py     LLMClient: the worker's model, escalation, telemetry
-    providers/    the only code that knows a provider's wire format: the port (base.py), one adapter per way of talking
-                  to a provider, and what differs between OpenAI-compatible ones as data (presets.py)
+    client.py     LLMClient: the worker's model, its backups, escalation, telemetry
+    providers/    the port (base.py), OpenRouter's wire format (openrouter.py) and the mock (mock.py)
     output.py     model text → JSON object → output contract
     errors.py     the typed failures below
 
@@ -27,15 +23,15 @@ Failures are typed so workers can decide what to do without reading error text:
   including JSON in another worker's shape (POSSIBLE_CROSS_WORKER_OUTPUT).
 * LLMError: any other provider failure (outage, 5xx, connection error).
 
-Structured output, for every provider:
+Structured output:
 
     model answer → JSON object → the prompt's output contract (unknown fields rejected) → the service's own validator
     → LLMResult.validated
 
-A contract failure is retried once with a short schema correction appended to the same request (unless the gateway
-already escalated it to a stronger model); a second failure reaches the caller. Missing fields are never inferred.
-How the contract was enforced is recorded per request (`schema_enforcement`): native_schema (a JSON Schema the provider
-enforces), json_mode (JSON only, the contract checked here), prompt_only, or none.
+A contract failure is retried once with a short schema correction appended to the same request (unless it was
+already escalated to a stronger model); a second failure reaches the caller. Missing fields are never inferred.
+How the contract was enforced is recorded per request (`schema_enforcement`): json_mode
+(JSON only, the contract checked here), prompt_only, or none.
 """
 from __future__ import annotations
 

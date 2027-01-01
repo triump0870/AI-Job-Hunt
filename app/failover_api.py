@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_user_db
 from app.models import FailoverEvent, ModelRouteState
 from app.services import failover_settings, model_health
-from app.services.model_health import PROVIDER_PREFIX, provider_name
+from app.services.model_health import FREE_QUOTA
 from app.services.redaction import redact_text
 from app.tenancy import require_user_id
 
@@ -42,10 +42,8 @@ def _route(row: ModelRouteState, now: datetime) -> dict[str, Any]:
     return {"worker_type": row.worker_type or None, "model": row.model, "state": row.state, "resting": cooling,
             "cooling_until": row.cooling_until.isoformat() + "Z" if row.cooling_until else None,
             "reason": redact_text(row.reason or "", 300) or None,
-            # A provider-wide rest (model_health.PROVIDER_PREFIX): which provider, and the aliases seen using it.
-            "provider": provider_name(row.model),
-            "members": [m for m in (row.stats or {}).get("members") or [] if isinstance(m, str)][:50],
-            "free_only": bool((row.stats or {}).get("free_only")) if row.model.startswith(PROVIDER_PREFIX) else None}
+            # OpenRouter's daily free quota is shared, so every free model rests together (model_health.FREE_QUOTA).
+            "free_quota": row.model == FREE_QUOTA}
 
 
 def _event(row: FailoverEvent) -> dict[str, Any]:

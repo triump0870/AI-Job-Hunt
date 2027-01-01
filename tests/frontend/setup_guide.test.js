@@ -18,9 +18,8 @@ const QUESTS = [
 function progress({ done = [], celebrated = done, welcomed = true, dismissed = false, level = 1 } = {}) {
   const quests = QUESTS.map(([id, chapter, xp, screen, section, optional = false]) => ({
     id, chapter, title: `Quest ${id}`, summary: `Do ${id}`, why: `Why ${id}`, steps: [`Step one of ${id}`, 'Step two'],
-    xp, screen, section, optional, recommended: id === 'ai' ? 'Ollama account + LiteLLM · nemotron-3-nano:30b-cloud' : '',
-    snippet: id === 'ai' ? 'litellm --config integrations/litellm/config.ollama-cloud.yaml' : '',
-    links: id === 'ai' ? [{ label: 'Ollama API keys', url: 'https://ollama.com/settings/keys' }] : [], done: done.includes(id), detail: done.includes(id) ? `${id} done` : `${id} to do` }));
+    xp, screen, section, optional,
+    links: id === 'ai' ? [{ label: 'OpenRouter API keys', url: 'https://openrouter.ai/settings/keys' }] : [], done: done.includes(id), detail: done.includes(id) ? `${id} done` : `${id} to do` }));
   const required = quests.filter(q => !q.optional);
   const xp = quests.filter(q => q.done).reduce((n, q) => n + q.xp, 0);
   return { quests, xp, xp_total: 425, level: { number: level, title: level === 1 ? 'Rookie' : 'Job Seeker', floor: level === 1 ? 0 : 150, next: level === 1 ? 150 : 400, next_title: level === 1 ? 'Job Seeker' : 'Pathfinder' },
@@ -158,19 +157,11 @@ describe('setup quest', () => {
     expect(document.getElementById('nav').textContent).toContain('✓');
   });
 
-  it('recommends Ollama Cloud through LiteLLM, with commands to copy', async () => {
-    const writeText = vi.fn(async () => {});
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  it('links a quest to where its key comes from, in a new tab', async () => {
     await ui.guideBoot();
     ui.A['guide-open']({ dataset: { id: 'ai' } }); await flush();
-    const detail = root().querySelector('.gq-detail');
-    expect(detail.querySelector('.gq-recommend').textContent).toContain('nemotron-3-nano:30b-cloud');
-    expect(detail.querySelector('.gq-snippet pre').textContent).toContain('config.ollama-cloud.yaml');
-    const link = detail.querySelector('.gq-links a');
-    expect([link.href, link.target, link.rel]).toEqual(['https://ollama.com/settings/keys', '_blank', 'noopener noreferrer']);
-    click('.gq-snippet [data-act="guide-copy"]'); await flush();
-    expect(writeText).toHaveBeenCalledWith('litellm --config integrations/litellm/config.ollama-cloud.yaml');
-    expect(root().querySelector('.gq-node[data-id="search"] .gq-recommend')).toBeNull();
+    const link = root().querySelector('.gq-detail .gq-links a');
+    expect([link.href, link.target, link.rel]).toEqual(['https://openrouter.ai/settings/keys', '_blank', 'noopener noreferrer']);
   });
 
   it('on a phone shows the list or one quest, with a way back', async () => {

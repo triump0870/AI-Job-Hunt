@@ -1,7 +1,7 @@
 """What a provider's 429 says about when the model can be called again.
 
 A 429 is not one thing. A per-minute throttle clears in seconds, a daily quota at a time the provider names, a usage
-cap (Ollama's 5-hour or weekly limits) at a time it does not name, and "request too large" never clears for that
+cap (a 5-hour or weekly limit) at a time it does not name, and "request too large" never clears for that
 request however long the model rests. Route health (app.services.model_health) rests a model accordingly.
 
 Only what the provider said is used: a reset header, a reset timestamp in the error body, or "try again in 8.4s".
@@ -16,7 +16,7 @@ from typing import Any
 
 THROTTLE = "THROTTLE"  # per-minute limits: "try again in 8.385s"
 QUOTA = "QUOTA"  # a daily (or other) quota with a reset the provider names
-USAGE_CAP = "USAGE_CAP"  # a usage allowance used up, reset time not given (Ollama's 5-hour / weekly caps)
+USAGE_CAP = "USAGE_CAP"  # a usage allowance used up, reset time not given (a 5-hour or weekly cap)
 TOO_LARGE = "TOO_LARGE"  # this one request exceeds a limit; the model is fine for smaller ones
 UNKNOWN = "UNKNOWN"
 
@@ -31,7 +31,7 @@ _TRY_AGAIN = re.compile(r"(?:try again|retry) (?:in|after)\s+(?:(\d+)h)?\s*(?:(\
                         r"\s*(?:(\d+(?:\.\d+)?)ms)?", re.I)
 _RESET_IN_BODY = re.compile(r"""["']?x-ratelimit-reset(?:-requests|-tokens)?["']?\s*[:=]\s*["']?(\d{1,16})""", re.I)
 _RESET_HEADERS = ("retry-after", "x-ratelimit-reset", "x-ratelimit-reset-requests", "ratelimit-reset",
-                  "x-rate-limit-reset", "llm_provider-retry-after", "llm_provider-x-ratelimit-reset")
+                  "x-rate-limit-reset")
 MAX_REST = timedelta(days=8)  # a weekly cap, with a day to spare; anything later is not believed
 
 
@@ -40,7 +40,7 @@ def too_large(text: str | None) -> bool:
     return bool(text and _TOO_LARGE.search(text))
 
 
-# Groq's wording: "for model `openai/gpt-oss-20b` … on tokens per minute (TPM): Limit 8000, Requested 9197".
+# The upstream provider's wording: "for model `openai/gpt-oss-20b` … on tokens per minute (TPM): Limit 8000, Requested 9197".
 _LIMIT = re.compile(r"for model `([^`]{1,200})`.{0,300}?\((TPM|ITPM|OTPM|RPM|TPD|RPD)\):\s*Limit (\d+)"
                     r"(?:,\s*Used \d+)?,\s*Requested (\d+)", re.I | re.S)
 # Which tokens a limit counts: input and output (TPM, TPD), input only (ITPM) or output only (OTPM).
@@ -50,7 +50,7 @@ COUNTS = {"TPM": "total", "TPD": "total", "ITPM": "input", "OTPM": "output"}
 @dataclass(frozen=True)
 class SizeLimit:
     """The limit a provider refused a request against, as it stated it."""
-    deployment: str  # the model behind the gateway's name ("qwen/qwen3.8-27b" behind "Groq")
+    deployment: str  # the upstream provider's name for the model
     kind: str  # TPM, ITPM, OTPM …
     limit: int
     requested: int
@@ -132,28 +132,9 @@ def classify(text: str | None, headers: Any = None, *, now: datetime | None = No
         return RateLimit(UNKNOWN)
 
 
-# ───────────── which provider refused ─────────────
-
-# LiteLLM names the provider that answered 429: "litellm.RateLimitError: RateLimitError: OpenrouterException - {…}".
-_PROVIDER = re.compile(r"\b([A-Za-z][A-Za-z0-9_]{1,40})Exception\s*-", re.IGNORECASE)
-_NOT_PROVIDERS = {"litellm", "ratelimit", "llm", "api", "http", "timeout", "internalserver", "badrequest",
-                  "serviceunavailable", "apiconnection", "contextwindowexceeded"}
 _FREE_POOL = re.compile(r"free-models-per", re.IGNORECASE)
 
 
-def provider_named(text: str | None) -> str | None:
-    """The provider LiteLLM says refused the request, normalized ("Ollama_chat" → "ollama_cloud": only Ollama's hosted
-    models have usage limits), or None when the text names none. Only what the error said is used."""
-    match = _PROVIDER.search(text or "")
-    if not match:
-        return None
-    name = match.group(1).lower()
-    if name in _NOT_PROVIDERS:
-        return None
-    name = name.removesuffix("_chat")
-    return "ollama_cloud" if name == "ollama" else name
-
-
 def free_pool(text: str | None) -> bool:
-    """A 429 for the provider's shared free-model quota (OpenRouter's free-models-per-day): paid models are unaffected."""
+    """A 429 for OpenRouter's shared free-model quota (free-models-per-day): paid models are unaffected."""
     return bool(text and _FREE_POOL.search(text))

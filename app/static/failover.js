@@ -84,12 +84,11 @@ function foFallbacks(model) {
 }
 function foRoute(r) {
   const [label, tone] = foState(r);
-  // A provider-wide rest: every model that provider serves (and the aliases seen using it), for every worker.
-  const name = r.provider ? `${esc(r.provider)} — whole provider${r.free_only ? ' (free models)' : ''}` : esc(r.model);
+  const name = r.free_quota ? 'All free OpenRouter models' : esc(r.model);  // their daily quota is shared, so they rest together
   const scope = r.worker_type ? esc(r.worker_type.replace(/_/g, ' ').toLowerCase()) : 'all workers';
   return `<li class="fo-route ${tone}" data-route="${attr(r.model)}">
     <div class="fo-route-main"><div class="fo-route-name"><span class="fo-dot" aria-hidden="true"></span><b class="mono">${name}</b><span class="fo-scope">${scope}</span></div>
-      ${r.reason ? `<div class="fo-route-reason">${esc(r.reason)}</div>` : ''}${r.resting && r.cooling_until ? `<div class="fo-route-note">Back at ${esc(foWhen(r.cooling_until))}</div>` : ''}${r.provider && r.members?.length ? `<div class="fo-route-note">Includes ${r.members.map(m => `<span class="mono">${esc(m)}</span>`).join(', ')}</div>` : ''}${foFallbacks(r.model)}</div>
+      ${r.reason ? `<div class="fo-route-reason">${esc(r.reason)}</div>` : ''}${r.resting && r.cooling_until ? `<div class="fo-route-note">Back at ${esc(foWhen(r.cooling_until))}</div>` : ''}${foFallbacks(r.model)}</div>
     <div class="fo-route-act">${pill(label, tone)}${btn('Put back in service', 'fo-reset', { model: r.model, worker: r.worker_type || '' }, 'sm', isBusy('fo-reset'))}</div></li>`;
 }
 function foPanel() {

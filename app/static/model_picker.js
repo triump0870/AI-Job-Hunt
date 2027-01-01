@@ -3,28 +3,25 @@
    keeps working — picking an option sets select.value and fires the same input + change events a person would.
    Options may carry presentation hints, all optional:
      data-name  the primary text (default: the option label)
-     data-sub   a secondary line, such as the provider model behind an alias
-     data-host  local | cloud | mixed — shown as a coloured tag and offered as a filter
+     data-sub   a secondary line, such as the model behind a tier
      data-meta  short right-aligned text, such as the context window
    The page re-renders with innerHTML, so a MutationObserver enhances each new select as it appears. Loaded after
    ai_models.js and before app.js. */
 'use strict';
 const MP = { open: null, seq: 0 };
-const MP_HOSTS = { local: 'Local', cloud: 'Cloud', mixed: 'Local + Cloud' };
 const mpEsc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const mpHostTag = h => MP_HOSTS[h] ? `<em class="aim-host ${h}">${MP_HOSTS[h]}</em>` : '';
 
 // What an <option> shows; `group` is its <optgroup> label, if any.
 function mpItem(o) {
   const d = o.dataset || {};
-  return { value: o.value, label: o.textContent, name: d.name || o.textContent, sub: d.sub || '', host: d.host || '', meta: d.meta || '',
+  return { value: o.value, label: o.textContent, name: d.name || o.textContent, sub: d.sub || '', meta: d.meta || '',
     group: o.parentElement?.tagName === 'OPTGROUP' ? o.parentElement.label : '', disabled: o.disabled, blank: o.value === '' };
 }
 const mpItems = select => Array.from(select.options).map(mpItem);
 
-// Every word must appear somewhere in the name, secondary line, value or host.
+// Every word must appear somewhere in the name, secondary line or value.
 function mpMatches(item, query) {
-  const hay = `${item.name} ${item.sub} ${item.value} ${MP_HOSTS[item.host] || ''}`.toLowerCase();
+  const hay = `${item.name} ${item.sub} ${item.value}`.toLowerCase();
   return String(query || '').toLowerCase().split(/\s+/).filter(Boolean).every(w => hay.includes(w));
 }
 function mpMark(text, query) {
@@ -45,7 +42,7 @@ function mpTriggerHtml(select) {
   const o = select.options[select.selectedIndex], item = o ? mpItem(o) : null;
   const main = !item ? '<span class="mp-ph">Choose…</span>'
     : item.blank ? `<span class="mp-ph">${mpEsc(item.name)}</span>`
-    : `<span class="mp-val">${item.group && !/^models$/i.test(item.group) ? `<span class="mp-kind">${mpEsc(item.group.replace(/s$/, ''))}</span>` : ''}<span class="mp-name">${mpEsc(item.name)}</span></span>${mpHostTag(item.host)}`;
+    : `<span class="mp-val">${item.group && !/^models$/i.test(item.group) ? `<span class="mp-kind">${mpEsc(item.group.replace(/s$/, ''))}</span>` : ''}<span class="mp-name">${mpEsc(item.name)}</span></span>`;
   return `${main}<svg class="mp-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 function mpLabelText(select) {
@@ -98,16 +95,15 @@ function mpScan(root = document) {
 function mpOpen(select, trigger, query = '') {
   if (trigger.disabled) return;
   mpClose(false);
-  const items = mpItems(select), hosts = Object.keys(MP_HOSTS).filter(h => items.some(i => i.host === h));
+  const items = mpItems(select);
   const pop = document.createElement('div');
   const id = `mp-${++MP.seq}`;
   pop.className = 'mp-pop';
   pop.innerHTML = `<div class="mp-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 10.5L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`
     + `<input type="text" class="mp-q" role="combobox" aria-expanded="true" aria-controls="${id}-list" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="Search ${items.filter(i => !i.blank).length} options…" aria-label="Search ${mpEsc(trigger.getAttribute('aria-label'))}"><kbd>esc</kbd></div>`
-    + (hosts.length > 1 ? `<div class="mp-filters" role="group" aria-label="Where it runs">${['', ...hosts].map(h => `<button type="button" class="mp-chip${h ? '' : ' on'}" data-host="${h}" aria-pressed="${h ? 'false' : 'true'}">${h ? MP_HOSTS[h] : 'All'}</button>`).join('')}</div>` : '')
     + `<div class="mp-list" id="${id}-list" role="listbox" aria-label="${mpEsc(trigger.getAttribute('aria-label'))}"></div><div class="mp-foot"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> choose</span><span class="mp-count"></span></div>`;
   document.body.appendChild(pop);
-  MP.open = { select, trigger, pop, id, key: mpKey(select), items, query, host: '', active: -1, shown: [] };
+  MP.open = { select, trigger, pop, id, key: mpKey(select), items, query, active: -1, shown: [] };
   trigger.setAttribute('aria-expanded', 'true');
   const input = pop.querySelector('.mp-q');
   input.value = query;
@@ -116,12 +112,6 @@ function mpOpen(select, trigger, query = '') {
   input.addEventListener('keydown', e => { e.stopPropagation(); mpKeys(e); });
   pop.addEventListener('mousedown', e => { if (!e.target.closest('.mp-q')) e.preventDefault(); });  // keep focus in the search box
   pop.addEventListener('click', e => {
-    const chip = e.target.closest('.mp-chip');
-    if (chip) {
-      MP.open.host = chip.dataset.host; MP.open.active = -1;
-      pop.querySelectorAll('.mp-chip').forEach(c => { c.classList.toggle('on', c === chip); c.setAttribute('aria-pressed', String(c === chip)); });
-      mpDraw(); return;
-    }
     const opt = e.target.closest('.mp-opt');
     if (opt && opt.getAttribute('aria-disabled') !== 'true') mpChoose(Number(opt.dataset.i));
   });
@@ -136,7 +126,7 @@ function mpOpen(select, trigger, query = '') {
 function mpDraw(first = false) {
   const o = MP.open, list = o.pop.querySelector('.mp-list');
   // The blank option ("None", "Not set") always stays reachable at the top; it is not a search hit.
-  o.shown = o.items.map((it, i) => ({ ...it, i })).filter(it => it.blank ? !o.query && !o.host : (!o.host || it.host === o.host) && mpMatches(it, o.query));
+  o.shown = o.items.map((it, i) => ({ ...it, i })).filter(it => it.blank ? !o.query : mpMatches(it, o.query));
   const current = o.select.value;
   let html = '', group = null;
   for (const it of o.shown) {
@@ -145,11 +135,11 @@ function mpDraw(first = false) {
     html += `<div class="mp-opt${it.blank ? ' blank' : ''}${sel ? ' sel' : ''}" role="option" id="${o.id}-o${it.i}" data-i="${it.i}" aria-selected="${sel}"${it.disabled ? ' aria-disabled="true"' : ''}>`
       + `<span class="mp-check" aria-hidden="true">${sel ? '<svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>' : ''}</span>`
       + `<span class="mp-text"><span class="mp-oname">${mpMark(it.name, o.query)}</span>${it.sub ? `<span class="mp-sub">${mpMark(it.sub, o.query)}</span>` : ''}</span>`
-      + `${it.meta ? `<span class="mp-meta">${mpEsc(it.meta)}</span>` : ''}${mpHostTag(it.host)}</div>`;
+      + `${it.meta ? `<span class="mp-meta">${mpEsc(it.meta)}</span>` : ''}</div>`;
   }
   const total = o.items.filter(i => !i.blank).length, hits = o.shown.filter(i => !i.blank).length;
-  list.innerHTML = html || `<div class="mp-empty">No match for “${mpEsc(o.query)}”${o.host ? ` in ${MP_HOSTS[o.host]}` : ''}.<span>Try part of the name, such as “gpt” or “120b”.</span></div>`;
-  o.pop.querySelector('.mp-count').textContent = o.query || o.host ? `${hits} of ${total}` : `${total} options`;
+  list.innerHTML = html || `<div class="mp-empty">No match for “${mpEsc(o.query)}”.<span>Try part of the name, such as “gpt” or “120b”.</span></div>`;
+  o.pop.querySelector('.mp-count').textContent = o.query ? `${hits} of ${total}` : `${total} options`;
   if (first) {
     const at = o.shown.findIndex(it => it.value === current);
     mpActivate(o.shown[at >= 0 ? at : 0]?.i ?? -1, true, 'center');

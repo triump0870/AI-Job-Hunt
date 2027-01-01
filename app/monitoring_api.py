@@ -58,7 +58,6 @@ def monitoring_filter(
     entity_id: int | None = None,
     worker_type: str | None = Query(None, max_length=40),
     config_version: int | None = Query(None, ge=0),
-    routing_tier: str | None = Query(None, max_length=30),
     all_accounts: bool = False,
 ) -> monitoring.MonitoringFilter:
     if all_accounts and not user.is_admin:
@@ -71,8 +70,7 @@ def monitoring_filter(
     return monitoring.MonitoringFilter(start=begin, end=finish, user_id=None if all_accounts else user.id,
                                        provider=provider, model=model, stage=stage, prompt_version=prompt_version,
                                        status=status, workflow_type=workflow_type, entity_id=entity_id,
-                                       worker_type=worker_type, config_version=config_version,
-                                       routing_tier=routing_tier)
+                                       worker_type=worker_type, config_version=config_version)
 
 
 Filter = Depends(monitoring_filter)
@@ -102,7 +100,7 @@ def models(f: monitoring.MonitoringFilter = Filter, db: Session = Depends(get_us
 @router.get("/performance")
 def performance(f: monitoring.MonitoringFilter = Filter,
                 group_by: str = Query("model", pattern="^(model|provider|worker|stage|prompt_version|config_version|"
-                                                       "routing_tier|service_tier|hour|day)$"),
+                                                       "service_tier|hour|day)$"),
                 db: Session = Depends(get_user_db)):
     """Model comparison: reliability, latency, throughput, cost, quality and context for every value of `group_by`,
     computed from the raw request rows. Outcome signals (reviewer, corrections) are the account's own."""

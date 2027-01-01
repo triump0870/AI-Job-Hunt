@@ -255,10 +255,10 @@ function renderOrchestration() {
 }
 function orchToolbar(g) {
   const o = orchState(), sys = g.system;
-  const gw = g.gateway?.mode === 'litellm' ? `LiteLLM gateway${g.gateway.config_version ? ` · config v${g.gateway.config_version}` : ''}` : `Direct · ${g.gateway?.provider || '—'}`;
+  const ai = g.ai || {}, provider = `${ai.provider === 'mock' ? 'Mock' : 'OpenRouter'}${ai.config_version ? ` · config v${ai.config_version}` : ''}`;
   return `<section class="card orch-toolbar"><div class="row between wrap gap12">
     <div class="row gap10 wrap">${orchWorkspaceSwitch()}
-      <span class="small muted">System ${orchStatusChip(sys.status)} · ${esc(gw)}</span></div>
+      <span class="small muted">System ${orchStatusChip(sys.status)} · ${esc(provider)}</span></div>
     <div class="seg" role="group" aria-label="Range">${ORCH_RANGES.map(([id, t]) => `<button class="${o.range === id ? 'on' : ''}" data-act="orch-range" data-id="${id}" aria-pressed="${o.range === id}">${t}</button>`).join('')}</div></div></section>`;
 }
 function orchPacketsPanel() {

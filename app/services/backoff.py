@@ -38,6 +38,11 @@ MAX_EXPONENT = 12  # beyond this the cap has been reached anyway; keeps the arit
 CACHE_SECONDS = 2.0
 
 
+def model_key(model: str) -> str:
+    """What one model's cooldown is kept under: a rate-limited model rests alone, not every model of its provider."""
+    return f"MODEL:{model}"[:230]
+
+
 def utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 

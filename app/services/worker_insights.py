@@ -13,7 +13,7 @@ Where the evidence comes from, strongest first:
   elsewhere in the account. Latency is left out there: it depends on the other worker's prompts;
 * every account on this server (`PLATFORM`): see platform_model_stats, the one deliberate cross-account read;
 * the public catalogs (`CATALOG`): app.services.model_market's ranking, from its cache only (nothing is fetched
-  while a screen loads), for gateway models nobody here has measured.
+  while a screen loads), for catalog models nobody here has measured.
 
 A model is suggested only when every gate below holds. Each one exists because a suggestion that fails it would
 make the worker worse, and "unknown" never passes a gate on its own:
@@ -34,8 +34,7 @@ make the worker worse, and "unknown" never passes a gate on its own:
    quality alone: a model is never "better" only because its speed was measured against a kinder baseline. A model
    in use with too few requests here is judged on all its requests; with none anywhere, gates 1–4 still apply.
 
-A LiteLLM fallback's answer came from another model. It counts as a failure of the model that was asked and is never
-evidence of what that model can do (its capacity, or its JSON).
+A backup's answer is its own request row: the model that failed has a failure, the backup an answer.
 
 Each worker's entry reports how many models were screened out at which gate, so an empty list explains itself.
 
@@ -51,16 +50,15 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.services import (
-    llm_telemetry,
     model_health,
     model_market,
     model_resolution,
 )
-from app.services.ai_workers import WORKERS
+from app.services.ai_workers import EMBEDDING_WORKERS, WORKERS
 from app.settings import get_settings
 
 log = logging.getLogger("jobhunt.worker_insights")
@@ -99,9 +97,9 @@ def _rows(db: Session, user_id: int, since: Any) -> list[Any]:
 
     return db.execute(select(
         Log.requested_model, Log.worker_type, Log.status, Log.error_type, Log.latency_ms, Log.input_tokens,
-        Log.output_tokens, Log.estimated_cost, Log.cost_source, Log.structured_output_valid, Log.fallback_used,
+        Log.output_tokens, Log.estimated_cost, Log.cost_source, Log.structured_output_valid,
         Log.estimated_context_tokens,
-    ).where(Log.user_id == user_id, llm_telemetry.catalog_model(Log), Log.created_at >= since,
+    ).where(Log.user_id == user_id, Log.provider == "openrouter", Log.created_at >= since,
             Log.requested_model.is_not(None), Log.worker_type.is_not(None),
             or_(Log.cost_source.is_(None), Log.cost_source != "not_sent"))
         .order_by(Log.created_at.desc()).limit(MAX_ROWS)).all()
@@ -110,8 +108,8 @@ def _rows(db: Session, user_id: int, since: Any) -> list[Any]:
 def _stats(items: list[Any], baseline_p95: int | None = None) -> dict[str, Any]:
     """One model's figures over some requests, with the score that ranks them."""
     summary = model_market._summary(items)
-    health = model_health.summarize([{"status": r.status, "error_type": r.error_type, "latency_ms": r.latency_ms,
-                                      "fallback_used": r.fallback_used} for r in items])
+    health = model_health.summarize([{"status": r.status, "error_type": r.error_type, "latency_ms": r.latency_ms}
+                                     for r in items])
     failure = summary["failure_pct"]
     return {"samples": summary["samples"], "success_pct": round(100 - failure, 1) if failure is not None else None,
             "schema_valid_pct": summary["schema_valid_pct"], "p50_ms": summary["p50_ms"], "p95_ms": summary["p95_ms"],
@@ -132,11 +130,11 @@ def _measured(items: list[Any]) -> dict[str, Any]:
 # ───────────── which models a worker may be given ─────────────
 
 def _usable(db: Session, user_id: int, snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """The gateway's enabled chat models, with what is known about each. A model LiteLLM is known not to serve, or
-    that its last health check found unhealthy, is never offered."""
+    """The catalog's enabled chat models, with what is known about each. One its last health check found unhealthy is
+    never offered."""
     from app.models import AIModel
 
-    known = {m.litellm_model_name: m for m in db.scalars(
+    known = {m.model_name: m for m in db.scalars(
         select(AIModel).where(AIModel.user_id == user_id, AIModel.removed_at.is_(None)).limit(500)).all()}
     out = {}
     for name, model in (snapshot.get("models") or {}).items():
@@ -144,8 +142,6 @@ def _usable(db: Session, user_id: int, snapshot: dict[str, Any]) -> dict[str, di
         if not model.get("enabled") or model.get("model_type") == "EMBEDDING":
             continue
         if row is not None and row.health_status == "UNHEALTHY":
-            continue
-        if row is not None and row.present_in_litellm is False and snapshot.get("route") != "openrouter":
             continue
         out[name] = model
     return out
@@ -209,8 +205,7 @@ def _facts(db: Session, user_id: int, since: Any, by_model: dict[str, dict[str, 
     answered: dict[str, int] = {}
     judged: dict[str, tuple[int, float | None]] = {}
     for name, workers in by_model.items():
-        # A fallback's answer came from another model: it proves nothing about the one that was asked.
-        rows = [r for items in workers.values() for r in items if not r.fallback_used]
+        rows = [r for items in workers.values() for r in items]
         sizes = [_size(r) + int(r.output_tokens or 0) for r in rows if r.status == "SUCCEEDED"]
         answered[name] = max(sizes, default=0)
         verdicts = [r.structured_output_valid for r in rows if r.structured_output_valid is not None]
@@ -246,16 +241,12 @@ def _switch(snapshot: dict[str, Any], worker_type: str, model: str, current: str
 
 # ───────────── every account: rates only ─────────────
 
-def _platform_key(provider: str | None, underlying: str | None) -> str | None:
-    return f"{(provider or '').strip().lower()}/{underlying.strip().lower()}" if underlying else None
-
-
 def platform_model_stats(*, now: Any = None, refresh: bool = False) -> dict[str, dict[str, Any]]:
-    """How each underlying model did across every account on this server: {provider/model: rates}.
+    """How each model did across every account on this server: {OpenRouter model id, lower case: rates}.
 
     The one deliberate read across accounts, so it is kept narrow:
 
-    * keyed by the provider's own model, never an account's gateway name;
+    * keyed by OpenRouter's own model id, which says nothing about an account;
     * a model appears only once at least `platform_model_stats_min_accounts` distinct accounts and
       PLATFORM_MIN_SAMPLES requests stand behind it;
     * only rates leave this function: no account, request count, prompt, worker or configuration.
@@ -271,32 +262,31 @@ def platform_model_stats(*, now: Any = None, refresh: bool = False) -> dict[str,
         if _platform_cache and not refresh and _platform_cache[0] > time.monotonic():
             return _platform_cache[1]
     from app.db import SessionLocal
-    from app.models import AIModel
     from app.models import LLMRequestLog as Log
 
     since = (now or model_health.utcnow()) - timedelta(days=WINDOW_DAYS)
-    failed = or_(Log.status != "SUCCEEDED", Log.fallback_used.is_(True))
-    provider, underlying = func.lower(func.coalesce(AIModel.provider, "")), func.lower(AIModel.underlying_model)
+    failed = Log.status != "SUCCEEDED"
+    model_id = func.lower(Log.requested_model)
     accounts = func.count(func.distinct(Log.user_id))
-    with SessionLocal() as system:  # no account: the tenancy filter would otherwise narrow AIModel to one
+    with SessionLocal() as system:  # a session that belongs to no account
         rows = system.execute(select(
-            provider, underlying, func.count(Log.id), func.sum(case((failed, 1), else_=0)),
+            model_id, func.count(Log.id), func.sum(case((failed, 1), else_=0)),
             func.sum(case((Log.structured_output_valid.is_(True), 1), else_=0)),
             func.sum(case((Log.structured_output_valid.is_not(None), 1), else_=0)),
             func.avg(case((failed, None), else_=Log.latency_ms)),
-        ).join(AIModel, and_(AIModel.user_id == Log.user_id, AIModel.litellm_model_name == Log.requested_model))
-            .where(Log.provider == "litellm", Log.created_at >= since, Log.user_id.is_not(None),
-                   AIModel.underlying_model.is_not(None), AIModel.model_type.notin_(("EMBEDDING", "AUTO_ROUTER")),
-                   or_(Log.cost_source.is_(None), Log.cost_source != "not_sent"),
-                   or_(Log.error_type.is_(None), Log.error_type.notin_(model_market.NOT_HEALTH)))
-            .group_by(provider, underlying)
+        ).where(Log.provider == "openrouter", Log.created_at >= since, Log.user_id.is_not(None),
+                Log.requested_model.is_not(None), or_(Log.worker_type.is_(None),
+                                                      Log.worker_type.notin_((*EMBEDDING_WORKERS, "MODEL_TEST"))),
+                or_(Log.cost_source.is_(None), Log.cost_source != "not_sent"),
+                or_(Log.error_type.is_(None), Log.error_type.notin_(model_market.NOT_HEALTH)))
+            .group_by(model_id)
             .having(func.count(Log.id) >= PLATFORM_MIN_SAMPLES,
                     accounts >= max(2, int(settings.platform_model_stats_min_accounts)))).all()
     out = {}
-    for name, model, samples, failures, valid, judged, latency in rows:
+    for name, samples, failures, valid, judged, latency in rows:
         failure_pct = round(100 * (failures or 0) / samples, 1)
         schema_valid = round(100 * valid / judged, 1) if judged else None
-        out[f"{name}/{model}"] = {
+        out[name] = {
             "success_pct": round(100 - failure_pct, 1), "schema_valid_pct": schema_valid,
             "avg_ms": round(latency) if latency is not None else None,
             "score": round(max(0.0, 100 - 0.6 * failure_pct - 0.25 * (100 - schema_valid if judged else 0)), 1)}
@@ -316,14 +306,14 @@ def _platform_safely() -> dict[str, dict[str, Any]]:
 # ───────────── the public catalogs, from their cache ─────────────
 
 def _catalog_scores(db: Session, user_id: int, need: model_market.Requirements) -> dict[str, float]:
-    """{gateway model name: catalog score} for this worker's needs. Empty while nobody has loaded the catalogs."""
+    """{model: catalog score} for this worker's needs. Empty while nobody has loaded the catalogs."""
     try:
         found = model_market.catalog(db, user_id, cached_only=True)
         if not any(s.get("models") for s in found.sources):
             return {}
-        ranked = model_market.rank(found.rows, "balanced", model_market.Constraints(in_gateway_only=True), need,
+        ranked = model_market.rank(found.rows, "balanced", model_market.Constraints(in_catalog_only=True), need,
                                    limit=200)
-        return {name: s["score"] for s in ranked["suggestions"] for name in s.get("gateway_names") or []}
+        return {s["id"]: s["score"] for s in ranked["suggestions"]}
     except Exception:
         log.info("worker insights left the catalogs out", exc_info=True)
         return {}
@@ -361,7 +351,7 @@ def _report(db: Session, user_id: int, snapshot: dict[str, Any], *, now: Any = N
         own = {m: v for (w, m), v in by_pair.items() if w == worker_type}
         proven = {m: v for m, v in own.items() if len(v) >= MIN_SAMPLES}
         fastest = min((p for p in (model_market._percentile(
-            [r.latency_ms for r in v if r.status == "SUCCEEDED" and not r.fallback_used and r.latency_ms is not None],
+            [r.latency_ms for r in v if r.status == "SUCCEEDED" and r.latency_ms is not None],
             95) for v in proven.values()) if p), default=None)
         ranked = sorted(((m, _stats(v, fastest)) for m, v in proven.items()),
                         key=lambda x: (-(x[1]["score"] or 0), -x[1]["samples"], x[0]))
@@ -447,8 +437,7 @@ def _suggestions(db: Session, user_id: int, snapshot: dict[str, Any], worker_typ
 
     shared = []
     for name in list(undecided):
-        model = candidates[name][0]
-        figures = platform.get(_platform_key(model.get("provider"), model.get("underlying_model")) or "")
+        figures = platform.get(name.lower())
         if not figures:
             continue
         undecided.remove(name)

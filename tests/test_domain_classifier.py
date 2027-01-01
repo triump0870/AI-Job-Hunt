@@ -747,7 +747,7 @@ def test_a_bulk_delete_is_recorded_as_a_cleanup(user, on, model):
 def test_the_worker_is_registered_everywhere_a_worker_must_be():
     from app.services import ai_workers, orchestration_topology, worker_settings
 
-    assert ai_workers.WORKERS["DOMAIN_CLASSIFIER"].default_tier == ai_workers.FAST
+    assert "DOMAIN_CLASSIFIER" in ai_workers.WORKERS
     assert ai_workers.worker_for_prompt("domain_classifier") == "DOMAIN_CLASSIFIER"
     assert workers.KINDS["classification"].node_id == "domain_classifier"
     assert "classification" in worker_settings.FIELDS

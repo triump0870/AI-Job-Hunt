@@ -9,10 +9,8 @@ No model is ever called, and unknown stays healthy: a route with fewer than `min
     a rested route  → COOLING until `cooling_until`, then half-open: traffic probes it, `recovery_successes`
                       successes restore it, one failure rests it again for twice as long
 
-A 429 that names its provider ("OpenrouterException - …") rests the whole provider, as a route `provider:<name>` for
-every worker: each model the configuration says that provider serves, and each gateway alias seen
-refusing with that provider's 429. A shared free-model quota (OpenRouter's
-free-models-per-day) rests only the free models. A 429 that names no provider rests that one model, as before.
+A 429 rests that one model. One exception: when OpenRouter's shared free-model quota is used up (free-models-per-day),
+every free model rests together, as the route `provider:openrouter:free`; paid models are unaffected.
 
 The state is an overlay on the active AI configuration (app.services.failover reads it); nothing here edits a
 configuration version. State lives in `model_route_states`, so every process agrees; readers cache it for a moment.
@@ -28,9 +26,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import or_, select
 
-from app.services import backoff, failover_settings, token_pacing
+from app.services import failover_settings
+from app.services.ai_config import is_free_model
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
@@ -42,12 +41,8 @@ MAX_ROWS = 3000  # rows read per route and window: bounded
 # Errors that say nothing about how a model performs: our own configuration and an oversized request.
 NOT_HEALTH = ("CONFIGURATION", "CONTEXT_OVERFLOW")
 SCHEMA_ERRORS = ("SCHEMA_VALIDATION", "INVALID_JSON")
-# A provider-wide rest is the route (worker_type "", "provider:<name>").
-PROVIDER_PREFIX = "provider:"
-# The provider's free-model quota rests on its own route ("provider:<name>:free"), with its own deadline, so a
-# day-long free-quota rest never holds the provider's paid models and a short paid rest never ends it early.
-FREE_SUFFIX = ":free"
-MAX_MEMBERS = 100  # gateway aliases remembered per provider: bounded
+# OpenRouter's shared free-model quota rests on a route of its own, so its day-long rest never holds the paid models.
+FREE_QUOTA = "provider:openrouter:free"
 
 
 def utcnow() -> datetime:
@@ -115,9 +110,8 @@ def percentile(values: list[int], pct: float) -> int | None:
 
 
 def summarize(rows: list[dict[str, Any]]) -> Stats:
-    """Stats over request rows ({status, error_type, latency_ms, fallback_used, error_message}). A request the gateway
-    had to fail over (fallback_used) did not get its answer from this model, so it counts against it. A 429 for one
-    oversized request is not counted: it says nothing about the model."""
+    """Stats over request rows ({status, error_type, latency_ms, error_message}). A 429 for one oversized request is
+    not counted: it says nothing about the model."""
     from app.services.rate_limits import too_large
 
     failures = rate_limits = schema = samples = 0
@@ -130,7 +124,7 @@ def summarize(rows: list[dict[str, Any]]) -> Stats:
         samples += 1
         if failed and kind in SCHEMA_ERRORS:
             schema += 1
-        elif failed or row.get("fallback_used"):
+        elif failed:
             failures += 1
             if kind == "RATE_LIMIT":
                 rate_limits += 1
@@ -165,21 +159,13 @@ def score(stats: Stats, baseline_p95: int | None = None) -> float | None:
 
 # ───────────── reading the logs ─────────────
 
-def _served_now(log: Any, user_id: int, model: str) -> Any:
-    """Requests to where the model is served now: what another connection did under this name says nothing about it."""
-    connection = _model_entry(user_id, model).get("connection_id")
-    if connection is not None:
-        return log.connection_id == connection
-    return and_(log.provider == "litellm", log.connection_id.is_(None))
-
-
 def window_stats(db: Session, user_id: int, model: str, worker_type: str = "", *, since: datetime,
                  until: datetime | None = None) -> Stats:
     from app.models import LLMRequestLog
 
     query = select(LLMRequestLog.status, LLMRequestLog.error_type, LLMRequestLog.latency_ms,
-                   LLMRequestLog.fallback_used, LLMRequestLog.error_message).where(
-        LLMRequestLog.user_id == user_id, _served_now(LLMRequestLog, user_id, model),
+                   LLMRequestLog.error_message).where(
+        LLMRequestLog.user_id == user_id,
         LLMRequestLog.requested_model == model, LLMRequestLog.created_at >= since,
         # a request never sent (held by a cooldown or token pacing) says nothing about the model
         or_(LLMRequestLog.cost_source.is_(None), LLMRequestLog.cost_source != "not_sent"))
@@ -188,8 +174,8 @@ def window_stats(db: Session, user_id: int, model: str, worker_type: str = "", *
     if worker_type:
         query = query.where(LLMRequestLog.worker_type == worker_type)
     rows = db.execute(query.order_by(LLMRequestLog.created_at.desc()).limit(MAX_ROWS)).all()
-    return summarize([{"status": r[0], "error_type": r[1], "latency_ms": r[2], "fallback_used": r[3],
-                       "error_message": r[4]} for r in rows])
+    return summarize([{"status": r[0], "error_type": r[1], "latency_ms": r[2],
+                       "error_message": r[3]} for r in rows])
 
 
 # ───────────── route state ─────────────
@@ -224,8 +210,8 @@ def states(user_id: int | None) -> dict[tuple[str, str], dict[str, Any]]:
 
 
 def resting(user_id: int | None, model: str | None, worker_type: str = "", *, now: datetime | None = None) -> bool:
-    """True while the model should not be used for this worker: rested model-wide, for this worker, or because its
-    provider is rate limited."""
+    """True while the model should not be used for this worker: rested model-wide, for this worker, or because the
+    free-model quota is used up."""
     if not model:
         return False
     moment = now or utcnow()
@@ -234,12 +220,12 @@ def resting(user_id: int | None, model: str | None, worker_type: str = "", *, no
         entry = view.get(key)
         if entry and entry["state"] != "HEALTHY" and entry["cooling_until"] and entry["cooling_until"] > moment:
             return True
-    return _provider_until(user_id, model, view, moment) is not None
+    return _quota_until(model, view, moment) is not None
 
 
 def limited_until(user_id: int | None, model: str | None, worker_type: str = "", *,
                   now: datetime | None = None) -> datetime | None:
-    """Until when the model is rate limited (a COOLING rest: its own, this worker's, or its provider's), else None.
+    """Until when the model is rate limited (a COOLING rest: its own, this worker's, or the free-model quota's), else None.
     A rest for errors (DEGRADED) is not a rate limit: such a model stays a last resort."""
     if not model or user_id is None:
         return None
@@ -248,85 +234,18 @@ def limited_until(user_id: int | None, model: str | None, worker_type: str = "",
     untils = [entry["cooling_until"] for key in (("", model), (worker_type, model))
               if (entry := view.get(key)) and entry["state"] == "COOLING" and entry["cooling_until"]
               and entry["cooling_until"] > moment]
-    provider = _provider_until(user_id, model, view, moment)
-    if provider is not None:
-        untils.append(provider)
+    quota = _quota_until(model, view, moment)
+    if quota is not None:
+        untils.append(quota)
     return max(untils) if untils else None
 
 
-# ───────────── providers ─────────────
-
-def provider_route(name: str, *, free: bool = False) -> str:
-    return f"{PROVIDER_PREFIX}{name}"[:200 - len(FREE_SUFFIX)] + (FREE_SUFFIX if free else "")
-
-
-def provider_name(route: str) -> str | None:
-    """The provider a provider route rests ("provider:openrouter:free" → "openrouter"), else None."""
-    if not route.startswith(PROVIDER_PREFIX):
+def _quota_until(model: str, view: dict[tuple[str, str], dict[str, Any]], moment: datetime) -> datetime | None:
+    """Until when the free-model quota keeps this model out; None for a paid model."""
+    entry = view.get(("", FREE_QUOTA))
+    if not entry or entry["state"] != "COOLING" or not is_free_model(model):
         return None
-    return route[len(PROVIDER_PREFIX):].removesuffix(FREE_SUFFIX)
-
-
-def _model_entry(user_id: int | None, model: str) -> dict[str, Any]:
-    """The model's entry in the active configuration (cached by model_resolution). Never raises."""
-    try:
-        from app.services import model_resolution
-
-        snapshot = model_resolution.active_snapshot(user_id)[1]
-        return ((snapshot.get("models") or {}).get(model) or {})
-    except Exception:  # noqa: BLE001  unknown means no provider is known
-        return {}
-
-
-def configured_provider(user_id: int | None, model: str) -> str | None:
-    """The provider the configuration says serves this model, or None for an unreported provider.
-    Ollama's own models are not rate limited; its hosted (cloud) models are, under "ollama_cloud"."""
-    entry = _model_entry(user_id, model)
-    provider = str(entry.get("provider") or "").lower()
-    if not provider or provider == "litellm":
-        return None
-    provider = provider.removesuffix("_chat")
-    if provider == "ollama":
-        underlying = str(entry.get("underlying_model") or model).lower()
-        return "ollama_cloud" if underlying.endswith((":cloud", "-cloud")) or model.lower().endswith(
-            (":cloud", "-cloud")) else None
-    return provider
-
-
-def _free(user_id: int | None, model: str) -> bool | None:
-    """Whether the model is one of a provider's free models: True/False when its name says, None for an alias."""
-    entry = _model_entry(user_id, model)
-    names = [n.lower() for n in (model, entry.get("underlying_model")) if isinstance(n, str) and n]
-    if any(n.endswith((":free", "/free")) or n == "free" for n in names):
-        return True
-    return False if configured_provider(user_id, model) else None
-
-
-def provider_keys(user_id: int | None, model: str, view: dict[tuple[str, str], dict[str, Any]] | None = None) -> list[
-        str]:
-    """The provider routes that cover this model: its configured provider (the provider-wide route and its free-quota
-    route), else every provider route it was seen refusing for."""
-    configured = configured_provider(user_id, model)
-    if configured:
-        return [provider_route(configured), provider_route(configured, free=True)]
-    return [key for (worker, key), entry in (view if view is not None else states(user_id)).items()
-            if worker == "" and key.startswith(PROVIDER_PREFIX) and model in ((entry.get("stats") or {}).get("members")
-                                                                             or ())]
-
-
-def _provider_until(user_id: int | None, model: str, view: dict[tuple[str, str], dict[str, Any]],
-                    moment: datetime) -> datetime | None:
-    if not any(worker == "" and key.startswith(PROVIDER_PREFIX) for worker, key in view):
-        return None  # the common case: no provider is resting, and no configuration lookup is needed
-    untils = []
-    for key in provider_keys(user_id, model, view):
-        entry = view.get(("", key))
-        if not entry or entry["state"] != "COOLING" or not entry["cooling_until"] or entry["cooling_until"] <= moment:
-            continue
-        if (entry.get("stats") or {}).get("free_only") and _free(user_id, model) is False:
-            continue  # the free-model quota is used up; a paid model on the same provider is not
-        untils.append(entry["cooling_until"])
-    return max(untils) if untils else None
+    return entry["cooling_until"] if entry["cooling_until"] and entry["cooling_until"] > moment else None
 
 
 def _row(db: Session, user_id: int, worker_type: str, model: str, create: bool = True) -> Any:
@@ -406,15 +325,13 @@ def trip(db: Session, user_id: int, model: str, worker_type: str, *, cause: str,
         return False
     trips = int((row.stats or {}).get("trips", 0)) + 1 if row.state != "HEALTHY" or row.probe_successes else 1
     row.state = "COOLING" if cause == "RATE_LIMIT" else "DEGRADED"
-    rest = _rest_seconds(user_id, rest_model or model)  # a provider rests for the refusing model's own rest time
+    rest = _rest_seconds(user_id, rest_model or model)  # the quota rests for the refusing model's own rest time
     row.cooling_until = max(moment + _cooldown(cfg, trips, rest, cause), not_before or moment)
     row.reason, row.last_changed_at, row.probe_successes, row.updated_at = reason[:300], moment, 0, moment
     row.consecutive_failures = 0
     row.stats = {**(stats.public() if stats else row.stats or {}), "trips": trips}
     where = f" for {worker_type.replace('_', ' ').title()}" if worker_type else ""
-    named = provider_name(model)
-    subject = (model if named is None else f"Every free {named} model" if model.endswith(FREE_SUFFIX)
-               else f"Every {named} model")
+    subject = "Every free OpenRouter model" if model == FREE_QUOTA else model
     _emit(db, user_id, worker_type=worker_type, from_model=model, to_model=None, cause=cause,
           message=f"{subject} is resting{where}: {reason}", metrics=row.stats, cfg=cfg)
     reset_cache(user_id)
@@ -434,27 +351,6 @@ def recover(db: Session, user_id: int, model: str, worker_type: str, *, cfg: dic
     _emit(db, user_id, worker_type=worker_type, from_model=model, to_model=model, cause="RECOVERED",
           message=f"{model} is healthy again{where} and back in use", metrics=None, cfg=cfg)
     reset_cache(user_id)
-
-
-def forget(db: Session, user_id: int, model: str) -> None:
-    """Drop everything learned about a model that is now served from somewhere else: its rests, its cooldown and its
-    token window. The caller commits, then calls `forgotten`."""
-    from sqlalchemy import delete
-
-    from app.models import ModelRouteState, ProviderCooldown, ProviderRateWindow
-
-    key = token_pacing.model_key(model)
-    db.execute(delete(ModelRouteState).where(ModelRouteState.user_id == user_id, ModelRouteState.model == model))
-    db.execute(delete(ProviderCooldown).where(ProviderCooldown.user_id == user_id,
-                                              ProviderCooldown.provider == key.upper()))
-    db.execute(delete(ProviderRateWindow).where(ProviderRateWindow.user_id == user_id,
-                                                ProviderRateWindow.provider == key))
-
-
-def forgotten(user_id: int) -> None:
-    reset_cache(user_id)
-    backoff.reset_cache()
-    token_pacing.reset_cache()
 
 
 def reset_route(db: Session, user_id: int, model: str, worker_type: str = "") -> bool:
@@ -481,8 +377,7 @@ def record_outcome(entry: dict[str, Any], rate_limit: Any = None) -> None:
     route that has finished cooling counts toward recovery."""
     try:
         user_id, model = entry.get("user_id"), entry.get("requested_model")
-        if not user_id or not model or (entry.get("provider") != "litellm"
-                                                 and entry.get("connection_id") is None):
+        if not user_id or not model or entry.get("provider") != "openrouter":
             return
         failed = entry.get("status") == "FAILED"
         kind = entry.get("error_type")
@@ -490,15 +385,15 @@ def record_outcome(entry: dict[str, Any], rate_limit: Any = None) -> None:
             return  # a request never sent (held by a cooldown or token pacing) says nothing about the model
         worker_type = entry.get("worker_type") or ""
         known = states(user_id)
-        keys = [("", model), (worker_type, model), *(("", key) for key in provider_keys(user_id, model, known))]
-        if not failed and not entry.get("fallback_used") and not any(
+        keys = [("", model), (worker_type, model), *([("", FREE_QUOTA)] if is_free_model(model) else [])]
+        if not failed and not any(
                 known.get(k) and (known[k]["state"] != "HEALTHY" or known[k]["consecutive_failures"]) for k in keys):
             return
         with _session_factory()() as db:
             cfg = failover_settings.for_user(db, user_id)
             if not cfg["enabled"]:
                 return
-            _apply_outcome(db, user_id, model, worker_type, failed or bool(entry.get("fallback_used")), kind, cfg,
+            _apply_outcome(db, user_id, model, worker_type, failed, kind, cfg,
                            rate_limit if failed else None, message=entry.get("error_message"))
             db.commit()
             _flush_logs(db)
@@ -534,14 +429,10 @@ def _apply_outcome(db: Session, user_id: int, model: str, worker_type: str, fail
             if getattr(rate_limit, "kind", None) == rate_limits.TOO_LARGE:
                 return  # one request over the model's limit says nothing about the model's next, smaller one
             until, reason = _rate_limit_rest(rate_limit, cfg, now)
-            named = rate_limits.provider_named(message)
-            if named is None:  # the error does not say who refused: rest this model only
-                trip(db, user_id, model, "", cause="RATE_LIMIT", reason=reason, cfg=cfg, now=now, not_before=until)
-                return
-            if not _rest_provider(db, user_id, model, named, reason, until, cfg, now, rate_limits.free_pool(message)):
-                # The provider that refused is not one this model is known to use (an alias not yet seen refusing
-                # alone): the model rests as before, and is not taught to be that provider's.
-                trip(db, user_id, model, "", cause="RATE_LIMIT", reason=reason, cfg=cfg, now=now, not_before=until)
+            quota = rate_limits.free_pool(message)
+            trip(db, user_id, FREE_QUOTA if quota else model, "", cause="RATE_LIMIT", cfg=cfg, now=now,
+                 reason=f"OpenRouter's free-model quota is used up ({model}): {reason}" if quota else reason,
+                 not_before=until, rest_model=model)
             return
         row = _row(db, user_id, worker_type, model)
         halfopen = row.state != "HEALTHY" and (row.cooling_until is None or row.cooling_until <= now)
@@ -552,7 +443,7 @@ def _apply_outcome(db: Session, user_id: int, model: str, worker_type: str, fail
                  reason=(f"{row.consecutive_failures} failures in a row" if not halfopen else "it failed its recovery probe"),
                  cfg=cfg, now=now)
         return
-    routes = [(key, model) for key in ("", worker_type)] + [("", p) for p in provider_keys(user_id, model)]
+    routes = [(key, model) for key in ("", worker_type)] + ([("", FREE_QUOTA)] if is_free_model(model) else [])
     for key, name in routes:
         row = _row(db, user_id, key, name, create=False)
         if row is None:
@@ -565,34 +456,13 @@ def _apply_outcome(db: Session, user_id: int, model: str, worker_type: str, fail
                 recover(db, user_id, name, key, cfg=cfg, now=now)
 
 
-def _rest_provider(db: Session, user_id: int, model: str, named: str, reason: str, until: datetime | None,
-                   cfg: dict[str, Any], now: datetime, free_only: bool) -> bool:
-    """Rest every model of the provider that refused. Returns whether `model` is covered by that rest: the provider
-    is the one configured for it, or it is an alias learned (now or before) to be served by it."""
-    key = provider_route(named, free=free_only)
-    configured = configured_provider(user_id, model)
-    trip(db, user_id, key, "", cause="RATE_LIMIT", reason=f"{named} answered 429 for {model}: {reason}",
-               cfg=cfg, now=now, not_before=until, rest_model=model)
-    row = _row(db, user_id, "", key)
-    stats = dict(row.stats or {})
-    stats["free_only"] = free_only  # each route keeps its own kind: the two rests never merge
-    members = [m for m in stats.get("members") or [] if isinstance(m, str)]
-    if configured is None and model not in members:
-        members = [*members, model][-MAX_MEMBERS:]
-    stats["members"] = members
-    row.stats = stats
-    reset_cache(user_id)
-    return configured == named or (configured is None and model in members)
-
-
 # ───────────── the scheduled sweep ─────────────
 
 def candidate_routes(db: Session, user_id: int, since: datetime) -> list[tuple[str, str]]:
     from app.models import LLMRequestLog
-    from app.services import llm_telemetry
 
     rows = db.execute(select(LLMRequestLog.worker_type, LLMRequestLog.requested_model).where(
-        LLMRequestLog.user_id == user_id, llm_telemetry.catalog_model(LLMRequestLog), LLMRequestLog.created_at >= since,
+        LLMRequestLog.user_id == user_id, LLMRequestLog.provider == "openrouter", LLMRequestLog.created_at >= since,
         LLMRequestLog.requested_model.is_not(None)).distinct().limit(500)).all()
     return [(w or "", m) for w, m in rows]
 

@@ -10,7 +10,7 @@ headers, and secret-shaped strings are replaced anywhere they appear in free tex
 Field names are matched by shape as well as by list (`is_secret_field`): user_api_key, user_api_key_hash,
 openai_api_key, database_url or x-custom-api-key are all credentials, while token *counts* such as input_tokens or
 max_tokens are not. Every writer of telemetry, logs, debug text and Monitoring payloads goes through this module:
-external_api (request logs), llm_telemetry (LLM logs and LLM_PROMPT_DEBUG text), system_log and litellm_client.
+external_api (request logs), llm_telemetry (LLM logs and LLM_PROMPT_DEBUG text), and system_log.
 """
 from __future__ import annotations
 
@@ -54,9 +54,9 @@ SECRET_FIELDS = frozenset({
     "token", "access_token", "refresh_token", "id_token", "api_key", "apikey", "key", "secret",
     "client_secret", "password", "passwd", "pwd", "authorization", "auth", "session", "sig", "signature",
     "code", "email", "phone",
-    # LiteLLM and provider credentials as they appear in configuration (app.services.ai_model_config).
-    "master_key", "litellm_master_key", "litellm_api_key", "api_key_enc", "aws_secret_access_key",
-    "aws_session_token", "vertex_credentials", "azure_ad_token", "salt_key", "litellm_salt_key",
+    # Credentials as they appear in configuration.
+    "master_key", "api_key_enc", "aws_secret_access_key",
+    "aws_session_token", "vertex_credentials", "azure_ad_token", "salt_key",
 })
 # Field names that are credentials by shape: a credential word as a whole segment of the name (split on _ - .).
 SECRET_FIELD_RE = re.compile(

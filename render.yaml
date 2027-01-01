@@ -11,11 +11,11 @@ services:
       - key: SECRET_KEY
         sync: false
       - key: LLM_PROVIDER
-        value: openai
-      - key: OPENAI_API_KEY
+        value: openrouter
+      - key: OPENROUTER_API_KEY
         sync: false
-      - key: OPENAI_MODEL
-        value: gpt-5.6-luna
+      - key: OPENROUTER_MODEL
+        value: openrouter/free
       - key: BRAVE_SEARCH_API_KEY
         sync: false
       # Headless Chromium for job-description recovery. On a small instance keep one page at a time and close the
@@ -37,8 +37,8 @@ services:
       - key: SECRET_KEY
         sync: false
       - key: LLM_PROVIDER
-        value: openai
-      - key: OPENAI_API_KEY
+        value: openrouter
+      - key: OPENROUTER_API_KEY
         sync: false
-      - key: OPENAI_MODEL
-        value: gpt-5.6-luna
+      - key: OPENROUTER_MODEL
+        value: openrouter/free
