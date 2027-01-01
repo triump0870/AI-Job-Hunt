@@ -1344,7 +1344,7 @@ Prices and context windows live in one file, `app/model_catalog.json` (override 
 
 ### Monitoring tab and API
 
-Monitoring has seven sections, each loading only what it shows:
+Monitoring has nine sections, each loading only what it shows:
 
 - **Overview** — external call volume, success rate and latency next to LLM spend and Apify discovery.
 - **LLM usage** — metric tiles (requests, tokens, estimated cost, average and P95 latency, failures, retry
@@ -1358,6 +1358,11 @@ Monitoring has seven sections, each loading only what it shows:
   estimated cost; breakdowns by service, operation and workflow; failures by type; calls over time; and a
   filterable, paginated table of individual calls (time, provider, operation, workflow, status, latency,
   retries, cost) with a safe detail view.
+- **Rate limits** shows your account's outbound calls per provider and model over the last 60 seconds and 24 hours,
+  plus HTTP 429s and the latest timestamped quota readings. Counts exclude local holds, pre-send refusals and mock
+  calls. OpenRouter's free-model tiers are reference figures. **Check key allowance** reads the UTC-day counter for
+  your saved OpenRouter key on demand.
+- **Application inbox** shows Gmail and application email processing activity.
 - **Apify** — runs today and this month, successful and failed runs, compute units, dataset items, jobs found
   and jobs after deduplication, reported cost, and breakdowns by actor, saved search, location, board and day,
   with a recent-runs table.
@@ -1442,6 +1447,8 @@ GET  /api/monitoring/summary | stages | models | costs | latency | context | err
 GET  /api/monitoring/requests               paginated LLM request list
 GET  /api/monitoring/requests/{id}          one LLM request (no prompt text unless debugging stored it)
 
+GET  /api/monitoring/rate-limits            signed-in account’s rolling counts and latest observed quotas
+GET  /api/monitoring/rate-limits/openrouter  free-model daily allowance for the account’s saved key
 GET  /api/monitoring/external/dashboard     everything the External APIs section shows
 GET  /api/monitoring/external/summary       calls, success rate, latency percentiles, retries, cost
 GET  /api/monitoring/external/providers     per-provider health, and the same per operation

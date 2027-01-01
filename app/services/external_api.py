@@ -56,6 +56,7 @@ MAX_METADATA_KEYS = 40
 # Response headers providers use for their rate limits, most specific first.
 REMAINING_HEADERS = ("x-ratelimit-remaining-requests", "x-ratelimit-remaining", "ratelimit-remaining",
                      "x-rate-limit-remaining")
+LIMIT_HEADERS = ("x-ratelimit-limit-requests", "x-ratelimit-limit", "ratelimit-limit", "x-rate-limit-limit")
 RESET_HEADERS = ("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset", "x-rate-limit-reset",
                  "retry-after")
 # "7.66s", "2m59.56s", "1h2m", "120ms"; a plain number is seconds.
@@ -187,6 +188,17 @@ def duration_seconds(raw: Any) -> float | None:
     return hours * 3600 + minutes * 60 + seconds + millis / 1000
 
 
+def _with_quota(metadata: dict[str, Any], headers: Any, status: int | None) -> dict[str, Any]:
+    """The call's metadata plus the numeric quota facts its answer reported (remaining and reset have columns)."""
+    limits: dict[str, Any] = {}
+    if (limit := _header_int(headers, LIMIT_HEADERS)) is not None:
+        limits["limit"] = limit
+    retry = duration_seconds(headers.get("retry-after")) if headers is not None and status == 429 else None
+    if retry is not None and retry <= 2**53:
+        limits["retry_after_seconds"] = retry
+    return {**metadata, "rate_limits": limits} if limits else metadata
+
+
 def _duration_reset(headers: Any, status: int | None) -> float | None:
     """Seconds to a reset written as a duration. A 429's Retry-After comes first."""
     names = ("retry-after", *RESET_HEADERS) if status == 429 else RESET_HEADERS
@@ -239,7 +251,8 @@ def build_entry(call: ExternalCall, *, started_at: datetime, completed_at: datet
     code = status_code if status_code is not None else call.http_status_code
     failure = error_type or (_classify_exception(error) if error is not None else _classify_status(code))
     parsed = httpx.URL(url) if url else None
-    metadata = redact_value(dict(list(call.metadata.items())[:MAX_METADATA_KEYS])) if call.metadata else None
+    noted = _with_quota(call.metadata, headers, code)
+    metadata = redact_value(dict(list(noted.items())[:MAX_METADATA_KEYS])) if noted else None
     return {
         "request_id": call.request_id,
         "trace_id": (call.metadata.get("trace_id") if isinstance(call.metadata.get("trace_id"), str) else None)
@@ -616,8 +629,13 @@ def external_operation(provider: str, *, service: str = "", operation: str = "",
     try:
         yield call
     except Exception as exc:
+        # An error wrapped by the caller still carries the HTTP response: keep its quota facts.
+        response = getattr(exc, "response", None)
+        if response is None:
+            response = getattr(exc.__cause__, "response", None)
         record(call, started_at=started, completed_at=_finished(started, clock),
-               status_code=_status_of(exc) or call.http_status_code, error=exc)
+               status_code=_status_of(exc) or getattr(response, "status_code", None) or call.http_status_code,
+               headers=getattr(response, "headers", None), error=exc)
         raise
     record(call, started_at=started, completed_at=_finished(started, clock))
 

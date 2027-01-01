@@ -81,9 +81,9 @@ const show = tab => { ui.monState().tab = tab; ui.render(); return document.getE
 describe('Monitoring · external APIs', () => {
   it('offers every section', () => {
     show('external');
-    expect(ui.MON_TABS.map(([id]) => id)).toEqual(['overview', 'llm', 'models', 'external', 'apify', 'inbox', 'logs', 'advisor']);
+    expect(ui.MON_TABS.map(([id]) => id)).toEqual(['overview', 'llm', 'models', 'external', 'limits', 'apify', 'inbox', 'logs', 'advisor']);
     expect([...document.querySelectorAll('[data-act="mon-tab"]')].map(b => b.textContent.trim()))
-      .toEqual(['Overview', 'LLM usage', 'Model performance', 'External APIs', 'Apify', 'Application inbox', 'Logs', 'AI optimization']);
+      .toEqual(['Overview', 'LLM usage', 'Model performance', 'External APIs', 'Rate limits', 'Apify', 'Application inbox', 'Logs', 'AI optimization']);
   });
 
   it('shows the headline numbers the dashboard is for', () => {
@@ -96,6 +96,27 @@ describe('Monitoring · external APIs', () => {
     expect(text).toContain('$0.42');            // estimated cost
     expect(text).toContain('APIFY');
     expect(text).toContain('OPENROUTER');
+  });
+
+  it('shows rolling provider usage and dated quota readings', () => {
+    ui.D.monLimits = { as_of: '2026-11-15T03:00:00', providers: [{ provider: 'OPENROUTER', calls_minute: 2,
+      calls_day: 150, http_429_day: 1, models: [{ model: 'vendor/a:free', calls_minute: 2, calls_day: 150 }] }],
+      snapshots: [{ provider: 'OPENROUTER', model: 'vendor/a:free', limit: 1000, remaining: 0, retry_after_seconds: 2,
+        reset_at: null, observed_at: '2026-11-15T03:00:00' }] };
+    const view = show('limits');
+    expect(view.querySelector('[data-act="mon-range"]')).toBeNull();
+    const rows = [...view.querySelectorAll('tbody tr')].map(tr => [...tr.cells].map(td => td.textContent));
+    expect(rows).toContainEqual(['OPENROUTER', '2', '150', '1']);
+    expect(rows).toContainEqual(['OPENROUTER', 'vendor/a:free', '1,000', '0', 'Retry after 2 s', expect.any(String)]);
+    expect(view.querySelector('[data-act="mon-openrouter-quota"]')).toBeTruthy();
+  });
+
+  it('keeps plan references available when nothing has been recorded', () => {
+    ui.D.monLimits = { as_of: '2026-11-15T03:00:00', providers: [], snapshots: [] };
+    const view = show('limits');
+    expect(view.textContent).toContain('No provider calls recorded');
+    expect(view.textContent).toContain('No quota headers recorded');
+    expect(view.textContent).toContain('OpenRouter free models');
   });
 
   it('lists calls with provider, operation, workflow, status, latency, retries and cost', () => {
