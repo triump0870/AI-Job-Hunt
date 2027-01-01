@@ -3,7 +3,7 @@
 Edits change the draft (desired configuration) only; POST /apply makes the draft the active configuration, and
 workers pick it up on their next request. Every write that changes the draft accepts the `revision` the client
 last saw and answers 409 when someone else changed the draft since, so concurrent edits never overwrite each other
-silently. No response ever contains the LiteLLM API key or any other credential.
+silently. No response ever contains an API key or any other credential.
 """
 from __future__ import annotations
 
@@ -16,10 +16,8 @@ from sqlalchemy.orm import Session
 from app.auth import get_user_db
 from app.security import SecretsUnavailable
 from app.services import ai_model_config as config
-from app.services import ai_connections, ai_registry, model_market
+from app.services import ai_registry, model_market
 from app.services.external_api import RateLimitedCooldown
-from app.services.user_settings import lock_settings_row, settings_for
-from app.settings import get_settings
 from app.tenancy import require_user_id
 
 router = APIRouter(prefix="/api/settings/ai", tags=["ai models"])
@@ -27,28 +25,6 @@ router = APIRouter(prefix="/api/settings/ai", tags=["ai models"])
 
 class Revisioned(BaseModel):
     revision: int | None = Field(default=None, description="The draft revision this edit is based on")
-
-
-class ConnectionIn(BaseModel):
-    base_url: str | None = None
-    api_key: str | None = Field(default=None, description="Write-only. Omitted = unchanged, empty = removed")
-
-
-class SavedConnectionIn(BaseModel):
-    name: str | None = Field(default=None, max_length=100)
-    preset: str | None = Field(default=None, description="openrouter, openai, anthropic, litellm or custom")
-    base_url: str | None = Field(default=None, max_length=500)
-    api_key: str | None = Field(default=None, max_length=2000,
-                                description="Write-only. Omitted = unchanged, empty = removed")
-
-
-class ModelConnectionIn(Revisioned):
-    connection_id: int | None = Field(description="The connection that serves the model; null for LiteLLM")
-    upstream_model: str | None = Field(default=None, description="The provider's name for it, when it differs")
-
-
-class GatewayIn(BaseModel):
-    enabled: bool
 
 
 class WorkerIn(Revisioned):
@@ -71,7 +47,7 @@ class WorkerIn(Revisioned):
 
 
 class TierIn(Revisioned):
-    litellm_model_name: str | None = None
+    model_name: str | None = None
     description: str | None = None
     enabled: bool | None = None
 
@@ -129,95 +105,13 @@ def ai_insights(db: Session = Depends(get_user_db)):
     return worker_insights.report(db, user_id, config.draft_snapshot(db, user_id))
 
 
-# ───────────── LiteLLM connection and gateway mode ─────────────
-
-@router.put("/connection")
-def connection_put(payload: ConnectionIn, db: Session = Depends(get_user_db)):
-    user_id = require_user_id(db)
-    conn = _call(config.update_connection, db, user_id, base=payload.base_url, key=payload.api_key)
-    return config.connection_public(db, conn)
-
-
-@router.post("/test-connection")
-def connection_test(db: Session = Depends(get_user_db)):
-    return _call(config.test_connection, db, require_user_id(db))
-
-
-@router.get("/gateway")
-def gateway_get(db: Session = Depends(get_user_db)):
-    """The route every worker's requests take now (LiteLLM or the direct provider), and whether each is ready."""
-    return config.gateway_status(db, require_user_id(db))
-
-
-@router.put("/gateway")
-def gateway_put(payload: GatewayIn, db: Session = Depends(get_user_db)):
-    """Turn LiteLLM gateway mode on or off: which path every worker's requests take."""
-    user_id = require_user_id(db)
-    if payload.enabled and not config.catalog_ready(db, user_id):
-        raise HTTPException(422, "Save the LiteLLM base URL or a connection before turning gateway mode on")
-    config.ensure_seeded(db, user_id)  # the setup being left, from the settings that still apply
-    row = lock_settings_row(db, settings_for(db))
-    preferences = dict(row.preferences or {})
-    ai = dict(preferences.get("ai") or {})
-    current = ai.get("llm_provider") or ""
-    if payload.enabled:
-        if current != "litellm":
-            ai["previous_provider"] = current
-        ai["llm_provider"] = "litellm"
-    else:
-        previous = ai.pop("previous_provider", "")
-        ai["llm_provider"] = previous if previous != "litellm" else ""
-        if not ai["llm_provider"] and (get_settings().llm_provider or "").lower() == "litellm":
-            ai["llm_provider"] = "openrouter"  # the server default is the gateway; off must mean off
-    row.preferences = {**preferences, "ai": ai}
-    config.audit(db, user_id, "GATEWAY", actor=config._actor(db, user_id),
-                 changes=[{"path": "gateway", "before": current == "litellm", "after": payload.enabled}])
-    config.route_changed(db, user_id)
-    return {"gateway_enabled": payload.enabled, "llm_provider": ai["llm_provider"] or get_settings().llm_provider,
-            **config.gateway_status(db, user_id)}
-
-
-# ───────────── saved connections ─────────────
-
-@router.get("/connections")
-def connections_list(db: Session = Depends(get_user_db)):
-    return _call(ai_connections.overview, db, require_user_id(db))
-
-
-@router.post("/connections", status_code=201)
-def connections_add(payload: SavedConnectionIn, db: Session = Depends(get_user_db)):
-    return _call(ai_connections.save, db, require_user_id(db), _set(payload))
-
-
-@router.put("/connections/{connection_id}")
-def connections_update(connection_id: int, payload: SavedConnectionIn, db: Session = Depends(get_user_db)):
-    return _call(ai_connections.save, db, require_user_id(db), _set(payload), connection_id)
-
-
-@router.delete("/connections/{connection_id}")
-def connections_remove(connection_id: int, db: Session = Depends(get_user_db)):
-    """409 with `references` while a model uses it."""
-    return _call(ai_connections.remove, db, require_user_id(db), connection_id)
-
-
-@router.post("/connections/{connection_id}/test")
-def connections_test(connection_id: int, db: Session = Depends(get_user_db)):
-    """Checks the address and the key, and lists the provider's models. Makes no model call."""
-    return _call(ai_connections.models_of, db, require_user_id(db), connection_id)
-
-
 # ───────────── models ─────────────
-
-@router.post("/models/sync")
-def models_sync(db: Session = Depends(get_user_db)):
-    return _call(ai_registry.discover, db, require_user_id(db))
-
 
 @router.get("/openrouter/models")
 def openrouter_models(rank: str = "cheapest", free: bool = False, structured: bool = False,
-                      db: Session = Depends(get_user_db)):
+                      embedding: bool = False, db: Session = Depends(get_user_db)):
     """The top OpenRouter models not in the catalog yet, to pick from before adding them. Adds nothing."""
-    criteria = model_market.PickCriteria(rank=rank, free=free, structured=structured)
+    criteria = model_market.PickCriteria(rank=rank, free=free, structured=structured, embedding=embedding)
     return _call(ai_registry.openrouter_candidates, db, require_user_id(db), criteria)
 
 
@@ -229,13 +123,6 @@ class OpenRouterSyncIn(BaseModel):
 def models_sync_openrouter(payload: OpenRouterSyncIn, db: Session = Depends(get_user_db)):
     """Add the chosen OpenRouter models to the catalog and refresh the OpenRouter models already in it."""
     return _call(ai_registry.discover_openrouter, db, require_user_id(db), payload.ids)
-
-
-@router.put("/models/{name:path}/connection")
-def models_connect(name: str, payload: ModelConnectionIn, db: Session = Depends(get_user_db)):
-    """Choose what serves a model, adding it when it is new. Edits the draft, like every model setting."""
-    return _call(ai_connections.connect_model, db, require_user_id(db), name, payload.connection_id,
-                 payload.upstream_model, payload.revision)
 
 
 @router.put("/models/{name:path}")

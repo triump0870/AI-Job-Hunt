@@ -1,7 +1,7 @@
 """Evaluate the production prompts on the golden fixtures with real models, to compare models or prompt versions.
 
     python scripts/evaluate_prompts.py --user-id 1                               # the account's configured models
-    python scripts/evaluate_prompts.py --user-id 1 --model tier-2 --model tier-3 # compare LiteLLM models
+    python scripts/evaluate_prompts.py --user-id 1 --model a/b --model c/d # compare OpenRouter models
     python scripts/evaluate_prompts.py --user-id 1 --worker tailor --repeat 3 --out results/v5.json
     python scripts/evaluate_prompts.py --compare results/v4.json results/v5.json # two prompt versions (two runs)
 
@@ -126,7 +126,7 @@ def compare(first: Path, second: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--user-id", type=int, help="the account whose AI configuration runs the fixtures")
-    parser.add_argument("--model", action="append", help="a LiteLLM model to compare (repeatable)")
+    parser.add_argument("--model", action="append", help="an OpenRouter model to compare (repeatable)")
     parser.add_argument("--worker", action="append", help="golden case names to run (default: all)")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--out", type=Path, help="write results as JSON")

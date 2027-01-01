@@ -21,11 +21,11 @@ const llm = (extra = {}) => ({ requests: 328, succeeded: 324, failed: 4, success
   schema_failures: 1, schema_failure_rate: 0.003, schema_pass_rate: 0.997, fallbacks: 2, fallback_rate: 0.006,
   escalations: 0, escalation_rate: 0, avg_context_utilization_percent: 40, requests_without_usage: 0, low_sample: false, ...extra });
 const assignment = { worker_type: 'RANKER', label: 'Ranker', has_prompt: true, mode: 'TIER', configured: 'PRIMARY_REASONING',
-  resolved_model: 'ollama/gpt-oss:20b', fallback_model: 'qwen-32b', escalation: null, enabled: true, config_version: 17,
+  resolved_model: 'openai/gpt-oss-20b', fallback_model: 'qwen-32b', escalation: null, enabled: true, config_version: 17,
   note: null };
 const graph = () => ({
   generated_at: '2026-10-04T10:00:00', scope: { range: '7d' },
-  gateway: { mode: 'litellm', provider: 'litellm', config_version: 17 },
+  ai: { provider: 'openrouter', default_model: 'openrouter/free', config_version: 17 },
   topology: { node_types: types, lanes: ['pipeline'],
     nodes: [node('discovery', 'Discovery', ['EXTERNAL', 'DETERMINISTIC'], 0, 0, { external: [{ provider: 'APIFY' }] }),
       node('domain_filter', 'Domain filter', ['DETERMINISTIC'], 1, 0),
@@ -41,7 +41,7 @@ const graph = () => ({
   nodes: {
     discovery: { status: 'HEALTHY', status_reasons: [], live: {}, assignments: [], llm: null, external: { requests: 40, success_rate: 1, p95_latency_ms: 900 }, tasks: null },
     domain_filter: { status: 'NO_DATA', status_reasons: ['Nothing recorded in this range'], live: {}, assignments: [], llm: null, tasks: null },
-    ranker: { status: 'HEALTHY', status_reasons: [], live: { running: 0 }, assignments: [assignment], llm: llm(), observed_models: ['ollama/gpt-oss:20b'], tasks: { tasks: 300, completed: 296, failed: 4, median_run_seconds: 9 } },
+    ranker: { status: 'HEALTHY', status_reasons: [], live: { running: 0 }, assignments: [assignment], llm: llm(), observed_models: ['openai/gpt-oss-20b'], tasks: { tasks: 300, completed: 296, failed: 4, median_run_seconds: 9 } },
     tailor: { status: 'ERROR', status_reasons: ['The last 3 model calls in the past 24h failed'], live: {}, assignments: [{ ...assignment, worker_type: 'TAILOR', label: 'Tailor', mode: 'TIER', configured: 'DEEP_REVIEW' }], llm: llm({ requests: 3, failed: 3, success_rate: 0 }) },
     approval: { status: 'HEALTHY', status_reasons: [], live: { waiting: 3 }, assignments: [], llm: null },
     archived: { status: 'HEALTHY', status_reasons: [], live: {}, assignments: [], llm: null },
@@ -59,7 +59,7 @@ const jobState = (overrides = {}) => ({
     activity: 'RUNNING', since: '2026-10-04T09:59:40', attempt: 1, max_attempts: 3, model: 'gpt-oss:20b', model_source: 'telemetry',
     active: true, terminal: false, ...overrides },
   path: [{ node_id: 'discovery', label: 'Discovery', status: 'COMPLETED' }, { node_id: 'domain_filter', label: 'Domain filter', status: 'COMPLETED' },
-    { node_id: 'ranker', label: 'Ranker', status: 'COMPLETED', llm: { latest: { actual_model: 'ollama/gpt-oss:20b', latency_ms: 8200 } } },
+    { node_id: 'ranker', label: 'Ranker', status: 'COMPLETED', llm: { latest: { actual_model: 'openai/gpt-oss-20b', latency_ms: 8200 } } },
     { node_id: 'tailor', label: 'Tailor', status: overrides.activity === 'RETRYING' ? 'RETRYING' : 'CURRENT', current: true, activity: overrides.activity || 'RUNNING' },
     { node_id: 'approval', label: 'Approval', status: 'WAITING' }],
 });
@@ -67,7 +67,7 @@ const trace = { job_id: 1842, title: 'Senior Backend Engineer', company: 'Stripe
   sources: { workflow: 1, llm: 1 }, note: 'Metadata only.', events: [
     { at: '2026-10-04T09:30:01', source: 'workflow', kind: 'DISCOVERED', title: 'Discovered' },
     { at: '2026-10-04T09:30:13', source: 'llm', kind: 'LLM_CALL', title: 'Ranker model call', status: 'SUCCEEDED',
-      llm: { requested_model: 'tier-2', actual_model: 'ollama/gpt-oss:20b', model_mode: 'TIER', latency_ms: 8200, input_tokens: 4372, output_tokens: 812, schema_valid: true, fallback_used: false } }] };
+      llm: { requested_model: 'tier-2', actual_model: 'openai/gpt-oss-20b', model_mode: 'TIER', latency_ms: 8200, input_tokens: 4372, output_tokens: 812, schema_valid: true, fallback_used: false } }] };
 const nodeDetail = () => ({ ...graph().nodes.ranker, node: graph().topology.nodes[2],
   recent: { successes: [], failures: [{ at: '2026-10-04T09:00:00', actual_model: null, requested_model: 'tier-2', latency_ms: 120000, error_type: 'TIMEOUT', job_id: 7 }], retries: [] } });
 beforeEach(() => {
@@ -137,7 +137,7 @@ describe('AI Orchestration workspace', () => {
     const nodes = [...view().querySelectorAll('.orch-node')];
     expect(nodes.map(n => n.dataset.id)).toEqual(['discovery', 'domain_filter', 'ranker', 'tailor', 'approval', 'archived']);
     const ranker = view().querySelector('[data-id="ranker"].orch-node');
-    expect(ranker.textContent).toContain('ollama/gpt-oss:20b');
+    expect(ranker.textContent).toContain('openai/gpt-oss-20b');
     expect(ranker.textContent).toContain('Tier · PRIMARY_REASONING');
     expect(ranker.textContent).toContain('p95 8.3s');
     expect(ranker.getAttribute('aria-label')).toContain('AI worker');
@@ -222,7 +222,7 @@ describe('AI Orchestration workspace', () => {
     await ui.A['orch-trace']();
     const modal = document.querySelector('[aria-label="Job trace"]').textContent;
     expect(modal).toContain('tier-2');
-    expect(modal).toContain('ollama/gpt-oss:20b');
+    expect(modal).toContain('openai/gpt-oss-20b');
     expect(modal).toContain('Metadata only');
     ui.A['orch-mon-trace']({ dataset: { id: 'abcdef0123456789' } });
     expect(ui.S.screen).toBe('monitoring');

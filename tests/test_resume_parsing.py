@@ -220,7 +220,7 @@ def test_no_ai_configuration_ends_the_task_and_keeps_the_regex_parse(user, monke
     from app.services import user_settings
 
     detail = upload()
-    monkeypatch.setattr(user_settings, "ai_ready", lambda db, user_id: (False, "No OpenAI API key saved"))
+    monkeypatch.setattr(user_settings, "ai_ready", lambda db, user_id: (False, "No OpenRouter API key saved"))
     assert rp.process(sessions_for(user), claim_one(user), lambda prompt, call: pytest.fail("no model call")) \
         == rp.NOT_CONFIGURED
     assert resume_row(user, detail["id"]).parser == "deterministic"
@@ -289,7 +289,7 @@ def test_running_workers_shows_the_model_a_resume_parse_used(user):
     with sessions_for(user)() as db:  # the gateway's row for the parse (profile, keyed by the resume)
         db.add(LLMRequestLog(request_id=f"rp-{uuid.uuid4()}", user_id=user, workflow_type="profile",
                              workflow_entity_id=detail["id"], worker_type="RESUME_PARSER", stage="OTHER",
-                             provider="litellm", requested_model="parser-model", model="parser-model",
+                             provider="openrouter", requested_model="parser-model", model="parser-model",
                              status="SUCCEEDED", created_at=rp.utcnow()))
         db.commit()
     assert rp.process(sessions_for(user), claim_one(user), lambda prompt, call: ai_answer()) == rp.FILLED

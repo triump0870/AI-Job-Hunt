@@ -230,16 +230,18 @@ def test_turning_the_backoff_off_lets_every_call_through(owner):
 
 # ───────────── the model layer ─────────────
 
-def test_a_model_call_during_a_cooldown_is_a_rate_limit_the_ranker_understands(owner):
+def test_a_model_call_during_a_cooldown_is_a_rate_limit_the_ranker_understands(owner, openrouter):
     from app.services.llm import LLMClient, LLMRateLimitError
     from app.services.ranker import classify
+    from tests.openrouter_fake import API_KEY, FAST
 
-    backoff.record_limit(owner, "MOCK", policy=RateLimitPolicy(base_seconds=60))
+    backoff.record_limit(owner, f"MODEL:{FAST}", policy=RateLimitPolicy(base_seconds=60))
     with SessionLocal() as db:
         db.info["user_id"] = owner
         with pytest.raises(LLMRateLimitError) as raised:
-            LLMClient(overrides={"llm_provider": "mock"}, user_id=owner).generate_json("system", "user")
-    assert "rate limiting" in str(raised.value)
+            LLMClient(overrides={"llm_provider": "openrouter", "model": FAST}, keys={"openrouter": API_KEY},
+                      user_id=owner).generate_json("system", "user")
+    assert "rate limiting" in str(raised.value) and openrouter.calls == []
     category, retryable, _ = classify(raised.value)
     assert retryable and category.value == "RATE_LIMITED", "the work is retried later, not failed"
 

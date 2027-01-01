@@ -192,8 +192,8 @@ def write_cover_letter(db: Session, profile: CandidateProfile, job: Job, llm: LL
 
 
 def persist_tailored_resume(db: Session, job: Job, content: dict, *, markdown: str | None = None) -> ResumeVariant:
-    """Store a new tailored version for a job. Every tailoring path (backend worker, Claude Desktop over MCP,
-    the ADK agent) saves through here. The master resume is only read, never written."""
+    """Store a new tailored version for a job. Every tailoring path (backend worker, Claude Desktop over
+    MCP) saves through here. The master resume is only read, never written."""
     # A pass that was running when a person approved the packet must not save over that decision: the approved
     # version stays the newest one and the job stays approved.
     decided = db.scalar(select(Application.status).where(Application.job_id == job.id))

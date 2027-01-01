@@ -169,32 +169,34 @@ def test_the_recommendation_key_is_stable_across_reports():
 
 # ───────────── telemetry is counted by the model the worker asked for ─────────────
 
-def log(user_id, worker, requested, answered, status, *, fallback=False, error=None, when=None):
-    return LLMRequestLog(request_id=str(uuid.uuid4()), user_id=user_id, stage="REVIEWER", provider="litellm",
+def log(user_id, worker, requested, answered, status, *, cause=None, error=None, when=None):
+    return LLMRequestLog(request_id=str(uuid.uuid4()), user_id=user_id, stage="REVIEWER", provider="openrouter",
                          requested_model=requested, model=answered, prompt_name="review", prompt_version="v1",
                          input_tokens=10, output_tokens=5, total_tokens=15, usage_source="provider_reported",
                          latency_ms=100, cost_source="free", status=status, retry_count=0, error_type=error,
                          structured_output_valid=status == "SUCCEEDED", structured_output_retry_count=0, cached=False,
-                         worker_type=worker, fallback_used=fallback, created_at=when or utcnow() - timedelta(hours=1),
+                         worker_type=worker, routing_cause=cause, created_at=when or utcnow() - timedelta(hours=1),
                          workflow_type="job")
 
 
-def test_a_routers_successes_logged_under_member_models_still_count_for_the_router(account):
+def test_answers_logged_under_the_model_a_router_picked_still_count_for_the_router(account):
+    """openrouter/free answers as the free model it picked; the worker asked for the router."""
+    router = "openrouter/free"
     with SessionLocal() as db:
-        db.add_all([log(account.user_id, "RANKER", "router", "router", "FAILED", error="RATE_LIMIT") for _ in range(6)]
-                   + [log(account.user_id, "RANKER", "router", "member-a", "SUCCEEDED") for _ in range(14)]
-                   + [log(account.user_id, "RANKER", "router", "member-b", "SUCCEEDED", when=utcnow() - timedelta(days=30))])
+        db.add_all([log(account.user_id, "RANKER", router, router, "FAILED", error="RATE_LIMIT") for _ in range(6)]
+                   + [log(account.user_id, "RANKER", router, "a/picked:free", "SUCCEEDED") for _ in range(14)]
+                   + [log(account.user_id, "RANKER", router, "b/picked:free", "SUCCEEDED",
+                          when=utcnow() - timedelta(days=30))])
         db.commit()
         stats = aa.model_stats(db, account.user_id, utcnow() - timedelta(days=7), utcnow())
-    assert stats[("RANKER", "router")].public() == {"requests": 20, "failed": 6, "failure_rate": 0.3,
-                                                    "rate_limited": 6, "answered_by_backup": 0}
-    assert ("RANKER", "member-a") not in stats
+    assert stats[("RANKER", router)].public() == {"requests": 20, "failed": 6, "failure_rate": 0.3,
+                                                  "rate_limited": 6, "answered_by_backup": 0}
+    assert ("RANKER", "a/picked:free") not in stats
 
 
 # ───────────── stage → apply → undo, end to end through the AI configuration ─────────────
 
 def setup_reviewer(acct):
-    acct.call("POST", "/models/sync")
     acct.apply()
     acct.worker("REVIEWER", model_mode="FIXED", primary_model="tier-3-review", fallback_model="tier-1-fast",
                 secondary_models=["tier-2-reasoning"])

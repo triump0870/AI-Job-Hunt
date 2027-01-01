@@ -14,7 +14,7 @@ merge, start a later phase, or enable live auto-submit without approval.
 
 Authoritative job and application state stays in existing PostgreSQL models,
 lifecycle and work_queue. LangGraph holds resumable computation state only.
-ALL LLM calls route via existing centralized LLMClient/model resolution/LiteLLM.
+ALL LLM calls route via existing centralized LLMClient/model resolution/OpenRouter.
 External APIs use existing instrumentation. Prompt sources remain centralized.
 Do not introduce another queue/routing/configuration/telemetry stack.
 

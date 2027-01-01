@@ -261,7 +261,7 @@ def test_tracker_stages_preferences_and_evidence_parsing():
     assert [s["id"] for s in stages["stages"]][-2:] == ["offer", "closed"]
     assert client.put("/api/tracker/stages", json={"extra_stages": ["party"]}).status_code == 422
     prefs = client.put("/api/preferences", json={"weekly_target": 12, "followup_days": 9}).json()
-    assert prefs["weekly_target"] == 12 and prefs["followup_days"] == 9 and len(prefs["stage_models"]) == 4
+    assert prefs["weekly_target"] == 12 and prefs["followup_days"] == 9
 
     # Unique text: a persistent TEST_DATABASE_URL keeps claims from earlier runs.
     text = f"Cut cloud spend by 35% across 3 regions in 2024 ({uuid.uuid4().hex[:8]})"

@@ -198,21 +198,22 @@ def test_a_second_wrong_answer_fails_and_nothing_is_stored(user, monkeypatch):
         assert db.scalars(select(ResumeVariant).where(ResumeVariant.job_id == job_id)).all() == []
 
 
-def test_native_json_schema_goes_only_to_models_known_to_support_it():
+def test_json_mode_is_withheld_only_from_a_model_known_to_lack_it():
+    from app.services.llm.providers.openrouter import OpenRouter
+
     models = {"strict": {"supports_structured_output": True}, "unknown": {},
               "plain": {"supports_structured_output": False}}
 
     def worker(model):
         return model_resolution.resolve({"models": models, "workers": {"TAILOR": {
             "mode": "FIXED", "primary_model": model}}}, "TAILOR")
-    params, _ = model_resolution.request_params(worker("strict"), "strict", TailoringResult)
-    assert params["response_format"]["json_schema"]["name"] == "TailoringResult"
-    assert model_resolution.schema_enforcement(params) == "native_schema"
-    params, _ = model_resolution.request_params(worker("unknown"), "unknown", TailoringResult)
-    assert params["response_format"] == {"type": "json_object"} and model_resolution.schema_enforcement(params) == "json_mode"
+    for model in ("strict", "unknown"):
+        params, _ = model_resolution.request_params(worker(model), model, TailoringResult)
+        assert params["response_format"] == {"type": "json_object"}
+        assert OpenRouter.enforcement(None, params, True) == "json_mode"
     params, withheld = model_resolution.request_params(worker("plain"), "plain", TailoringResult)
     assert "response_format" not in params and withheld == ["response_format"]
-    assert model_resolution.schema_enforcement(params) == "prompt_only"
+    assert OpenRouter.enforcement(None, params, True) == "prompt_only"
 
 
 # ───────────── context: only what the task needs ─────────────
@@ -283,13 +284,13 @@ def test_review_notes_keep_the_fields_the_tailor_screen_reads(user):
 
 @pytest.mark.parametrize("name", ["user_api_key", "user_api_key_hash", "api_key", "x-api-key", "authorization",
                                   "cookie", "set-cookie", "password", "database_url", "DATABASE_URL",
-                                  "openai_api_key", "litellm_master_key", "refresh_token", "token", "client_secret"])
+                                  "openrouter_api_key", "litellm_master_key", "refresh_token", "token", "client_secret"])
 def test_credential_field_names_are_recognised(name):
     assert is_secret_field(name)
 
 
 @pytest.mark.parametrize("name", ["input_tokens", "max_tokens", "total_tokens", "prompt_tokens_details", "model",
-                                  "litellm_call_id", "keywords", "api_base"])
+                                  "generation_id", "keywords", "api_base"])
 def test_ordinary_fields_stay_visible(name):
     assert not is_secret_field(name)
 

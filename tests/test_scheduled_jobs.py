@@ -297,7 +297,7 @@ def test_follow_ups_run_per_account_and_reports(sqlite_sessions, monkeypatch):
     assert "PostgreSQL" in sj.cleanup(ctx(sqlite_sessions))["skipped"]
 
     keyless = make_user(sqlite_sessions)
-    use_provider(sqlite_sessions, keyless, "openai")
+    use_provider(sqlite_sessions, keyless, "openrouter")
     drafted_for = []
     monkeypatch.setattr(sj, "create_due_followups", lambda db: drafted_for.append(db.info["user_id"]) or 2)
     assert sj.followups(ctx(sqlite_sessions)) == {"accounts": 2, "drafted": 2, "no_ai_key": 1, "errors": []}

@@ -5,19 +5,24 @@ dynamic data in `user`, the worker's output contract in `output_schema`) and a v
 with the result. Services must not define prompts inline. Output contracts live in app.prompts.contracts;
 OUTPUT_CONTRACTS maps each machine-facing prompt to its contract. Conventions: docs/prompts.md.
 """
-from app.prompts.agents import AGENT_PROMPT_VERSION
 from app.prompts.ai_optimization import AI_OPTIMIZATION_PROMPT_VERSION, build_ai_optimization_prompt
 from app.prompts.application import (
                                        APPLICATION_QUESTION_PROMPT_VERSION,
                                        build_application_question_prompt,
 )
-from app.prompts.application_form import APPLICATION_FORM_PROMPT_VERSION, build_application_form_prompt
+from app.prompts.application_form import (
+                                       APPLICATION_FORM_PROMPT_VERSION,
+                                       build_application_form_prompt,
+)
 from app.prompts.application_inbox import (
                                        APPLICATION_INBOX_PROMPT_VERSION,
                                        build_application_email_match_prompt,
                                        build_application_inbox_prompt,
 )
-from app.prompts.browser_navigation import BROWSER_NAVIGATION_PROMPT_VERSION, build_browser_navigation_prompt
+from app.prompts.browser_navigation import (
+                                       BROWSER_NAVIGATION_PROMPT_VERSION,
+                                       build_browser_navigation_prompt,
+)
 from app.prompts.common import Prompt
 from app.prompts.company_insights import (
                                        COMPANY_INSIGHTS_PROMPT_VERSION,
@@ -26,17 +31,17 @@ from app.prompts.company_insights import (
 from app.prompts.contracts import (
                                        ApplicationAnswerResult,
                                        ApplicationEmailAnalysis,
-                                       ApplicationFormPrepResult,
                                        ApplicationEmailMatchResult,
+                                       ApplicationFormPrepResult,
                                        BrowserActionProposal,
                                        CompanyInsightSynthesis,
                                        CoverLetterResult,
+                                       DomainClassificationResult,
                                        EvidenceExtractionResult,
                                        FollowUpResult,
                                        InboxClassificationResult,
                                        InterviewPrepResult,
                                        JobDescriptionParserOutput,
-                                       DomainClassificationResult,
                                        JobDescriptionRecoveryResult,
                                        OptimizationReport,
                                        RankingResult,
@@ -45,6 +50,10 @@ from app.prompts.contracts import (
                                        TailoringResult,
 )
 from app.prompts.cover_letter import COVER_LETTER_PROMPT_VERSION, build_cover_letter_prompt
+from app.prompts.domain_classifier import (
+                                       DOMAIN_CLASSIFIER_PROMPT_VERSION,
+                                       build_domain_classifier_prompt,
+)
 from app.prompts.followup import FOLLOWUP_PROMPT_VERSION, build_followup_prompt
 from app.prompts.inbox import (
                                        INBOX_CATEGORIES,
@@ -59,7 +68,6 @@ from app.prompts.job_description_parser import (
                                        JOB_DESCRIPTION_PARSER_PROMPT_VERSION,
                                        build_job_description_parser_prompt,
 )
-from app.prompts.domain_classifier import DOMAIN_CLASSIFIER_PROMPT_VERSION, build_domain_classifier_prompt
 from app.prompts.job_description_recovery import (
                                        JOB_DESCRIPTION_RECOVERY_PROMPT_VERSION,
                                        build_job_description_recovery_prompt,
@@ -100,7 +108,6 @@ PROMPT_VERSIONS = {
     "inbox": INBOX_PROMPT_VERSION,
     "application_inbox": APPLICATION_INBOX_PROMPT_VERSION,
     "application_email_match": APPLICATION_INBOX_PROMPT_VERSION,
-    "agents": AGENT_PROMPT_VERSION,
     "ai_optimization": AI_OPTIMIZATION_PROMPT_VERSION,
     "company_insights": COMPANY_INSIGHTS_PROMPT_VERSION,
     "interview_insights": INTERVIEW_INSIGHTS_PROMPT_VERSION,
@@ -138,9 +145,9 @@ OUTPUT_CONTRACTS = {
 }
 # Worker prompt names reserved in app.services.ai_workers with no production prompt yet (nothing calls them).
 RESERVED_PROMPTS: tuple[str, ...] = ()
-# Conversation instructions (Claude Desktop over MCP, the ADK agents): not model calls the backend makes. Their saved
-# results are validated by the backend (app.services.tailoring_results, review_results, job_hunt_agent.tools).
-CONVERSATION_PROMPTS = ("agents", "mcp_tailoring", "mcp_review", "mcp_application", "mcp_followup", "mcp_outreach")
+# Conversation instructions (Claude Desktop over MCP): not model calls the backend makes. Their saved
+# results are validated by the backend (app.services.tailoring_results, review_results).
+CONVERSATION_PROMPTS = ("mcp_tailoring", "mcp_review", "mcp_application", "mcp_followup", "mcp_outreach")
 
 __all__ = [
                                        "CONVERSATION_PROMPTS",

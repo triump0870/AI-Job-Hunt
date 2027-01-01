@@ -286,7 +286,7 @@ KINDS: dict[str, WorkerKind] = {k.kind: k for k in (
                "and a retry tailors the job again.", TailorTask, None, "queued", "running",
                ("succeeded", "failed", "cancelled"), _tailor_max, "reviewer", scope=_reviewing, view_of="tailoring"),
     WorkerKind("indexing", "Indexing", "Embeds your verified evidence and saved answers for retrieval (the Embedder "
-               "model, through LiteLLM). It never generates text, and an entry you stop stays out of the index until "
+               "model). It never generates text, and an entry you stop stays out of the index until "
                "you retry it.", RagIndexEntry, "rag_index", "PENDING", "PROCESSING",
                ("ACTIVE", "FAILED", "DEACTIVATED"), lambda: get_settings().rag_index_max_attempts, "retrieval_index",
                scope=_index_scope, subject=_index_subjects, search=_index_search, requeue=_index_requeue,
@@ -706,11 +706,7 @@ def _mark_retried(db: Session, spec: WorkerKind, user_id: int, rows_: list[dict[
 # (LLMClient.route_for), what a running task actually called comes from its own LLM request rows. No model is called.
 
 def _route_label(route: str) -> str:
-    if route == "LITELLM":
-        return "LiteLLM"
-    from app.services.user_settings import KEY_LABELS
-
-    return KEY_LABELS.get(route.lower(), route.title())
+    return "OpenRouter" if route == "OPENROUTER" else route.title()
 
 
 def _via(plan: dict[str, Any]) -> str | None:
@@ -734,9 +730,6 @@ def _change(plan: dict[str, Any], last: Any | None, finished: bool = False) -> d
         if last.routing_cause == "FALLBACK":
             return {"kind": "FALLBACK", "from": last.failed_over_from, "to": last.model or last.requested_model,
                     "reason": "its model did not answer, so a backup did"}
-        if last.fallback_used:
-            return {"kind": "FALLBACK", "from": last.requested_model, "to": last.model,
-                    "reason": "LiteLLM fell back after an error"}
         if finished:
             return None
         if plan.get("model") and last.requested_model and last.requested_model != plan["model"] \
@@ -884,9 +877,8 @@ def _browser_use_configured() -> bool:
 def _used(last: Any, plan: dict[str, Any]) -> dict[str, Any]:
     """The model and route one of the task's own requests went to."""
     route = (last.provider or "").upper()
-    route = "LITELLM" if route in ("LITELLM", "") else route
     return {"model": last.model or last.requested_model, "route": route, "route_label": _route_label(route),
-            "via": _via(plan) if route == plan.get("route") else None, "source": "used",
+            "via": _via(plan) if route == plan["route"] else None, "source": "used",
             "backups": plan.get("backups") or []}
 
 

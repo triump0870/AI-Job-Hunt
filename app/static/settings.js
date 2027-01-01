@@ -16,7 +16,7 @@ const SETTINGS_SECTIONS = [
   // Recruiter outreach (outreach.js): LinkedIn limits, the invite note, countries and their visa wording.
   ['outreach', 'Outreach', 'LinkedIn limits, invite note and target countries', '10'],
 ];
-// AI models moved to AI Orchestration → Models (ai_models.js); its direct-provider form ('ai') is still saved here.
+// AI models moved to AI Orchestration → Models (ai_models.js); its Model defaults form ('ai') is still saved here.
 const SETTINGS_FORMS = ['profile', 'preferences', 'resumes', 'resume-data', 'account', 'keys', 'domain'];
 // Everything that paces and steers the background work is edited in Running workers → Settings (app/static/workers.js)
 // and saved with one PATCH /api/settings: processing limits, the ranking cadence, rate-limit backoff, approvals, who
@@ -26,7 +26,7 @@ const WORKER_SETTING_FIELDS = ['ranking_concurrency', 'tailoring_concurrency', '
 // Your weekly target and follow-up wait are personal pacing, not a worker setting: they live with Job preferences.
 const RHYTHM_FIELDS = ['weekly_target', 'followup_days'];
 const DOMAIN_FIELDS = ['enabled', 'learn_from_feedback', 'exclude_terms', 'skill_excludes', 'include_terms'];
-const API_KEYS = [['openrouter', 'OpenRouter', 'AI model marketplace'], ['openai', 'OpenAI', 'GPT models'], ['anthropic', 'Anthropic', 'Claude models'], ['gemini', 'Gemini', 'Gemini models (Google AI Studio key)'], ['apify', 'Apify', 'Job discovery']];
+const API_KEYS = [['openrouter', 'OpenRouter', 'AI models for every worker'], ['apify', 'Apify', 'Job discovery']];
 const CHIP_FIELDS = [
   ['target_roles', 'Target roles', 'Choose up to 5 roles', 'Add a role…', '', 'top'],
   ['preferred_locations', 'Target locations', 'Cities, regions or Remote', 'Add a location…', '', 'top'],
@@ -92,7 +92,7 @@ function settingsBaseline(form) {
   if (form === 'profile') return Object.fromEntries(PROFILE_FIELDS.map(k => [k, p[k] ?? '']));
   if (form === 'resumes') return { master_resume: p.master_resume || '' };
   if (form === 'preferences') return { weekly_target: D.prefs?.weekly_target, followup_days: D.prefs?.followup_days, ...Object.fromEntries(PREFERENCE_TOP.map(k => [k, p[k] ?? (k === 'target_roles' || k === 'preferred_locations' ? [] : '')])), ...Object.fromEntries(PREFERENCE_NESTED.map(k => [k, sp[k] ?? (k.startsWith('open_') ? false : ['total_experience', 'notice_period'].includes(k) ? '' : [])])) };
-  if (form === 'ai') return { llm_provider: ai.llm_provider || '', model: ai.model || '', require_free: ai.require_free == null ? '' : String(ai.require_free), ...Object.fromEntries(['rank', 'tailor', 'review', 'followup'].map(k => [`stage_${k}`, ai.stage_models?.[k] || ''])) };
+  if (form === 'ai') return { llm_provider: ai.llm_provider || '', model: ai.model || '', require_free: ai.require_free == null ? '' : String(ai.require_free) };
   if (form === 'workers') {
     return { application_mode: st.application_mode, min_review_score: st.min_review_score, execution_mode: st.execution_mode || 'backend', ranking_concurrency: st.ranking_concurrency ?? st.processing_maximums?.ranking_concurrency, tailoring_concurrency: st.tailoring_concurrency ?? st.processing_maximums?.tailoring_concurrency,
       ...tailorLengthBaseline(st.tailoring_length),
@@ -125,14 +125,7 @@ function settingsPayload(form) {
     const search_preferences = Object.fromEntries(Object.entries(changes).filter(([k]) => PREFERENCE_NESTED.includes(k)));
     return { ...Object.fromEntries(Object.entries(changes).filter(([k]) => PREFERENCE_TOP.includes(k))), ...(Object.keys(search_preferences).length ? { search_preferences } : {}) };
   }
-  if (form === 'ai') {
-    const body = {}, stages = {};
-    for (const [k, v] of Object.entries(changes)) {
-      if (k.startsWith('stage_')) stages[k.slice(6)] = v.trim();
-      else body[k] = k === 'require_free' ? (v === '' ? null : v === 'true') : v.trim();
-    }
-    return { ...body, ...(Object.keys(stages).length ? { stage_models: stages } : {}) };
-  }
+  if (form === 'ai') return Object.fromEntries(Object.entries(changes).map(([k, v]) => [k, k === 'require_free' ? (v === '' ? null : v === 'true') : v.trim()]));
   return changes;
 }
 function profileCompleteness() {
@@ -235,14 +228,9 @@ function renderKeySettings() {
 }
 function renderAISettings() {
   const ai = D.settings.ai, base = settingsBaseline('ai'), provider = fv('ai', 'llm_provider', base.llm_provider) || ai.env.llm_provider;
-  const defaultModel = String(fv('ai', 'model', base.model)).trim() || ai.env.models[provider] || '';
-  const stages = ['rank', 'tailor', 'review', 'followup'].map(k => {
-    const fallback = provider === 'mock' ? 'Mock (no API calls)' : (provider === 'openrouter' && !String(fv('ai', 'model', base.model)).trim() && ai.env.stage_models[k]) || defaultModel;
-    return settingsField('ai', `stage_${k}`, { rank: 'Ranking', tailor: 'Tailoring', review: 'Review', followup: 'Follow-up' }[k], `placeholder="${attr(fallback)}" ${provider === 'mock' ? 'disabled' : ''}`, `Default: ${esc(fallback || 'Not set')}`);
-  }).join('');
-  return settingsGroup('Model defaults', provider === 'openrouter' ? 'For workers with no model of their own.' : 'Leave an override blank to use the server default.', `<div class="settings-grid"><label class="field" for="ai-llm_provider">Provider${selectF('ai', 'llm_provider', base.llm_provider, [['', `Server default (${ai.env.llm_provider})`], ['openrouter', 'OpenRouter'], ['openai', 'OpenAI'], ['anthropic', 'Anthropic'], ['gemini', 'Gemini'], ['mock', 'Mock / testing']], 'data-live="1"')}</label>${settingsField('ai', 'model', 'Default model', `placeholder="${attr(ai.env.models[provider] || '')}" data-live="1"`)}</div><p class="settings-help">${provider === 'mock' ? 'Mock mode makes no provider calls.' : `${esc(provider)}: ${D.settings.configured[provider] ? 'API key saved' : 'API key needed'}.`} <a href="#settings/api-keys">Manage API keys</a></p>`) +
-    (provider === 'openrouter' ? '' : settingsDetails('ai-stages', 'Advanced · models per stage', `<div class="settings-grid">${stages}</div>`)) +  // OpenRouter: a model per worker, in Workers
-    settingsGroup('Cost control', 'The free-only guard applies to OpenRouter.', `<label class="field" for="ai-require_free">Free-only guard${selectF('ai', 'require_free', base.require_free, [['', `Server default (${ai.env.require_free ? 'on' : 'off'})`], ['true', 'On — free models only'], ['false', 'Off — allow paid models']])}</label>`) + settingsFooter('ai');
+  // Mock answers without an AI call, for tests and demos: offered only where it is already in use, so it can be left.
+  const mock = [base.llm_provider, ai.env.llm_provider].includes('mock') ? `<label class="field" for="ai-llm_provider">Provider${selectF('ai', 'llm_provider', base.llm_provider, [['', `Server default (${ai.env.llm_provider})`], ['openrouter', 'OpenRouter'], ['mock', 'Mock / testing']], 'data-live="1"')}</label>` : '';
+  return settingsGroup('Model defaults', 'For workers with no model of their own.', `<div class="settings-grid">${mock}${settingsField('ai', 'model', 'Default model', `placeholder="${attr(ai.env.model || '')}"`)}<label class="field" for="ai-require_free">Free-only guard${selectF('ai', 'require_free', base.require_free, [['', `Server default (${ai.env.require_free ? 'on' : 'off'})`], ['true', 'On — free models only'], ['false', 'Off — allow paid models']])}</label></div><p class="settings-help">${provider === 'mock' ? 'Mock mode makes no AI calls.' : `OpenRouter: ${D.settings.configured.openrouter ? 'API key saved' : 'API key needed'}.`} <a href="#settings/api-keys">Manage API keys</a></p>`) + settingsFooter('ai');
 }
 // The first few waits, worked out from what is in the form rather than from what was last saved, so the
 // example moves as you type.
@@ -514,11 +502,7 @@ async function settingsSave(form) {
       // Saved text is a new resume version. It is used only once you make it active: the selection never moves by itself.
       if (created) { saved = active ? `Saved as resume v${version} and set as active` : `Saved as resume v${version}. It is not used until you make it active`; RD.viewId = created; }
     }
-    if (form === 'ai') {
-      const provider = 'llm_provider' in settingsChanges(form);
-      D.settings = await api('/api/settings', { method: 'PATCH', body: settingsPayload(form) });
-      if (provider && typeof aimRouteChanged === 'function') aimRouteChanged();  // another provider, another setup
-    }
+    if (form === 'ai') D.settings = await api('/api/settings', { method: 'PATCH', body: settingsPayload(form) });
     if (form === 'keys') {
       const value = String(S.forms.keys?.[editingKey] || '').trim();
       if (!value) throw new Error('Enter a key before saving.');
@@ -532,7 +516,7 @@ async function settingsSave(form) {
     if (form === 'preferences') authorizationDraft = null;
     if (form === 'resumes') D.resumeData = undefined;
     if (['profile', 'preferences', 'ai'].includes(form)) await refreshSettingsSummary(form);
-    if (form === 'ai' && typeof aimLoad === 'function') await aimLoad();  // the Route card shows the direct model
+    if (form === 'ai' && typeof aimLoad === 'function') await aimLoad();  // workers with no model of their own show the default
   }, () => form === 'account' ? 'Password updated. Other sessions are signed out.' : saved);
 }
 async function saveWorkflowSettings(form = 'workers') {

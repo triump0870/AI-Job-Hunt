@@ -121,7 +121,7 @@ def test_only_the_tracing_boundary_builds_a_langsmith_exporter():
 
 # Phase 7: the other Python trees that run beside the app. A script, the ADK agent or a sidecar that built its own
 # tracer would export outside the policy as surely as one under app/.
-OTHER_TREES = ("job_hunt_agent", "scripts", "sidecars")
+OTHER_TREES = ("scripts", "sidecars")
 
 
 def test_no_langsmith_exporter_outside_the_app_either():

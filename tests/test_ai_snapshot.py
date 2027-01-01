@@ -1,13 +1,13 @@
-"""Snapshots written before schema 2 (with the LiteLLM auto router and managed deployments), read and migrated."""
+"""Snapshots from older releases: what migration 0074 made of schema 1, and what reading any snapshot leaves out."""
 import copy
+import importlib
 
 import pytest
 
-from app.db import SessionLocal
-from app.models import AIConfigVersion
-from app.services import ai_model_config as config
-from app.services import ai_snapshot, model_resolution
+from app.services import ai_snapshot
 from app.services.model_resolution import resolve_model
+
+upgrade = importlib.import_module("app.migrations.versions.0074_remove_litellm_administration").upgrade_snapshot
 
 
 def worker(**fields):
@@ -32,7 +32,7 @@ def old(workers, *, on=True, fast="fast", **routing):
 
 
 def model_of(snapshot, name="W"):
-    return resolve_model(ai_snapshot.upgrade(snapshot), name)[0]
+    return resolve_model(upgrade(snapshot), name)[0]
 
 
 @pytest.mark.parametrize(("snapshot", "expected"), [
@@ -55,7 +55,7 @@ def test_the_upgrade_drops_the_router_everywhere_and_keeps_the_rest():
     before = old({"W": worker(mode="AUTO_ROUTER", fallback_model="fast", secondary_models=["auto", "big"],
                               escalation={"model": "auto", "conditions": ["SCHEMA_INVALID"]})})
     untouched = copy.deepcopy(before)
-    after = ai_snapshot.upgrade(before)
+    after = upgrade(before)
     assert before == untouched  # versions are immutable
     w = after["workers"]["W"]
     assert (w["fallback_model"], w["secondary_models"]) == ("big", [])  # "fast" is its own model now, "auto" is gone
@@ -63,7 +63,7 @@ def test_the_upgrade_drops_the_router_everywhere_and_keeps_the_rest():
     assert after["models"]["fast"] == {"enabled": True, "model_type": "CUSTOM", "fallback_models": ["mid"]}
     assert after["models"]["Mine"]["model_type"] == "CUSTOM"
     assert after["routing"] == {"send_metadata": False}  # a choice about what is sent is kept
-    assert after["schema"] == 2 and ai_snapshot.upgrade(after) is after and ai_snapshot.upgrade(None) == {}
+    assert after["schema"] == 2 and upgrade(after) is after and upgrade(None) == {}
 
 
 LOW = {"model": None, "tier": "AUTO", "conditions": ["SCHEMA_INVALID"]}
@@ -76,45 +76,19 @@ LOW = {"model": None, "tier": "AUTO", "conditions": ["SCHEMA_INVALID"]}
     ({"mode": "FIXED", "primary_model": "big"}, {"tier_models": {}}, None),  # AUTO names nothing: nowhere to go
 ])
 def test_an_escalation_through_a_tier_that_named_the_router(config, routing, expected):
-    after = ai_snapshot.upgrade(old({"W": worker(**config, escalation=LOW)}, **routing))
+    after = upgrade(old({"W": worker(**config, escalation=LOW)}, **routing))
     assert after["workers"]["W"]["escalation"] == expected
 
 
 def test_a_worker_the_router_never_touched_is_left_exactly_as_it_was():
     # Its tier happens to name the router's stand-in, but not because of the router.
     config = worker(tier="PRIMARY_REASONING", fallback_model="big", escalation={"model": "big", "tier": None})
-    assert ai_snapshot.upgrade(old({"W": config}))["workers"]["W"] == config
+    assert upgrade(old({"W": config}))["workers"]["W"] == config
 
 
 def test_an_empty_auto_tier_goes_and_one_in_use_stays():
-    assert "AUTO" not in ai_snapshot.upgrade(old({"W": worker()}, on=False))["tiers"]
-    assert "AUTO" in ai_snapshot.upgrade(old({"W": worker(tier="AUTO")}, on=False))["tiers"]
-
-
-def test_rolling_back_to_a_version_that_used_the_auto_router(account):
-    account.call("POST", "/models/sync")
-    account.apply()
-    with SessionLocal() as db:
-        active = config.active_version(db, account.user_id)
-        snapshot = copy.deepcopy(active.configuration_snapshot)
-        snapshot["schema"] = 1
-        snapshot["workers"]["INBOX_CLASSIFIER"]["mode"] = "AUTO_ROUTER"
-        snapshot["routing"] = {"auto_router_enabled": True, "auto_router_model_name": "jobhunt-auto",
-                               "classifier": "HEURISTIC", "tier_models": {"MEDIUM": "tier-2-reasoning"}}
-        row = AIConfigVersion(user_id=account.user_id, version_number=active.version_number + 1, source="USER",
-                              configuration_snapshot=snapshot, changed_by="me", change_summary="old", changes=[],
-                              created_at=config.utcnow())
-        db.add(row)
-        db.commit()
-        version_id, number = row.id, row.version_number
-    model_resolution.invalidate()
-    assert model_resolution.get(account.user_id, "INBOX_CLASSIFIER").model == "tier-1-fast"  # read in today's shape
-    account.worker("RANKER", temperature=0.2)
-    account.apply()
-    out = account.call("POST", f"/versions/{version_id}/restore", json={"base_version": number + 1})
-    assert out["status"] == "APPLIED" and out["version"] == number + 2
-    assert account.get("")["draft"]["workers"]["INBOX_CLASSIFIER"]["mode"] == "TIER"
-    assert account.get(f"/versions/{version_id}")["snapshot"]["workers"]["INBOX_CLASSIFIER"]["mode"] == "AUTO_ROUTER"
+    assert "AUTO" not in upgrade(old({"W": worker()}, on=False))["tiers"]
+    assert "AUTO" in upgrade(old({"W": worker(tier="AUTO")}, on=False))["tiers"]
 
 
 def test_retired_workers_and_conditions_are_dropped_from_any_snapshot():

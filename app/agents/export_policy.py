@@ -29,7 +29,7 @@ METADATA_FIELDS = ("graph", "graph_version", "langgraph_node", "langgraph_step",
                    "prompt_name", "prompt_version")
 # What the LLM adapter reports about a call (app.agents.llm, ChatResult.llm_output["jobhunt"]).
 LLM_FIELDS = ("worker_type", "prompt_name", "prompt_version", "provider", "model", "configured", "requested_model",
-              "model_group", "routing_tier", "mode", "fallback_used", "escalated", "escalation_reason",
+              "mode", "fallback_used", "escalated", "escalation_reason",
               "config_version", "routing_cause", "latency_ms", "input_tokens", "output_tokens")
 RUN_FIELDS = ("id", "trace_id", "dotted_order", "parent_run_id", "name", "run_type", "start_time", "end_time",
               "inputs", "outputs", "error", "extra", "tags", "events", "session_name", "session_id", "status")

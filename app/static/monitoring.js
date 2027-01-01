@@ -29,7 +29,7 @@ const MON_EXT_ERRORS = { TIMEOUT: 'Timeouts', RATE_LIMIT: 'Rate limits (429)', C
 
 // How a request's output contract was enforced, and why an answer failed it (app.prompts.contracts).
 const MON_SCHEMA_ENFORCEMENT = {
-  native_schema: 'JSON Schema enforced by the provider', json_mode: 'JSON mode; contract checked by Job Hunt OS',
+  json_mode: 'JSON mode; contract checked by Job Hunt OS',
   prompt_only: 'contract in the prompt; checked by Job Hunt OS', none: 'no contract',
 };
 function monSchemaReason(reason) {
@@ -110,7 +110,7 @@ const monStage = s => MON_STAGES[s] || s;
    Six dimensions, never one score. Every number is an aggregate of raw request rows (/api/monitoring/performance);
    a dash means the provider did not report it, not zero. */
 const MON_PERF_BY = [['model', 'Model'], ['provider', 'Provider'], ['worker', 'Worker'], ['stage', 'Stage'], ['prompt_version', 'Prompt version'],
-  ['config_version', 'Config version'], ['routing_tier', 'Routing tier'], ['day', 'Day'], ['hour', 'Hour']];
+  ['config_version', 'Config version'], ['day', 'Day'], ['hour', 'Hour']];
 const monRate = v => v == null ? '—' : v < 10 ? v.toFixed(1) : String(Math.round(v));
 const monPerMin = v => v == null ? '—' : v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2);
 const monCost = v => v == null ? 'unknown' : monUSD(v);
@@ -125,7 +125,7 @@ const MON_PERF_DIMS = {
     ['Off config', g => g.reliability.model_mismatch_samples ? `${monPct(g.reliability.model_mismatch_rate)} of ${g.reliability.model_mismatch_samples}` : '—'],
     ['Escalation', g => monPct(g.reliability.escalation_rate)], ['Schema pass', g => monPct(g.reliability.schema_pass_rate)]]],
   latency: ['Latency', [['Requests', g => g.requests.toLocaleString()], ['p50', g => monMs(g.latency.p50_ms)], ['p75', g => monMs(g.latency.p75_ms)], ['p95', g => monMs(g.latency.p95_ms)],
-    ['p99', g => monMs(g.latency.p99_ms)], ['TTFT p50', g => monMs(g.latency.ttft_p50_ms)], ['Generation', g => monMs(g.latency.generation_avg_ms)],
+    ['p99', g => monMs(g.latency.p99_ms)], ['TTFT p50', g => monMs(g.latency.ttft_p50_ms)],
     ['Queue wait p95', g => monMs(g.latency.queue_wait_p95_ms)],
     ['Retrieval p50 / p95', g => g.latency.retrieval_samples ? `${monMs(g.latency.retrieval_p50_ms)} / ${monMs(g.latency.retrieval_p95_ms)}` : '—'], ['Tok/s', g => monRate(g.latency.tokens_per_sec)], ['ms / out token', g => g.latency.ms_per_output_token ?? '—']]],
   throughput: ['Throughput', [['Requests', g => g.requests.toLocaleString()], ['Req/min', g => monPerMin(g.throughput.requests_per_min)], ['Req/hour', g => monPerMin(g.throughput.requests_per_hour)],
@@ -346,17 +346,15 @@ function renderMonLlm() {
     ${renderMonRequests()}`;
 }
 
-// Model routing through the LiteLLM gateway: which worker used which model, the auto router's tiers, quality
-// escalation and infrastructure fallback — kept apart, because they answer different questions.
+// Model routing: which worker used which model, quality escalation and backups that answered — kept apart, because they answer different questions.
 function renderMonRouting(r) {
   if (!r || !r.requests) return '';
   const workers = r.workers.map(x => ({ ...x, _label: monWorker(x.worker_type) }));
-  const tiers = r.auto_router.requests ? `<div class="xs muted mt8">Auto Router tiers (${r.auto_router.requests} requests): ${r.auto_router.tiers.map(t => `${esc(t.tier)} ${monPct(t.share, 0)}`).join(' · ')}</div>` : '';
   const escalations = r.escalations.length ? `<div class="xs muted mt8">Escalations: ${r.escalations.map(e => `${esc(monWorker(e.worker_type))} ${e.requests}× (${esc(e.reason)})`).join(' · ')}</div>` : '';
   const notes = [r.slowest_model && `Slowest model (p95): ${r.slowest_model}`, r.most_schema_failures && `Most schema failures: ${r.most_schema_failures}`].filter(Boolean);
   return `<div class="mon-grid">${monCard('routing', 'Model routing', 'Inference time by worker (wall-clock latency) · escalation and fallback are counted separately',
     monBars(workers, x => x.inference_ms, x => monPct(x.inference_share, 0), x => `${monWorker(x.worker_type)} · ${x.requests} requests · models ${x.models.map(m => m[0]).join(', ') || '—'} · escalated ${monPct(x.escalation_rate)} · fallback ${monPct(x.fallback_rate)} · p95 ${monMs(x.p95_latency_ms)}`, { labelWidth: 150, valueWidth: 52 })
-      + tiers + escalations + (notes.length ? `<div class="xs muted mt8">${esc(notes.join(' · '))}</div>` : ''),
+      + escalations + (notes.length ? `<div class="xs muted mt8">${esc(notes.join(' · '))}</div>` : ''),
     monTable(['Worker', 'Requests', 'Configured', 'Actual model', 'Off config', 'Escalated', 'Fallback', 'Failover', 'Schema failures', 'p50 / p95 / p99', 'Inference share'], workers.map(x => [monWorker(x.worker_type), x.requests, x.configured.map(m => m[0]).join(', ') || '—', x.models.map(m => m[0]).join(', ') || '—', x.model_mismatch_samples ? monPct(x.model_mismatch_rate) : '—', monPct(x.escalation_rate), monPct(x.fallback_rate), monPct(x.failover_rate), monPct(x.schema_failure_rate), `${monMs(x.p50_latency_ms)} / ${monMs(x.p95_latency_ms)} / ${monMs(x.p99_latency_ms)}`, monPct(x.inference_share)])))}
     ${monCard('routing-models', 'Models behind the workers', 'Per model: schema failures, latency and share of inference time',
       monBars(r.models.map(x => ({ ...x, _label: x.model })), x => x.inference_ms, x => monPct(x.inference_share, 0), x => `${x.model} · ${x.requests} requests · schema failures ${monPct(x.schema_failure_rate)} · p95 ${monMs(x.p95_latency_ms)}`, { labelWidth: 170, valueWidth: 52 }),
@@ -728,10 +726,9 @@ function renderMonRequestModal() {
         ${row('Cached tokens', x.cache_read_tokens == null ? '—' : `${monTokens(x.cache_read_tokens)} read${x.cache_write_tokens ? ` · ${monTokens(x.cache_write_tokens)} written` : ''}`)}
         ${row('Latency', monMs(x.latency_ms))}${row('Estimated cost', `${monUSD(x.estimated_cost)} <span class="faint">(${esc(x.cost_source.replace(/_/g, ' '))}${x.pricing_effective_from ? `, prices from ${esc(x.pricing_effective_from)}` : ''})</span>`)}
         ${x.worker_type ? `${row('Worker', esc(monWorker(x.worker_type)))}${row('Configured', `${esc(x.configured_model || '—')} <span class="faint">(${esc((x.model_mode || '').replace('_', ' ').toLowerCase() || 'mode unknown')}${x.config_version ? `, config v${x.config_version}` : ''})</span>`)}
-        ${row('Requested model', esc(x.requested_model || '—'))}${row('Model group that answered', esc(x.model_group || '—'))}
-        ${row('Routing tier', esc(x.routing_tier || '—') + (x.routing_cause ? ` <span class="faint">(${esc(x.routing_cause)})</span>` : ''))}${row('Fallback', x.routing_cause === 'FALLBACK' ? `backup for ${esc(x.failed_over_from || 'the primary model')}` : x.fallback_used == null ? 'not reported' : x.fallback_used ? 'LiteLLM used the fallback model' : 'no')}
+        ${row('Requested model', esc(x.requested_model || '—'))}${row('Fallback', x.routing_cause === 'FALLBACK' ? `backup for ${esc(x.failed_over_from || 'the primary model')}` : x.routing_cause === 'FAILOVER' ? `stood in for ${esc(x.failed_over_from || 'a resting model')}` : 'no')}
         ${row('Escalation', x.escalated ? `escalated (${esc(x.escalation_reason || '')})` : 'no')}${row('Confidence', x.confidence == null ? '—' : String(x.confidence))}
-        ${row('LiteLLM call id', `<span class="mono">${esc(x.litellm_call_id || '—')}</span>`)}${row('External API request', `<span class="mono">${esc(x.external_request_id || '—')}</span>`)}
+        ${row('OpenRouter generation id', `<span class="mono">${esc(x.generation_id || '—')}</span>`)}${row('External API request', `<span class="mono">${esc(x.external_request_id || '—')}</span>`)}
         ${row('Trace', `<span class="mono">${esc(x.trace_id || '—')}</span>`)}` : ''}
         ${row('Retry count', x.retry_count)}${row('Structured output', x.structured_output_valid == null ? 'not checked' : x.structured_output_valid ? 'valid' : `invalid${x.validation_failure_reason ? ` (${esc(monSchemaReason(x.validation_failure_reason))})` : ''}${x.structured_output_retry_count ? ` · ${x.structured_output_retry_count} earlier failure${x.structured_output_retry_count === 1 ? '' : 's'}` : ''}`)}
         ${row('Schema enforcement', esc(MON_SCHEMA_ENFORCEMENT[x.schema_enforcement] || x.schema_enforcement || 'not recorded'))}${row('Context builder', esc(x.context_builder_version || '—'))}

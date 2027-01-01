@@ -17,7 +17,7 @@ from app.services.llm.providers.base import ChatRequest, ChatResponse, EmbedRequ
 class Mock:
     name = "mock"
 
-    def enforcement(self, has_contract: bool) -> str:
+    def enforcement(self, params: dict[str, Any], has_contract: bool) -> str:
         return "prompt_only" if has_contract else "none"
 
     def check(self, request: ChatRequest) -> None:

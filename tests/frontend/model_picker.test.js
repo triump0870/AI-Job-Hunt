@@ -9,9 +9,9 @@ const opt = (value, label, data = {}) => `<option value="${value}"${Object.entri
 const html = (selected = '') => `<label for="m"><span>Backup 1</span></label><select class="select" id="m" data-form="aiw" data-field="backup_0" data-picker>
   ${opt('', 'None')}
   <optgroup label="Models">
-    ${opt('groq-b4', 'Groq B4 · Cloud', { name: 'Groq B4', sub: 'groq/openai/gpt-oss-120b', host: 'cloud', meta: '128K ctx' })}
-    ${opt('gpt-oss:20b', 'gpt-oss:20b · Local', { name: 'gpt-oss:20b', host: 'local', meta: '24K ctx' })}
-    ${opt('gemma4:31b-cloud', 'gemma4:31b-cloud · Cloud', { name: 'gemma4:31b-cloud', host: 'cloud' })}
+    ${opt('gpt-big', 'GPT Big', { name: 'GPT Big', sub: 'openai/gpt-oss-120b', meta: '128K ctx' })}
+    ${opt('gpt-oss:20b', 'gpt-oss:20b', { name: 'gpt-oss:20b', meta: '24K ctx' })}
+    ${opt('gemma4:31b-cloud', 'gemma4:31b-cloud', { name: 'gemma4:31b-cloud' })}
   </optgroup></select>`.replace(`value="${selected}"`, `value="${selected}" selected`);
 const select = () => document.getElementById('m');
 const trigger = () => document.querySelector('.mp-trigger');
@@ -27,25 +27,24 @@ beforeAll(() => {
 });
 beforeEach(async () => {
   mp.mpClose(false);
-  document.body.innerHTML = `<div id="view">${html('groq-b4')}</div>`;
+  document.body.innerHTML = `<div id="view">${html('gpt-big')}</div>`;
   await flush();
 });
 
 describe('model picker', () => {
-  it('hides the native select behind a trigger that shows the chosen model and where it runs', () => {
+  it('hides the native select behind a trigger that shows the chosen model', () => {
     expect(select().classList.contains('mp-native')).toBe(true);
     expect(trigger().getAttribute('aria-label')).toBe('Backup 1');
-    expect(trigger().querySelector('.mp-name').textContent).toBe('Groq B4');
-    expect(trigger().querySelector('.aim-host.cloud').textContent).toBe('Cloud');
+    expect(trigger().querySelector('.mp-name').textContent).toBe('GPT Big');
   });
 
   it('opens a grouped list with the current choice checked, the alias target and context', () => {
     trigger().click();
     expect(pop().querySelector('.mp-group').textContent).toBe('Models');
-    expect(names()).toEqual(['Groq B4', 'gpt-oss:20b', 'gemma4:31b-cloud']);
+    expect(names()).toEqual(['GPT Big', 'gpt-oss:20b', 'gemma4:31b-cloud']);
     const sel = pop().querySelector('.mp-opt.sel');
     expect(sel.getAttribute('aria-selected')).toBe('true');
-    expect(sel.querySelector('.mp-sub').textContent).toBe('groq/openai/gpt-oss-120b');
+    expect(sel.querySelector('.mp-sub').textContent).toBe('openai/gpt-oss-120b');
     expect(sel.querySelector('.mp-meta').textContent).toBe('128K ctx');
     expect(pop().querySelector('.mp-count').textContent).toBe('3 options');
   });
@@ -53,20 +52,11 @@ describe('model picker', () => {
   it('searches every word across name, provider model and host, and highlights the hits', () => {
     trigger().click();
     type('oss 120');
-    expect(names()).toEqual(['Groq B4']);
+    expect(names()).toEqual(['GPT Big']);
     expect(pop().querySelector('.mp-sub mark').textContent).toBe('oss');
     expect(pop().querySelector('.mp-count').textContent).toBe('1 of 3');
-    type('local');
-    expect(names()).toEqual(['gpt-oss:20b']);
     type('nothing-like-this');
     expect(pop().querySelector('.mp-empty').textContent).toContain('No match');
-  });
-
-  it('filters by where the model runs', () => {
-    trigger().click();
-    pop().querySelector('.mp-chip[data-host="local"]').click();
-    expect(names()).toEqual(['gpt-oss:20b']);
-    expect(pop().querySelector('.mp-opt.blank')).toBeNull();
   });
 
   it('chooses with the keyboard and fires the input and change events existing handlers listen for', () => {
@@ -116,7 +106,7 @@ describe('model picker', () => {
 
   it('keeps working when the page re-renders the select while the list is open', async () => {
     trigger().click();
-    document.getElementById('view').innerHTML = html('groq-b4');
+    document.getElementById('view').innerHTML = html('gpt-big');
     await flush();
     expect(pop()).not.toBeNull();
     expect(trigger().getAttribute('aria-expanded')).toBe('true');

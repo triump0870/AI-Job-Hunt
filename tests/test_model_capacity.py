@@ -8,7 +8,7 @@ from app.models import LLMRequestLog
 from app.services import model_capacity, model_health, rate_limits
 from tests.conftest import ensure_test_user
 
-TPM = ("LLMRateLimitError: GroqException - {\"error\":{\"message\":\"Request too large for model `openai/gpt-oss-120b` in "
+TPM = ("LLMRateLimitError: Provider returned error — {\"error\":{\"message\":\"Request too large for model `openai/gpt-oss-120b` in "
        "organization `org_x` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Requested {n}, please "
        "reduce your message size and try again.\"}}")
 OTPM = ("Request too large for model `qwen/qwen3.8-27b` in organization `org_x` service tier `on_demand` on output "
@@ -16,13 +16,13 @@ OTPM = ("Request too large for model `qwen/qwen3.8-27b` in organization `org_x` 
 
 
 def snapshot(**ranker):
-    return {"models": {"Groq": {"enabled": True, "model_type": "CUSTOM", "context_window": 131072},
+    return {"models": {"current": {"enabled": True, "model_type": "CUSTOM", "context_window": 131072},
                        "roomy": {"enabled": True, "model_type": "CUSTOM", "context_window": 262144},
                        "tiny": {"enabled": True, "model_type": "CUSTOM", "context_window": 2048},
                        "vectors": {"enabled": True, "model_type": "EMBEDDING", "context_window": 8192},
                        "off": {"enabled": False, "model_type": "CUSTOM", "context_window": 262144}},
-            "tiers": {}, "routing": {},
-            "workers": {"RANKER": {"mode": "FIXED", "primary_model": "Groq", "enabled": True, **ranker}}}
+            "tiers": {},
+            "workers": {"RANKER": {"mode": "FIXED", "primary_model": "current", "enabled": True, **ranker}}}
 
 
 @pytest.fixture
@@ -34,12 +34,10 @@ def owner():
         db.commit()
 
 
-def log(owner, *, status="FAILED", message=None, model="Groq", tokens_in=None, tokens_out=None, estimate=None,
-        group=None, fallback_used=None):
+def log(owner, *, status="FAILED", message=None, model="current", tokens_in=None, tokens_out=None, estimate=None):
     with SessionLocal() as db:
-        db.add(LLMRequestLog(request_id=f"capacity-test-{uuid.uuid4()}", user_id=owner, provider="litellm",
+        db.add(LLMRequestLog(request_id=f"capacity-test-{uuid.uuid4()}", user_id=owner, provider="openrouter",
                              stage="OTHER", requested_model=model, model=model, worker_type="RANKER", status=status,
-                             model_group=group, fallback_used=fallback_used,
                              error_type="RATE_LIMIT" if status == "FAILED" else None, error_message=message,
                              input_tokens=tokens_in, output_tokens=tokens_out, estimated_context_tokens=estimate,
                              latency_ms=100, created_at=model_health.utcnow()))
@@ -63,13 +61,13 @@ def test_an_answer_cap_is_offered_only_when_the_workers_answers_fit_under_it(own
         log(owner, message=OTPM.replace("{n}", "4096"), estimate=3000)
         log(owner, status="SUCCEEDED", model="roomy", tokens_in=3000, tokens_out=600)
     [group] = report(owner)
-    assert group["worker_type"] == "RANKER" and group["model"] == "Groq" and group["count"] == 3
+    assert group["worker_type"] == "RANKER" and group["model"] == "current" and group["count"] == 3
     assert group["output_cap"] == {"value": 1000, "typical_output": 600, "known_safe": True, "applied": False,
                                    "current": None}
     assert report(owner, max_output_tokens=900)[0]["output_cap"]["applied"]  # the fix is in place
     names = [m["name"] for m in group["models"]]
     assert names[0] == "roomy" and group["models"][0]["proven"]  # it already answered requests this size
-    assert "tiny" not in names and "vectors" not in names and "off" not in names and "Groq" not in names
+    assert "tiny" not in names and "vectors" not in names and "off" not in names and "current" not in names
 
 
 def test_no_cap_when_it_would_cut_answers_short_or_the_prompt_alone_is_over(owner):
@@ -97,17 +95,6 @@ def test_only_models_with_evidence_of_room_are_offered(owner):
     with SessionLocal() as db:
         [group] = model_capacity.report(db, owner, {**snapshot(), "models": roomy_unknown})
     assert {"name": "mystery", "context_window": None, "proven": True, "in_chain": False} in group["models"]
-
-
-def test_a_fallback_answer_is_credited_to_the_model_that_answered(owner):
-    log(owner, message=OTPM.replace("{n}", "4096"), estimate=3000)
-    # Asked roomy, LiteLLM fell back to tiny's group, which answered: tiny is proven, roomy is not.
-    log(owner, status="SUCCEEDED", model="roomy", group="tiny", fallback_used=True, tokens_in=3500, tokens_out=500)
-    [group] = report(owner)
-    proven = {m["name"]: m["proven"] for m in group["models"]}
-    assert proven == {"tiny": True, "roomy": False}
-    log(owner, status="SUCCEEDED", model="roomy", fallback_used=True, tokens_in=3500, tokens_out=500)  # no group
-    assert {m["name"]: m["proven"] for m in report(owner)[0]["models"]}["roomy"] is False
 
 
 def test_a_refusing_backup_is_reported_in_its_role(owner):

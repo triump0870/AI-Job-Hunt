@@ -180,7 +180,7 @@ def test_ranking_trimming_is_deterministic(ranked):
 def test_an_impossible_budget_keeps_what_a_decision_rests_on(ranked):
     user_id, job_id = ranked
     context, prompt = build_and_render(user_id, job_id, "ranking", 300)
-    assert prompt_budget.prompt_tokens(prompt) > 300  # sent as small as it gets; the gateway's window still guards
+    assert prompt_budget.prompt_tokens(prompt) > 300  # sent as small as it gets; the context check still guards
     assert [r["id"] for r in context.job_context["required"]] == [r[0] for r in REQUIRED]
     assert context.job_context["preferred"] == [] and context.relevant_evidence == []
     assert len(context.job_context["responsibilities"]) == cb.TRIM_KEEP_RESPONSIBILITIES
@@ -332,16 +332,14 @@ def test_advisor_trims_detail_lists_in_order_and_keeps_totals_and_findings():
     assert json.dumps(findings, ensure_ascii=False) in prompt.user
 
 
-# ───────────── the budget comes from the active configuration, through the gateway only ─────────────
+# ───────────── the budget comes from the active configuration ─────────────
 
-def test_the_budget_applies_only_through_the_litellm_gateway(user, monkeypatch):
+def test_the_budget_is_the_workers_in_the_active_configuration(user, monkeypatch):
     from app.services import model_resolution
     from app.services.model_resolution import ResolvedWorker
 
     monkeypatch.setattr(model_resolution, "get", lambda uid, worker: ResolvedWorker(
         worker_type=worker, mode="TIER", configured="FAST", model="m", prompt_token_budget=7000))
     with session(user) as db:
-        assert prompt_budget.budget_for(db, user, "RANKER") is None  # LLM_PROVIDER is mock here
-        monkeypatch.setattr(get_settings(), "llm_provider", "litellm")
         assert prompt_budget.budget_for(db, user, "RANKER") == 7000
         assert prompt_budget.budget_for(db, None, "RANKER") is None

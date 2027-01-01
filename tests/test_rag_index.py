@@ -276,9 +276,9 @@ def test_retired_indexes_are_purged_after_retention(monkeypatch, data):
 
 
 def test_an_account_without_an_embedding_model_is_skipped(monkeypatch):
-    monkeypatch.setattr(get_settings(), "llm_provider", "openai")
+    monkeypatch.setattr(get_settings(), "llm_provider", "openrouter")
     user_id = make_user(SessionLocal)
-    assert rag_index.run_account(SessionLocal, user_id)["skipped"] == "UNSUPPORTED_PROVIDER"
+    assert rag_index.run_account(SessionLocal, user_id)["skipped"] == "NOT_CONFIGURED"
 
 
 def test_the_scheduler_job_is_off_unless_vector_retrieval_is_on(monkeypatch, data):

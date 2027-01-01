@@ -1,10 +1,9 @@
 """Accounts, sign-in sessions, per-account data isolation and per-account API keys."""
 import io
-import sys
 import uuid
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, select, text, update
@@ -16,6 +15,7 @@ from app.db import AppSession, SessionLocal
 from app.db_migrations import enforce_ownership, run_migrations
 from app.models import AppSetting, CandidateProfile, Evidence, Job, KnowledgeAnswer, User, UserSession
 from app.security import decrypt_secret
+from app.services.llm.providers import openrouter
 from app.services.user_settings import user_keys
 from app.settings import get_settings
 from tests.conftest import ensure_test_user
@@ -254,7 +254,7 @@ def test_api_keys_are_encrypted_and_private_to_each_account(monkeypatch):
     assert removed["keys"]["openrouter"]["configured"] is False and removed["keys"]["apify"]["configured"] is True
 
     monkeypatch.setattr(get_settings(), "secret_key", None)
-    refused = alice.put("/api/settings/keys", json={"openai": "sk-new-key-0000"})
+    refused = alice.put("/api/settings/keys", json={"openrouter": "sk-new-key-0000"})
     assert refused.status_code == 400 and "SECRET_KEY" in refused.json()["detail"]
 
 
@@ -265,18 +265,16 @@ def test_ai_calls_use_the_signed_in_accounts_own_key(monkeypatch):
                                             "application_mode": "manual_approval", "min_review_score": 70}).status_code == 200
     captured = {}
 
-    class FakeOpenAI:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-            reply = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"claims": []}'))])
-            self.chat = SimpleNamespace(completions=SimpleNamespace(create=lambda **_: reply))
+    def answer(request):
+        captured["authorization"] = request.headers["authorization"]
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"claims": []}'}}]})
 
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
+    monkeypatch.setattr(openrouter, "_transport", httpx.MockTransport(answer))
     resume = "Led platform engineering for machine learning products at Beta, owning Python services, data pipelines " \
              "and a team of eight engineers across two time zones."
     assert alice.put("/api/profile", json={"master_resume": resume}).status_code == 200
     parsed = alice.post("/api/profile/resume/parse-evidence")
-    assert parsed.status_code == 200 and captured["api_key"] == "sk-or-v1-alice-key"
+    assert parsed.status_code == 200 and captured["authorization"] == "Bearer sk-or-v1-alice-key"
 
     job = alice.post("/api/jobs/from-url", json={"url": f"https://jobs.example/{uuid.uuid4().hex}", "title": "ML Lead",
                                                  "company": "Beta", "description": POSTING}).json()["job"]

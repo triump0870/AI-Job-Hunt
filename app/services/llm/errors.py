@@ -30,8 +30,8 @@ class LLMRateLimitError(LLMError):
 
             rate_limit = rate_limits.classify(str(args[0]))
         self.rate_limit = rate_limit
-        # Set when token pacing held the request (app.services.token_pacing): nothing was sent, and the model's
-        # token window resets in this many seconds. Queued workers wait for it without spending an attempt.
+        # Set when nothing was sent because every model the worker can use is rate limited: the first one clears in
+        # this many seconds. Queued workers wait for it without spending an attempt.
         self.held_seconds = held_seconds
 
 
@@ -67,11 +67,6 @@ def from_provider(error: base.ProviderError) -> LLMError:
                else BY_KIND.get(error.kind, LLMError)(str(error)))
     failure.kind, failure.http_status = error.kind, error.http_status
     return failure
-
-
-def provider_error(provider: str, model: str, exc: Exception) -> LLMError:
-    """An SDK or transport exception as a typed LLMError."""
-    return from_provider(base.sdk_error(provider, model, exc))
 
 
 def rate_limited(waiting: RateLimitedCooldown) -> LLMRateLimitError:

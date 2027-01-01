@@ -15,7 +15,7 @@ from app.services.llm_telemetry import LLMCall
 from app.services.model_resolution import resolve
 from tests.conftest import ensure_test_user
 from tests.test_ai_models import snapshot
-from tests.test_litellm_gateway import gateway, ranking_prompt, run  # noqa: F401
+from tests.test_llm_pipeline import gateway, ranking_prompt, run  # noqa: F401
 
 client = TestClient(app)
 CFG = failover_settings.resolve({})
@@ -44,11 +44,9 @@ def clean():
     wipe()
 
 
-def outcome(owner, model="mid", status="SUCCEEDED", error_type=None, worker="RANKER", fallback_used=False,
-            rate_limit=None):
-    model_health.record_outcome({"user_id": owner, "provider": "litellm", "requested_model": model,
-                                 "status": status, "error_type": error_type, "worker_type": worker,
-                                 "fallback_used": fallback_used}, rate_limit=rate_limit)
+def outcome(owner, model="mid", status="SUCCEEDED", error_type=None, worker="RANKER", rate_limit=None):
+    model_health.record_outcome({"user_id": owner, "provider": "openrouter", "requested_model": model,
+                                 "status": status, "error_type": error_type, "worker_type": worker}, rate_limit=rate_limit)
 
 
 def route(owner, model="mid", worker=""):
@@ -81,9 +79,9 @@ def test_failure_rate_rate_limits_and_schema_failures_breach_thresholds():
     assert model_health.judge(model_health.summarize(rows(10, 0, latency=90000)), CFG) is None  # slow is not failing
 
 
-def test_configuration_errors_and_failovers_are_counted_correctly():
-    stats = model_health.summarize(rows(5, 3, "CONFIGURATION") + [{"status": "SUCCEEDED", "fallback_used": True}])
-    assert stats.samples == 6 and stats.failures == 1  # config errors say nothing about a model; a failover counts
+def test_configuration_errors_say_nothing_about_a_model():
+    stats = model_health.summarize(rows(5, 3, "CONFIGURATION") + rows(0, 1))
+    assert stats.samples == 6 and stats.failures == 1
 
 
 # ───────────── per-request outcomes rest and recover a route ─────────────
@@ -155,7 +153,7 @@ def test_the_sweep_rests_a_route_whose_window_breaches_a_threshold(owner):
     with SessionLocal() as db:
         for i in range(8):
             ok = i < 2
-            db.add(LLMRequestLog(request_id=f"failover-test-{uuid.uuid4()}", user_id=owner, provider="litellm", stage="OTHER",
+            db.add(LLMRequestLog(request_id=f"failover-test-{uuid.uuid4()}", user_id=owner, provider="openrouter", stage="OTHER",
                                  requested_model="mid", model="mid", worker_type="RANKER",
                                  status="SUCCEEDED" if ok else "FAILED", error_type=None if ok else "PROVIDER_ERROR",
                                  latency_ms=100, created_at=model_health.utcnow()))
@@ -263,20 +261,20 @@ def test_api_settings_routes_events_and_reset(owner):
 
 # ───────────── end to end through the gateway ─────────────
 
-def test_a_rate_limited_primary_fails_over_to_a_secondary_model_and_back(gateway, litellm):  # noqa: F811
+def test_a_rate_limited_primary_fails_over_to_a_secondary_model_and_back(gateway, openrouter):  # noqa: F811
     gateway.worker("RANKER", fallback_model="tier-1-fast", secondary_models=["tier-3-review"])
     gateway.apply()
     uid = gateway.user_id
     primary = model_resolution.get(uid, "RANKER").model
     assert model_resolution.get(uid, "RANKER").chain() == ["tier-1-fast", "tier-3-review"]
 
-    litellm.rate_limited.add(primary)
+    openrouter.rate_limited.add(primary)
     assert run(gateway, ranking_prompt()).routing["requested_model"] == "tier-1-fast"  # the backup answers this one ...
     assert model_health.resting(uid, primary, "RANKER")
 
-    litellm.chat_bodies.clear()
+    openrouter.chat_bodies.clear()
     result = run(gateway, ranking_prompt())  # ... and is asked first from now on
-    assert result.routing["requested_model"] == "tier-1-fast" and len(litellm.chat_bodies) == 1
+    assert result.routing["requested_model"] == "tier-1-fast" and len(openrouter.chat_bodies) == 1
     with SessionLocal() as db:
         last = db.scalars(select(LLMRequestLog).where(LLMRequestLog.user_id == uid)
                           .order_by(LLMRequestLog.id.desc())).first()
@@ -285,7 +283,7 @@ def test_a_rate_limited_primary_fails_over_to_a_secondary_model_and_back(gateway
     assert [e.cause for e in events(uid)] == ["RATE_LIMIT"]
     with SessionLocal() as db:  # Running workers reads the same plan: where the next request goes and why
         plan = LLMClient.for_user(db, uid).route_for("RANKER")
-    assert plan["route"] == "LITELLM" and plan["model"] == "tier-1-fast" and plan["failed_over_from"] == primary
+    assert plan["route"] == "OPENROUTER" and plan["model"] == "tier-1-fast" and plan["failed_over_from"] == primary
     assert plan["primary"] == primary and plan["mode"] == "TIER" and plan["configured"] == "PRIMARY_REASONING"
     assert LLMClient and LLMCall  # imported for the fixtures' sake
 
@@ -328,12 +326,12 @@ def test_a_rate_limit_rests_the_model_for_the_accounts_rate_limit_rest(owner):
     assert model_health._cooldown(cfg, 1, 3600, "RATE_LIMIT") == timedelta(hours=1)  # the model's own time wins
 
 
-OLLAMA_CAP = ('Ollama_chatException - {"error":"You reached the Free usage limit. Pro is $20/month for $60 of usage, '
-              'with no 5-hour or weekly caps: https://ollama.com/upgrade"}')
+PLAN_CAP = ('{"error":"You reached the Free usage limit. Pro is $20/month for $60 of usage, '
+              'with no 5-hour or weekly caps: https://example.com/upgrade"}')
 
 
 def test_a_usage_cap_rests_the_model_for_the_accounts_usage_rest(owner):
-    outcome(owner, status="FAILED", error_type="RATE_LIMIT", rate_limit=rate_limits.classify(OLLAMA_CAP))
+    outcome(owner, status="FAILED", error_type="RATE_LIMIT", rate_limit=rate_limits.classify(PLAN_CAP))
     rest = route(owner).cooling_until - model_health.utcnow()
     assert timedelta(hours=4, minutes=59) < rest <= timedelta(hours=5)  # the default: 300 minutes, not 60 seconds
     assert "usage limit reached" in route(owner).reason
@@ -361,38 +359,36 @@ def test_a_request_too_large_for_the_rate_limit_does_not_rest_the_model(owner):
     assert stats.rate_limits == 0 and stats.samples == 0
 
 
-def test_a_usage_capped_model_through_the_gateway_rests_until_the_usage_rest(gateway, litellm):  # noqa: F811
+def test_a_usage_capped_model_through_the_gateway_rests_until_the_usage_rest(gateway, openrouter):  # noqa: F811
     uid = gateway.user_id
     primary = model_resolution.get(uid, "RANKER").model
-    litellm.rate_limited.add(primary)
-    litellm.rate_limit_messages[primary] = OLLAMA_CAP
+    openrouter.rate_limited.add(primary)
+    openrouter.rate_limit_messages[primary] = PLAN_CAP
     with pytest.raises(LLMRateLimitError) as raised:
         run(gateway, ranking_prompt())
     assert raised.value.rate_limit.kind == rate_limits.USAGE_CAP
     assert model_health.limited_until(uid, primary) - model_health.utcnow() > timedelta(hours=4)
 
 
-def test_a_rate_limited_model_test_rests_that_model_not_the_gateways_admin_calls():
+def test_a_rate_limited_model_test_rests_that_model_not_the_model_list():
     from app.services.external_api import cooldown_provider
 
-    # a model test (service model_test) is a model request like a worker's: a 429 rests only that model, so Apply
-    # and Sync (admin calls, no model) still reach LiteLLM
-    assert cooldown_provider("LITELLM", "model_test", {"model": "groq/llama-guard-3-8b"}) == "MODEL:groq/llama-guard-3-8b"
-    assert cooldown_provider("LITELLM", "llm", {"model": "mid"}) == "MODEL:mid"
-    assert cooldown_provider("LITELLM", "admin", None) == "LITELLM"
+    assert cooldown_provider("OPENROUTER", "llm", {"model": "vendor/guard-8b"}) == "MODEL:vendor/guard-8b"
+    assert cooldown_provider("OPENROUTER", "embedding", {"model": "vendor/embed"}) == "MODEL:vendor/embed"
+    assert cooldown_provider("OPENROUTER_CATALOG", "model_market", None) == "OPENROUTER_CATALOG"
     assert cooldown_provider("APIFY", "actor", {"model": "x"}) == "APIFY"
 
 
-def test_apply_during_a_litellm_cooldown_is_a_429_not_a_server_error(monkeypatch):
+def test_apply_during_a_cooldown_is_a_429_not_a_server_error(monkeypatch):
     from app.services import ai_model_config
     from app.services.external_api import RateLimitedCooldown
 
     def cooling(*_a, **_k):
-        raise RateLimitedCooldown("LITELLM", 12)
+        raise RateLimitedCooldown("OPENROUTER", 12)
 
     monkeypatch.setattr(ai_model_config, "apply", cooling)
     response = client.post("/api/settings/ai/apply", json={})
-    assert response.status_code == 429 and "LITELLM" in response.json()["detail"]
+    assert response.status_code == 429 and "OPENROUTER" in response.json()["detail"]
 
 
 def test_a_resting_backup_moves_behind_the_healthy_ones_while_the_primary_keeps_its_place(owner):
@@ -404,123 +400,58 @@ def test_a_resting_backup_moves_behind_the_healthy_ones_while_the_primary_keeps_
     assert moved.model == "mid" and moved.failed_over_from is None and moved.chain() == ["deep"]  # fast: rate limited
 
 
-# ───────────── provider-wide rate limits ─────────────
+# ───────────── OpenRouter's shared free-model quota ─────────────
 
-OPENROUTER_RPM = ('LLMRateLimitError: LiteLLM request failed for model=X: litellm.RateLimitError: RateLimitError: '
-                  'OpenrouterException - {"error":{"message":"Rate limit exceeded: requests per minute"}}')
-OPENROUTER_FREE = ('LLMRateLimitError: litellm.RateLimitError: RateLimitError: OpenrouterException - {"error":'
-                   '{"message":"Rate limit exceeded: free-models-per-day. Add 10 credits"}}')
-PROVIDERS = {"models": {
-    "or-paid": {"provider": "openrouter", "underlying_model": "deepseek/deepseek-chat"},
-    "or-free": {"provider": "openrouter", "underlying_model": "nvidia/nemotron:free"},
-    "groq-a": {"provider": "groq", "underlying_model": "openai/gpt-oss-120b"},
-    "Router B4": {"provider": "litellm", "model_type": "CUSTOM"},
-    "Router X": {"provider": "litellm", "model_type": "CUSTOM"},
-    "local": {"provider": "ollama", "underlying_model": "qwen2.5:7b"},
-    "cloud": {"provider": "ollama", "underlying_model": "beam:cloud"},
-}}
-
-
-@pytest.fixture
-def providers(monkeypatch):
-    monkeypatch.setattr(model_resolution, "active_snapshot", lambda uid: (1, PROVIDERS))
+RPM = "LLMRateLimitError: Rate limit exceeded: requests per minute"
+FREE_QUOTA = "LLMRateLimitError: Rate limit exceeded: free-models-per-day. Add 10 credits"
 
 
 def limit(owner, model, message, *, worker="RANKER"):
-    model_health.record_outcome({"user_id": owner, "provider": "litellm", "requested_model": model,
+    model_health.record_outcome({"user_id": owner, "provider": "openrouter", "requested_model": model,
                                  "status": "FAILED", "error_type": "RATE_LIMIT", "worker_type": worker,
                                  "error_message": message}, rate_limit=rate_limits.classify(message))
 
 
-def test_the_provider_named_in_a_429_is_read_from_litellms_error():
-    assert rate_limits.provider_named(OPENROUTER_RPM) == "openrouter"
-    assert rate_limits.provider_named("RateLimitError: GroqException - {") == "groq"
-    assert rate_limits.provider_named(OLLAMA_CAP) == "ollama_cloud"  # only Ollama's hosted models have limits
-    assert rate_limits.provider_named("litellm.RateLimitError: RateLimitError: plain") is None
-    assert rate_limits.free_pool(OPENROUTER_FREE) and not rate_limits.free_pool(OPENROUTER_RPM)
+def test_the_free_quota_is_told_from_an_ordinary_limit():
+    assert rate_limits.free_pool(FREE_QUOTA) and not rate_limits.free_pool(RPM)
 
 
-def test_a_429_naming_its_provider_rests_every_model_of_it_for_every_worker(owner, providers):
-    limit(owner, "or-paid", OPENROUTER_RPM, worker="RANKER")
-    assert model_health.resting(owner, "or-free", "REVIEWER") and model_health.limited_until(owner, "or-free", "TAILOR")
-    assert not model_health.resting(owner, "groq-a", "REVIEWER")
-    row = route(owner, "provider:openrouter")
-    assert row.state == "COOLING" and route(owner, "or-paid") is None  # one rest for the provider, not per model
-    assert [e.message.split(":")[0] for e in events(owner)] == ["Every openrouter model is resting"]
-    limit(owner, "or-free", OPENROUTER_RPM)  # the same outage again: still one event
+def test_the_free_quota_rests_every_free_model_for_every_worker_and_no_paid_one(owner):
+    limit(owner, "a/one:free", FREE_QUOTA)
+    assert model_health.resting(owner, "b/two:free", "REVIEWER") and model_health.limited_until(owner, "b/two:free", "TAILOR")
+    assert model_health.resting(owner, "openrouter/free") and not model_health.resting(owner, "a/paid")
+    assert route(owner, model_health.FREE_QUOTA).state == "COOLING" and route(owner, "a/one:free") is None
+    assert [e.message.split(":")[0] for e in events(owner)] == ["Every free OpenRouter model is resting"]
+    limit(owner, "b/two:free", FREE_QUOTA)  # the same outage again: still one event
     assert len(events(owner)) == 1
 
 
-def test_the_free_model_quota_rests_only_free_models(owner, providers):
-    limit(owner, "or-free", OPENROUTER_FREE)
-    assert model_health.resting(owner, "or-free") and not model_health.resting(owner, "or-paid")
-    assert route(owner, "provider:openrouter:free").stats["free_only"] is True
-    assert route(owner, "provider:openrouter") is None
-    limit(owner, "or-free", OPENROUTER_RPM)  # a limit that is not the free quota rests paid models too
-    assert model_health.resting(owner, "or-paid")
+def test_any_other_limit_rests_only_its_model(owner):
+    limit(owner, "a/one:free", RPM)
+    assert model_health.resting(owner, "a/one:free") and not model_health.resting(owner, "b/two:free")
+    assert route(owner, model_health.FREE_QUOTA) is None
 
 
-def test_a_short_paid_rest_never_inherits_the_free_quota_deadline(owner, providers):
+def test_the_free_quota_rest_ends_and_recovers_like_any_route(owner):
+    limit(owner, "a/one:free", FREE_QUOTA)
     with SessionLocal() as db:
-        cfg = failover_settings.for_user(db, owner)
-        now = model_health.utcnow()
-        midnight = now + timedelta(hours=10)
-        model_health._rest_provider(db, owner, "or-free", "openrouter", "free quota", midnight, cfg, now, True)
-        model_health._rest_provider(db, owner, "or-paid", "openrouter", "rpm", now + timedelta(seconds=30), cfg, now,
-                                    False)
-        db.commit()
-    model_health.reset_cache()
-    later = model_health.utcnow() + timedelta(hours=1)
-    assert model_health.limited_until(owner, "or-free", now=later) is not None  # the free quota still rests
-    assert model_health.limited_until(owner, "or-paid", now=later) is None  # the per-minute limit has cleared
-    paid = route(owner, "provider:openrouter")
-    assert paid.cooling_until < midnight and paid.stats["free_only"] is False
-
-
-def test_a_router_alias_joins_its_provider_from_a_429(owner, providers):
-    limit(owner, "Router B4", OPENROUTER_RPM)
-    assert route(owner, "provider:openrouter").stats["members"] == ["Router B4"]
-    assert route(owner, "Router B4") is None  # covered by the provider's rest
-    assert model_health.provider_keys(owner, "Router B4") == ["provider:openrouter"]
-    assert model_health.resting(owner, "Router B4", "REVIEWER")
-
-
-def test_ollama_cloud_limits_never_rest_local_models(owner, providers):
-    limit(owner, "cloud", OLLAMA_CAP)
-    assert model_health.resting(owner, "cloud") and not model_health.resting(owner, "local")
-
-
-def test_a_429_naming_no_provider_rests_only_that_model(owner, providers):
-    limit(owner, "or-paid", "LLMRateLimitError: Rate limit reached")
-    assert route(owner, "or-paid").state == "COOLING" and route(owner, "provider:openrouter") is None
-    assert not model_health.resting(owner, "or-free")
-
-
-def test_a_provider_rest_ends_and_recovers_like_any_route(owner, providers):
-    limit(owner, "or-paid", OPENROUTER_RPM)
-    with SessionLocal() as db:
-        db.execute(ModelRouteState.__table__.update().where(ModelRouteState.model == "provider:openrouter")
+        db.execute(ModelRouteState.__table__.update().where(ModelRouteState.model == model_health.FREE_QUOTA)
                    .values(cooling_until=model_health.utcnow() - timedelta(seconds=1)))
         db.commit()
     model_health.reset_cache()
-    assert not model_health.resting(owner, "or-free")  # half-open: traffic probes it
+    assert not model_health.resting(owner, "b/two:free")  # half-open: traffic probes it
     for _ in range(CFG["recovery_successes"]):
-        outcome(owner, model="or-free")
-    assert route(owner, "provider:openrouter").state == "HEALTHY"
+        outcome(owner, model="b/two:free")
+    assert route(owner, model_health.FREE_QUOTA).state == "HEALTHY"
 
 
-def test_a_person_puts_a_provider_back_in_service(owner, providers):
-    limit(owner, "or-paid", OPENROUTER_RPM)
-    response = client.post("/api/failover/routes/reset", json={"model": "provider:openrouter", "worker_type": ""})
+def test_a_person_sees_the_free_quota_rest_and_can_end_it(owner):
+    limit(owner, "a/one:free", FREE_QUOTA)
+    item = next(r for r in client.get("/api/failover/routes").json()["routes"] if r["model"] == model_health.FREE_QUOTA)
+    assert item["free_quota"] is True
+    response = client.post("/api/failover/routes/reset", json={"model": model_health.FREE_QUOTA, "worker_type": ""})
     assert response.status_code == 200, response.text
-    assert not model_health.resting(owner, "or-free")
-
-
-def test_the_routes_api_shows_a_provider_rest(owner, providers):
-    limit(owner, "Router B4", OPENROUTER_FREE)
-    item = next(r for r in client.get("/api/failover/routes").json()["routes"]
-                if r["model"] == "provider:openrouter:free")
-    assert item["provider"] == "openrouter" and item["members"] == ["Router B4"] and item["free_only"] is True
+    assert not model_health.resting(owner, "b/two:free")
 
 
 # ───────────── skipping and holding rate-limited models ─────────────
@@ -573,7 +504,7 @@ def test_the_escalation_model_falls_back_only_to_its_own_fallbacks(owner):
     assert failover.escalation_target(w, owner) is None  # never "fast", the worker's own backup
 
 
-# ───────────── end to end: holds and escalation through the gateway ─────────────
+# ───────────── end to end: holds and escalation ─────────────
 
 def rest(uid, model, minutes=60):
     with SessionLocal() as db:
@@ -589,46 +520,46 @@ def escalating(account, **extra):
     account.apply()
 
 
-def test_a_rate_limited_escalation_model_keeps_the_first_answer_without_calling_it(gateway, litellm):  # noqa: F811
+def test_a_rate_limited_escalation_model_keeps_the_first_answer_without_calling_it(gateway, openrouter):  # noqa: F811
     from app.models import SystemLogEntry
 
     escalating(gateway)
     rest(gateway.user_id, "tier-3-review")
-    litellm.answer("tier-2-reasoning", {"score": 60, "confidence": 0.5})
+    openrouter.answer("tier-2-reasoning", {"score": 60, "confidence": 0.5})
     result = run(gateway, ranking_prompt(), workflow_type="job", entity_id=7)
     assert result.data == {"score": 60, "confidence": 0.5}
     assert result.routing["escalation_skipped"] == {"reason": "LOW_CONFIDENCE", "cause": "RATE_LIMITED",
                                                     "model": "tier-3-review"}
-    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning"]  # nothing sent to the resting model
+    assert [b["model"] for b in openrouter.chat_bodies] == ["tier-2-reasoning"]  # nothing sent to the resting model
     with SessionLocal() as db:
         line = db.scalars(select(SystemLogEntry).where(SystemLogEntry.user_id == gateway.user_id,
                                                        SystemLogEntry.operation == "escalation_skipped")).one()
     assert line.status == "RATE_LIMITED" and line.entity_id == 7 and "first answer stands" in line.message
 
 
-def test_an_escalation_that_hits_a_429_keeps_the_first_answer(gateway, litellm):  # noqa: F811
+def test_an_escalation_that_hits_a_429_keeps_the_first_answer(gateway, openrouter):  # noqa: F811
     escalating(gateway)
-    litellm.answer("tier-2-reasoning", {"score": 60, "confidence": 0.5})
-    litellm.rate_limited.add("tier-3-review")
+    openrouter.answer("tier-2-reasoning", {"score": 60, "confidence": 0.5})
+    openrouter.rate_limited.add("tier-3-review")
     result = run(gateway, ranking_prompt())
     assert result.data["score"] == 60 and result.routing["escalation_skipped"]["cause"] == "RATE_LIMIT"
-    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning", "tier-3-review"]
+    assert [b["model"] for b in openrouter.chat_bodies] == ["tier-2-reasoning", "tier-3-review"]
 
 
-def test_a_schema_failure_with_nowhere_to_escalate_keeps_its_own_error(gateway, litellm):  # noqa: F811
+def test_a_schema_failure_with_nowhere_to_escalate_keeps_its_own_error(gateway, openrouter):  # noqa: F811
     from app.services.llm import LLMResponseError
 
     gateway.worker("RANKER", escalation={"model": "tier-3-review", "conditions": ["SCHEMA_FAILURE"]})
     gateway.apply()
     rest(gateway.user_id, "tier-3-review")
-    litellm.answer("tier-2-reasoning", "this is not json")
+    openrouter.answer("tier-2-reasoning", "this is not json")
     with pytest.raises(LLMResponseError) as raised:
         run(gateway, ranking_prompt())
     assert not getattr(raised.value, "_jobhunt_escalated", False)  # its correction retry is still allowed
-    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning"]
+    assert [b["model"] for b in openrouter.chat_bodies] == ["tier-2-reasoning"]
 
 
-def test_every_model_rate_limited_sends_nothing_and_gives_the_wait(gateway, litellm):  # noqa: F811
+def test_every_model_rate_limited_sends_nothing_and_gives_the_wait(gateway, openrouter):  # noqa: F811
     gateway.worker("RANKER", fallback_model="tier-1-fast")
     gateway.apply()
     uid = gateway.user_id
@@ -637,31 +568,31 @@ def test_every_model_rate_limited_sends_nothing_and_gives_the_wait(gateway, lite
     before = len(logs_of(uid))
     with pytest.raises(LLMRateLimitError) as raised:
         run(gateway, ranking_prompt())
-    assert 0 < raised.value.held_seconds <= 600 and litellm.chat_bodies == []
+    assert 0 < raised.value.held_seconds <= 600 and openrouter.chat_bodies == []
     assert len(logs_of(uid)) == before  # a held request is not a provider call
 
 
-def test_a_rate_limited_backup_is_not_asked(gateway, litellm):  # noqa: F811
+def test_a_rate_limited_backup_is_not_asked(gateway, openrouter):  # noqa: F811
     gateway.worker("RANKER", fallback_model="tier-1-fast", secondary_models=["tier-3-review"])
     gateway.apply()
     rest(gateway.user_id, "tier-1-fast")
-    litellm.rate_limited.add("tier-2-reasoning")
+    openrouter.rate_limited.add("tier-2-reasoning")
     run(gateway, ranking_prompt())
-    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning", "tier-3-review"]
+    assert [b["model"] for b in openrouter.chat_bodies] == ["tier-2-reasoning", "tier-3-review"]
 
 
-def test_with_failover_off_a_resting_model_is_waited_for_not_replaced(gateway, litellm):  # noqa: F811
+def test_with_failover_off_a_resting_model_is_waited_for_not_replaced(gateway, openrouter):  # noqa: F811
     gateway.worker("RANKER", fallback_model="tier-1-fast")
     gateway.apply()
     with SessionLocal() as db:
         failover_settings.update(db, gateway.user_id, {"enabled": False})
         db.commit()
     failover.reset_cache()
-    litellm.rate_limited.add("tier-2-reasoning")
+    openrouter.rate_limited.add("tier-2-reasoning")
     run(gateway, ranking_prompt())  # an error still reaches the backup
     with pytest.raises(LLMRateLimitError):  # but now the model's own cooldown is running
         run(gateway, ranking_prompt())
-    assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning", "tier-1-fast"]
+    assert [b["model"] for b in openrouter.chat_bodies] == ["tier-2-reasoning", "tier-1-fast"]
 
 
 def logs_of(uid):

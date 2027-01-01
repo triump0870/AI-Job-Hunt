@@ -135,10 +135,10 @@ def test_the_filter_lists_hold_every_choice_in_the_range(owner):
 
     # The options are still only this account's, and only this range's.
     other = make_user(SessionLocal, email=f"other-{uuid.uuid4().hex[:8]}@example.com")
-    call_row(other, provider="GEMINI")
+    call_row(other, provider="ARTIFICIAL_ANALYSIS")
     call_row(owner, provider="EMAIL", when=utcnow() - timedelta(days=40))
     facets = client.get("/api/monitoring/external/filters?range=7d").json()
-    assert "GEMINI" not in facets["providers"] and "EMAIL" not in facets["providers"]
+    assert "ARTIFICIAL_ANALYSIS" not in facets["providers"] and "EMAIL" not in facets["providers"]
     assert facets["error_types"] == ["RATE_LIMIT"] and facets["status_codes"] == [200, 429]
     assert set(facets["all_error_types"]) >= {"TIMEOUT", "SERVER_ERROR"}, "every type is offered for a wider range"
 
@@ -409,18 +409,20 @@ def test_the_advisor_only_recommends(owner):
 
 # ───────────── LLM telemetry meets external telemetry ─────────────
 
-def test_an_llm_call_is_one_provider_call_with_two_views(owner, monkeypatch):
+def test_an_llm_call_is_one_provider_call_with_two_views(owner, openrouter):
     from app.services.llm import LLMClient
+    from tests.openrouter_fake import API_KEY, FAST
 
     with SessionLocal() as db:
         db.info["user_id"] = owner
         with tracing.trace("ranking", workflow_type="job", workflow_entity_id=5, user_id=owner) as ctx:
-            LLMClient(overrides={"llm_provider": "mock"}, user_id=owner).generate_json("system", "FIT_ANALYSIS\njob")
+            LLMClient(overrides={"llm_provider": "openrouter", "model": FAST}, keys={"openrouter": API_KEY},
+                      user_id=owner).generate_json("system", "FIT_ANALYSIS\njob")
 
     from app.models import LLMRequestLog
 
     with SessionLocal() as db:
-        external = db.scalar(select(ExternalAPIRequestLog).where(ExternalAPIRequestLog.provider == "MOCK"))
+        external = db.scalar(select(ExternalAPIRequestLog).where(ExternalAPIRequestLog.provider == "OPENROUTER"))
         llm = db.scalar(select(LLMRequestLog).order_by(LLMRequestLog.id.desc()))
     assert external is not None and external.service == "llm" and external.operation == "chat_completion"
     assert external.workflow == "ranking" and external.trace_id == ctx.trace_id
@@ -429,4 +431,4 @@ def test_an_llm_call_is_one_provider_call_with_two_views(owner, monkeypatch):
 
     detail = client.get(f"/api/monitoring/external/requests/{external.id}").json()
     assert detail["llm"]["stage"] == "OTHER" or detail["llm"]["stage"]
-    assert detail["llm"]["model"] == "mock"
+    assert detail["llm"]["model"] == FAST

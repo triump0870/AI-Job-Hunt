@@ -5,7 +5,7 @@
     python scripts/audit_sensitive_logs.py --apply        # re-redact affected text in place (never deletes a row)
 
 Detection is app.services.redaction itself: a value is flagged when redacting it would change it. That covers rows
-written before a pattern existed (for example `user_api_key` inside LiteLLM metadata, a password inside a database
+written before a pattern existed (for example `user_api_key` inside request metadata, a password inside a database
 URL, or LLM_PROMPT_DEBUG text stored before debug text was redacted at write time).
 
 --apply rewrites only the flagged columns with their redacted form, so audit records keep their shape, time and
@@ -29,13 +29,11 @@ from app.db import Base, SessionLocal
 from app.services.redaction import redact_text, redact_value
 
 # Tables that hold telemetry, logs or free text a provider or an operator produced, and the columns to check.
-# litellm_connections.api_key_enc is excluded: it is encrypted by design and never shown.
 SCANNED = {
     "external_api_request_logs": ("endpoint_path", "error_message", "request_metadata"),
     "llm_request_logs": ("error_message", "debug_prompt", "debug_response"),
     "system_logs": ("message", "details"),
-    "ai_config_audit": ("changes", "sync_result", "error"),
-    "litellm_connections": ("base_url", "last_error", "last_sync_error"),
+    "ai_config_audit": ("changes", "error"),
     "ai_optimization_tasks": ("error",),
     "job_ranking_tasks": ("last_error",),
     "tailor_tasks": ("error", "result"),

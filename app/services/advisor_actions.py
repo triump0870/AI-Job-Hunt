@@ -166,7 +166,7 @@ def model_stats(db: Session, user_id: int, start: datetime, end: datetime) -> St
         select(LLMRequestLog.worker_type, LLMRequestLog.requested_model, func.count(),
                func.sum(case((LLMRequestLog.status == "FAILED", 1), else_=0)),
                func.sum(case((LLMRequestLog.error_type == "RATE_LIMIT", 1), else_=0)),
-               func.sum(case((and_(LLMRequestLog.status == "SUCCEEDED", LLMRequestLog.fallback_used.is_(True)), 1),
+               func.sum(case((and_(LLMRequestLog.status == "SUCCEEDED", LLMRequestLog.routing_cause == "FALLBACK"), 1),
                              else_=0)))
         .where(LLMRequestLog.user_id == user_id, LLMRequestLog.created_at >= start, LLMRequestLog.created_at <= end,
                LLMRequestLog.worker_type.is_not(None), LLMRequestLog.requested_model.is_not(None))
@@ -546,8 +546,8 @@ def overview(db: Session, user_id: int, report: AIOptimizationReport | None) -> 
     decisions = _decisions(db, user_id)
     dismissed = {d.recommendation_key: d for d in decisions
                  if d.status == "DISMISSED" and (d.expires_at is None or d.expires_at > now)}
-    conn = ai_model_config.connection_for(db, user_id)
-    staged = next((d for d in decisions if d.status == "STAGED" and d.draft_revision == conn.draft_revision
+    state = ai_model_config.state_for(db, user_id)
+    staged = next((d for d in decisions if d.status == "STAGED" and d.draft_revision == state.draft_revision
                    and d.created_at and now - d.created_at < STAGED_FOR), None)
     for item in items:
         item["dismissed"] = decision_dict(dismissed[item["key"]]) if item["key"] in dismissed else None
@@ -582,7 +582,7 @@ CONCURRENT_EDIT = "AI Models was edited at the same time, so this change was not
 
 def _discard_if_ours(db: Session, user_id: int, revision: int) -> None:
     """Reset the draft only while it holds exactly the edit made here, never someone else's later edits."""
-    if ai_model_config.connection_for(db, user_id).draft_revision == revision:
+    if ai_model_config.state_for(db, user_id).draft_revision == revision:
         ai_model_config.discard_draft(db, user_id)
 
 
@@ -599,7 +599,7 @@ def stage(db: Session, user_id: int, report_id: int, action_id: str) -> dict[str
     item, action = found
     rec = (report.recommendations or [])[item["index"]]
     base = ai_model_config.active_version(db, user_id)
-    revision = ai_model_config.connection_for(db, user_id).draft_revision
+    revision = ai_model_config.state_for(db, user_id).draft_revision
     try:  # nothing is committed when this raises, so there is nothing to clean up
         ours = ai_model_config.update_worker(db, user_id, action["worker_type"], action["payload"],
                                              expected_revision=revision)["draft_revision"]
@@ -661,7 +661,7 @@ def cancel(db: Session, user_id: int, decision_id: int) -> dict[str, Any]:
     decision = _owned_decision(db, user_id, decision_id)
     if decision.status != "STAGED":
         raise ActionError(f"This change is {decision.status.lower()}, not staged")
-    if ai_model_config.connection_for(db, user_id).draft_revision == decision.draft_revision:
+    if ai_model_config.state_for(db, user_id).draft_revision == decision.draft_revision:
         ai_model_config.discard_draft(db, user_id)
     decision = _owned_decision(db, user_id, decision_id)
     decision.status, decision.updated_at = "CANCELLED", utcnow()

@@ -1,6 +1,6 @@
 """Requests too big for their model's per-minute limit, and what would make them fit.
 
-A provider such as Groq refuses a single request that is larger than a per-minute token limit ("Request too large …
+An upstream provider may refuse a single request that is larger than its per-minute token limit ("Request too large …
 (TPM): Limit 8000, Requested 9197"). Resting the model does not help that request (app.services.rate_limits), so
 this module shows, per worker and model, what was refused and the options that fit:
 
@@ -100,19 +100,15 @@ def _report(db: Session, user_id: int, snapshot: dict[str, Any], *, now: Any = N
 
     workers = {w for w, _ in groups}
     succeeded = db.execute(
-        select(LLMRequestLog.worker_type, LLMRequestLog.requested_model, LLMRequestLog.model_group,
-               LLMRequestLog.fallback_used, LLMRequestLog.input_tokens, LLMRequestLog.output_tokens)
+        select(LLMRequestLog.worker_type, LLMRequestLog.requested_model, LLMRequestLog.input_tokens, LLMRequestLog.output_tokens)
         .where(LLMRequestLog.user_id == user_id, LLMRequestLog.status == "SUCCEEDED",
                LLMRequestLog.created_at >= since, LLMRequestLog.worker_type.in_(workers))
         .order_by(LLMRequestLog.created_at.desc()).limit(MAX_SUCCESSES)).all()
     outputs: dict[str, list[int]] = defaultdict(list)
     largest_answered: dict[tuple[str, str], int] = {}
-    for worker_type, requested, group, fell_back, tokens_in, tokens_out in succeeded:
+    for worker_type, model, tokens_in, tokens_out in succeeded:
         if tokens_out is not None:
             outputs[worker_type].append(tokens_out)
-        # Credit the catalog model that answered: LiteLLM's model group, or the requested model when nothing fell
-        # back. A fallback answer without a group names no catalog model, so it proves nothing.
-        model = group or (requested if not fell_back else None)
         if model and tokens_in is not None:
             key = (worker_type, model)
             largest_answered[key] = max(largest_answered.get(key, 0), tokens_in + (tokens_out or 0))

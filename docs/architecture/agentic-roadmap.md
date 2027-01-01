@@ -37,7 +37,7 @@ The main branch already includes these capabilities, according to repository cod
 | Tailoring/review | app/services/workflow.py, centralized prompts and output validation | **Reuse** and wrap with bounded revision graph |
 | Company research | app/services/job_insights/, InsightObservation and tasks | **Reuse** sourced observations and deterministic compensation |
 | Email/tracker | Existing read-only Gmail Application Inbox and tracker stage policy | **Reuse**; not an email-sending agent |
-| LLM gateway | app/services/llm/, model_resolution, ai_workers, AIConfigVersion, LiteLLM | **Retain** as one authorized model route |
+| LLM gateway | app/services/llm/, model_resolution, ai_workers, AIConfigVersion, OpenRouter | **Retain** as one authorized model route |
 | Telemetry | LLMRequestLog, ExternalAPIRequestLog, system logs | **Extend/correlate** rather than duplicate |
 | Orchestration UI | app/services/orchestration.py and orchestration_topology.py | **Retain** read-only graph projection |
 | Application submission | Approved Apply Kit, existing Claude Desktop/MCP submission-assistance workflow (`app/services/apply_queue.py`, `app/mcp/tools.py`), and manual outcome recording | **Reuse** its readiness, duplicate, blocker, locking and recording safeguards; autonomous browser/API submission is **not yet implemented** |
@@ -70,7 +70,7 @@ flowchart TD
     GRAPHS --> RETRIEVAL["Retrieval service: hybrid RAG"]
     RETRIEVAL --> KB[("PostgreSQL + pgvector derived index")]
     GRAPHS --> LLM["Job Hunt OS LLM adapter"]
-    LLM --> ROUTER["Existing model resolution / LiteLLM"]
+    LLM --> ROUTER["Existing model resolution / OpenRouter"]
     GRAPHS --> EXTERNAL["Apify / approved research / Gmail"]
     GRAPHS --> APP["ApplicationExecution coordinator"]
     APP --> BROWSER["Shared BrowserService / executor"]
@@ -121,7 +121,7 @@ A graph node should wrap the existing service API where possible. It must not in
 | --- | --- | --- | --- |
 | ADR-001 | PostgreSQL domain tables remain authoritative; LangGraph checkpoints are computational state | Avoid competing definitions of APPLIED or authorization | A formal replacement with a proven migration plan exists |
 | ADR-002 | Existing PostgreSQL scheduler/leases dispatch work; LangGraph runs inside workers | Prevent parallel Celery/graph/custom queues | Capacity and measurements justify new scheduling |
-| ADR-003 | LangChain is an adapter, not a second LLM router | Preserve LiteLLM, model health, versioning and usage telemetry | An adapter cannot preserve needed metadata |
+| ADR-003 | LangChain is an adapter, not a second LLM router | Preserve model resolution, model health, versioning and usage telemetry | An adapter cannot preserve needed metadata |
 | ADR-004 | RAG indexes derive from verified relational records, with tenant-first filters | Avoid embedding-based factual or ownership confusion | A measured scale threshold justifies a separate vector service |
 | ADR-005 | LangSmith is optional and privacy-gated | Evaluate traces without making external SaaS a dependency | Mandatory compliance requires self-hosted alternative |
 | ADR-006 | Deterministic Playwright/API first; browser-use only for unknown UI | Control cost, reliability, security and reproducibility | Measured evals show a safer alternative |
@@ -146,7 +146,7 @@ Record accepted changes to these decisions with an appended rationale, date, PR,
 | --- | --- | --- | --- |
 | ADR-019 | LangSmith export uses the LangSmith SDK's tracer through one boundary (`app/agents/tracing_boundary.py`). Its client applies allowlist hooks, a run-field allowlist, error class names only and keyed thread pseudonyms. It sends through an instrumented `requests` session (`external_api.requests_session`) that refuses any unreadable, compressed, credential-named or secret-shaped body. No setting widens it. | Reuses the SDK's protocol while keeping a wire-level, fail-closed guarantee and Monitoring telemetry. Consequence: the hooks depend on SDK internals (`_run_transform`, `update_run`, `_hide_run_error`); versions are pinned exactly and the leak tests run against them. | An SDK upgrade changes those hooks, or a self-hosted trace store is required |
 | ADR-020 | The Phase 1 pilot graph is not a `WorkerKind` or an orchestration node. The first production graph (Phase 3) registers through its own task table, like every queued worker. | `WorkerKind` and Running workers are job-bound (`job_id`, job-state transitions on kill); the pilot has no job and no production effect. Consequence: pilot threads are visible only through `/api/agents/runs`. | A graph does production work, or Running workers gains non-job tasks |
-| ADR-021 | Phase 2 embeddings are served only through the LiteLLM gateway (`/v1/embeddings` via the instrumented client), configured as the EMBEDDER worker's FIXED EMBEDDING model with a known vector size. Other provider modes get keyword/full-text retrieval only. | One credential, routing and telemetry path (ADR-016) with provider-reported cost; Ollama and hosted embedding models are both reachable as LiteLLM deployments. Consequence: no embeddings in direct OpenAI/Anthropic/Gemini mode. | A reviewed direct adapter meets the same contract (size check, telemetry, NULL unknown cost) |
+| ADR-021 | Embeddings are served only through OpenRouter's `/embeddings` via the instrumented client, configured as the EMBEDDER worker's FIXED EMBEDDING model with a known vector size (revised 2027-01-01; it was the LiteLLM gateway). Without one, retrieval is keyword/full-text only. | One credential and telemetry path (ADR-016) with provider-reported cost, and the one provider chat models use. | A reviewed adapter meets the same contract (size check, telemetry, NULL unknown cost) |
 | ADR-022 | Job-scoped retrieval is scoped by explicit evidence ↔ resume tags (`evidence_resume_links`, AUTO from verification or extraction, USER from the person, removals kept) plus the selected resume's own verified `fact_key`s. Untagged manual or extracted evidence applies to every resume; resume-sourced evidence is never global. | `Evidence.resume_id` follows whichever resume synced a shared fact last, so it cannot say which resumes own a fact. Explicit tags let a person decide and the scope rule stays deterministic (ADR-017). Consequence: existing manual evidence stays usable by every resume until tagged. | A person needs a per-job evidence override |
 | ADR-023 | Vectors live in a runtime-created `rag_vectors` table (pgvector `vector` with no fixed size, rows carry `dimensions`). Exact cosine search runs over the pre-filtered scope; there is no ANN index. The embedding indexer is account-level and is not a `WorkerKind` or orchestration node. | An install without pgvector must still start, which Alembic cannot express. Scope filtering leaves tens to hundreds of rows per query, so exact search is correct and fast. `WorkerKind` is job-bound (ADR-020). Consequence: index progress shows in `/api/rag/status` and Monitoring → External APIs, not Running workers. | A measured account makes exact search too slow, or Running workers gains non-job tasks |
 | ADR-023 (amended 2026-10-16) | The embedding indexer **is** now a `WorkerKind` (`indexing`) and an orchestration node (`retrieval_index`, types ASYNC_WORKER + EXTERNAL: an embedding call makes vectors, not text, so it is not an AI node). `WorkerKind` gained a non-job variant: `subject` labels a row (Evidence #12 · index v3), `search`, `requeue` (Retry and Run now put the same row back), `stopped_status`, `shown`. Entries record `started_at` / `completed_at` / `run_now_at` (migration 0046). A retryable failure is PENDING with a retry time until the account's attempts (`worker_settings` `indexing`) run out, then FAILED; Kill ends an entry FAILED with `STOPPED_BY_USER`, and neither sweeps nor edits revive it. The `rag_index` job sweeps every account, then runs batches through `scheduled_jobs.run_live` (round-robin across accounts, `rag_index_concurrency` in flight, a batch's token as its claim id, `rag_index.renew` as heartbeat); interval, batch size, per-account budget and concurrency are `server_settings.EDITABLE`. Run-now entries are claimed first in a batch of their own under `backoff.bypass`; a paused account's queue is swept and held. | The revisit trigger fired: vectors must not be turned on in production without Kill, Retry, Run now and pause on the queue that spends embedding calls. ADR-020's trigger ("Running workers gains non-job tasks") fired too; the pilot graph stays outside the registry because it still has no production effect. Consequence: index progress shows in Running workers → Indexing as well as `/api/rag/status`. | A non-job queue needs per-row controls `requeue` cannot express (e.g. a row that must be recreated rather than reset) |
@@ -291,7 +291,7 @@ All LangGraph nodes call existing Job Hunt OS LLM infrastructure. A LangChain-co
 - Worker identity from app/services/ai_workers.py;
 - Prompt definitions and output contracts in app/prompts/;
 - The active model configuration version;
-- LiteLLM fixed/tier/auto routing and runtime failover;
+- Fixed and tier routing and runtime failover;
 - Configured, requested and actual served model attribution;
 - Schema validation, telemetry and error classification.
 
@@ -600,9 +600,9 @@ Allowed status: NOT_STARTED, PLANNING, IN_PROGRESS, IN_REVIEW, MERGED, BLOCKED, 
 - **What shipped:**
   - **`EmbeddingService`** (`app/services/embeddings.py`):
     - Configured as the EMBEDDER worker's FIXED EMBEDDING model (seeded off).
-    - Served through LiteLLM `/v1/embeddings` via the instrumented client.
-    - Records the model that answered, input tokens and latency on the external call row, plus the cost LiteLLM
-      reported (NULL when none).
+    - Served through OpenRouter's `/embeddings` (LiteLLM before ADR-021 was revised) via the instrumented client.
+    - Records the model that answered, input tokens and latency on the external call row, plus the cost the
+      provider reported (NULL when none).
     - Checks every vector's size.
   - **Configuration checks:**
     - Apply refuses an unknown vector size, a chat model on the Embedder, an embedding model on a chat worker, and
@@ -643,7 +643,7 @@ Allowed status: NOT_STARTED, PLANNING, IN_PROGRESS, IN_REVIEW, MERGED, BLOCKED, 
   | Deterministic builder (today) | — | 1.0 over all sent | — | — | — | — | **26** across 8 jobs | — | — |
 
   Real-model recall was **not measured**: no reachable embedding model with credentials in this environment. Run
-  `scripts/rag_eval.py --litellm-url … --model … --dimensions …` before turning vectors on.
+  `scripts/rag_eval.py --model … --dimensions …` before turning vectors on.
 - **Review fixes (2026-10-16, independent review):**
   - Re-verifying a resume no longer deletes the AUTO tag extraction gave evidence extracted from it. Before, that
     evidence became untagged and reached every resume's jobs.
@@ -946,7 +946,7 @@ Allowed status: NOT_STARTED, PLANNING, IN_PROGRESS, IN_REVIEW, MERGED, BLOCKED, 
   - **Offline evaluation** (`scripts/agent_eval.py`, ADR-036): eight suites, versioned datasets, review gates; and
     `GET /api/monitoring/feedback` (human correction rate, recruiter outcomes apart).
   - **Export hardening:** OTP/opaque-token/cookie shapes refused at the projection and the wire, URL and header check,
-    LangSmith key pattern, exporter guard over `job_hunt_agent/`, `scripts/`, `sidecars/`.
+    LangSmith key pattern, exporter guard over `scripts/`, `sidecars/`.
 - New migrations, flags, APIs: migration `0063` (`llm_request_logs.retrieval_ms`, `retrieval_mode`); no flags;
   `/api/orchestration/jobs/{id}/journey`, `/api/monitoring/feedback`.
 - Architectural decisions and deviations: ADR-036. Deviation: the JD parser suite scores recorded outputs (a model is

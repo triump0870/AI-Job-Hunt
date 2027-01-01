@@ -82,9 +82,6 @@ from app.services.actors import (
     plan_runs,
 )
 from app.services.actors import catalog as actor_catalog
-from app.services.ai_config import STAGES as AI_STAGES
-from app.services.ai_config import is_free_model
-from app.services.ai_config import resolve as resolve_ai_config
 from app.services.application_inbox import service as inbox_service
 from app.services.application_inbox.classify import HUMAN_REPLY_TYPES
 from app.services.approval import ApprovalRefused
@@ -2937,14 +2934,7 @@ class PreferencesIn(BaseModel):
 
 @router.get("/api/preferences")
 def preferences_get(db: Session = Depends(get_user_db)):
-    config = resolve_ai_config(get_settings(), (setting_row(db).preferences or {}).get("ai") or {})
-    provider = config["llm_provider"]
-    stage_models = []
-    for stage, label in AI_STAGES:
-        model = "mock (no API calls)" if provider == "mock" else config["stage_models"][stage]
-        stage_models.append({"id": stage, "stage": label, "model": model, "source": config["stage_sources"][stage],
-                             "badge": "free" if is_free_model(provider, model) else "paid"})
-    return {**prefs(db), "stage_models": stage_models, "require_free": config["require_free"]}
+    return prefs(db)
 
 
 @router.put("/api/preferences")

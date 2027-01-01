@@ -19,7 +19,8 @@ from app.prompts.contracts import (
 # v3 adds model-routing aggregates (worker → model, auto-router tiers, escalation, fallback, inference share).
 # v4: job description parsing and recovery are their own stages (JD_PARSER, JD_RECOVERY) instead of OTHER.
 # v5: the auto router is gone; its tiers are past requests only and must not be recommended.
-AI_OPTIMIZATION_PROMPT_VERSION = "v5"
+# v6: one provider; no word about gateways or router tiers.
+AI_OPTIMIZATION_PROMPT_VERSION = "v6"
 AI_OPTIMIZATION_MARKER = "AI_OPTIMIZATION"
 __all__ = ["ADVISOR_STAGES", "AI_OPTIMIZATION_PROMPT_VERSION", "RECOMMENDATION_CATEGORIES",
            "RECOMMENDATION_PRIORITIES", "build_ai_optimization_prompt"]
@@ -47,12 +48,11 @@ the same workflow; an Apify actor whose runs often fail; searches that run far m
 jobs (compare runs and jobs_after_deduplication); and actors that consume reported compute or cost while
 returning little. Apify compute and cost are only present when Apify reported them, and null means unknown, not
 zero or free.""",
-    """USAGE AGGREGATES.routing covers requests made through the LiteLLM gateway: per worker (Ranker, Reviewer,
+    """USAGE AGGREGATES.routing covers each worker (Ranker, Reviewer,
 Inbox, …) the models it was configured with and the models that actually answered, its escalation rate (a second,
 stronger model was asked because the first answer was low-confidence, ambiguous or failed its schema), its
-fallback rate (LiteLLM answered from the fallback model after a timeout, rate limit or outage) and its share of total
-inference time. auto_router_tiers describes past requests only: that router no longer exists, so never recommend it.
-Recommend, for example, assigning a stronger tier
+fallback rate (a backup model answered after a timeout, rate limit or outage) and its share of total
+inference time. Recommend, for example, assigning a stronger tier
 directly when most requests escalate anyway, keeping a configuration that succeeds without escalation, or a cheaper
 first pass with escalation for a worker that dominates inference time. Name tiers and workers exactly as they
 appear in the data. These are recommendations for a person to apply in Settings → AI Models; never claim to have

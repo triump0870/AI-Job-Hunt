@@ -14,7 +14,13 @@ from app import auth
 from app.auth import CurrentUser
 from app.db import SessionLocal
 from app.main import app
-from app.models import AIOptimizationReport, AIOptimizationTask, AppSetting, CandidateProfile, LLMRequestLog
+from app.models import (
+    AIOptimizationReport,
+    AIOptimizationTask,
+    AppSetting,
+    CandidateProfile,
+    LLMRequestLog,
+)
 from app.prompts import PROMPT_VERSIONS
 from app.prompts.ai_optimization import AI_OPTIMIZATION_PROMPT_VERSION, build_ai_optimization_prompt
 from app.services import ai_advisor, model_catalog, monitoring
@@ -312,7 +318,7 @@ def test_running_an_analysis_changes_no_configuration(user_id, monkeypatch):
 
 def test_the_advisor_prompt_lives_in_app_prompts():
     prompt = build_ai_optimization_prompt({"totals": {"requests": 3}}, [{"category": "COST"}])
-    assert PROMPT_VERSIONS["ai_optimization"] == AI_OPTIMIZATION_PROMPT_VERSION == "v5"
+    assert PROMPT_VERSIONS["ai_optimization"] == AI_OPTIMIZATION_PROMPT_VERSION == "v6"
     assert prompt.user.startswith("AI_OPTIMIZATION") and prompt.name == "ai_optimization"
     assert "cannot and must never claim to change model configuration" in " ".join(prompt.system.split())
     for field in ("title", "category", "priority", "finding", "evidence", "recommended_change", "expected_benefit",

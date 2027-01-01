@@ -1,15 +1,15 @@
-"""The model market: which models are on offer, on which platforms, what they cost and how they perform.
+"""The model market: which models OpenRouter offers, what they cost and how they perform.
 
-    web catalogs (cached)  OpenRouter, LiteLLM's price list, Artificial Analysis, Groq, Ollama Cloud, local Ollama
-    your account (live)    the gateway's models and health, and what your own requests measured (7 days)
-    → catalog()            one row per platform and model, every figure with the source it came from
+    web catalogs (cached)  OpenRouter's model lists, Artificial Analysis benchmarks
+    your account (live)    the models in your catalog, their health, and what your own requests measured (7 days)
+    → catalog()            one row per model, every figure with the source it came from
     → rank()               deterministic suggestions for a worker or a use case, compared with what it uses now
 
 Read-only, and it only suggests: changing a worker's model still goes through AI Orchestration's draft → preview →
 apply. Nothing here calls a model; catalog text from the web is data and is truncated.
 
 Unknown stays unknown: a price, latency or quality score that no source reported is None, never estimated from a
-model's name. Rows from different sources are joined only on an exact normalized key (`model_key`, `base_name`), and
+model's name. Rows from different sources are joined only on an exact normalized key (`MarketModel.key`, `base_name`), and
 each row lists the sources that contributed. Fetches go through the instrumented client (Monitoring → External APIs);
 a failed refresh keeps the last good copy and says it is stale. Never raises to the caller: a source that fails is
 reported in `sources()`.
@@ -22,14 +22,13 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import httpx
 
-from app.services import token_pacing
 from app.services.external_api import external_client
 from app.settings import get_settings
 
@@ -39,11 +38,9 @@ if TYPE_CHECKING:
 log = logging.getLogger("jobhunt.model_market")
 
 OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
+OPENROUTER_EMBEDDING_MODELS = "https://openrouter.ai/api/v1/embeddings/models"
 OPENROUTER_ENDPOINTS = "https://openrouter.ai/api/v1/models/{author}/{slug}/endpoints"
-LITELLM_PRICES = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 ARTIFICIAL_ANALYSIS = "https://artificialanalysis.ai/api/v2/data/llms/models"
-GROQ_MODELS = "https://api.groq.com/openai/v1/models"
-OLLAMA_CLOUD_TAGS = "https://ollama.com/api/tags"
 
 MILLION = 1_000_000
 TELEMETRY_DAYS = 7
@@ -53,11 +50,6 @@ DESCRIPTION_LIMIT = 300
 ENDPOINTS_LIMIT = 10
 # Errors that say nothing about a model (app.services.model_health.NOT_HEALTH).
 NOT_HEALTH = ("CONFIGURATION", "CONTEXT_OVERFLOW")
-
-# LiteLLM provider prefixes that name a platform, not part of the model's own id ("groq/openai/gpt-oss-120b").
-PLATFORM_PREFIXES = {"openrouter", "groq", "ollama", "ollama_chat", "openai", "anthropic", "gemini", "vertex_ai",
-                     "bedrock", "azure", "mistral", "deepseek", "together_ai", "fireworks_ai", "xai", "cerebras",
-                     "perplexity", "cohere", "sambanova", "nvidia_nim", "deepinfra", "hosted_vllm"}
 
 OBJECTIVES: dict[str, dict[str, float]] = {
     "balanced": {"cost": 0.25, "latency": 0.2, "quality": 0.25, "reliability": 0.2, "schema": 0.1},
@@ -79,14 +71,12 @@ def utcnow() -> datetime:
 
 @dataclass
 class MarketModel:
-    platform: str  # where it is served: openrouter, groq, ollama_cloud, ollama_local, openai, … or gateway
-    model_id: str  # the platform's own id, without the platform prefix
+    model_id: str  # OpenRouter's id, author/slug
     name: str | None = None
     input_per_million: float | None = None
     output_per_million: float | None = None
     cached_input_per_million: float | None = None
     free: bool | None = None
-    pricing_note: str | None = None
     context_window: int | None = None
     max_output_tokens: int | None = None
     structured_output: bool | None = None
@@ -97,67 +87,37 @@ class MarketModel:
     tokens_per_second: float | None = None  # web: Artificial Analysis median output speed
     quality_index: float | None = None  # web: Artificial Analysis intelligence index
     uptime_pct: float | None = None  # web: OpenRouter endpoints, last 30 minutes
-    active: bool | None = None  # the platform lists it as served right now
+    active: bool | None = None  # OpenRouter lists it as served right now
     description: str | None = None
-    parameter_size: str | None = None
-    created: int | None = None  # when the platform first listed it (OpenRouter's `created`, epoch seconds)
-    # Your gateway and your own requests
-    in_gateway: bool = False
-    gateway_names: list[str] = field(default_factory=list)
-    gateway_health: str | None = None
+    created: int | None = None  # when OpenRouter first listed it (epoch seconds)
+    # Your catalog and your own requests
+    in_catalog: bool = False
+    health: str | None = None
     resting: bool = False
     used_by: list[str] = field(default_factory=list)
     observed: dict[str, Any] | None = None  # every worker's requests together
     observed_by_worker: dict[str, dict[str, Any]] | None = None  # each worker's own: what a worker's ranking uses
-    observed_tpm_limit: int | None = None
     sources: list[str] = field(default_factory=list)
 
     @property
-    def key(self) -> tuple[str, str]:
-        return self.platform, model_key(self.model_id)
+    def key(self) -> str:
+        return self.model_id.strip().lower()
+
+    @property
+    def author(self) -> str:
+        """Who made it: "qwen" for qwen/qwen3-next-80b:free."""
+        return self.key.partition("/")[0]
 
     def public(self) -> dict[str, Any]:
         # Unknown (None) and empty fields are left out; a zero price is a fact and stays.
-        out = {k: v for k, v in asdict(self).items()
-               if not (v is None or v == [] or (v is False and k in ("resting",)))}
-        out["id"] = f"{self.platform}/{self.model_id}"
-        return out
-
-
-def model_key(model_id: str | None) -> str:
-    """The id a platform serves a model under, normalized only in case: no fuzzy matching."""
-    return (model_id or "").strip().lower()
+        return {"id": self.model_id, **{k: v for k, v in asdict(self).items()
+                                        if not (v is None or v == [] or (v is False and k == "resting"))}}
 
 
 def base_name(model_id: str | None) -> str:
-    """The model itself, across platforms ("openai/gpt-oss-120b", "gpt-oss:120b-cloud" → "gpt-oss-120b"). Used only to
+    """The model itself, without its author or variant ("openai/gpt-oss-120b:free" → "gpt-oss-120b"). Used only to
     attach model-level facts (benchmark quality and speed) and always reported, so a join can be checked."""
-    name = model_key(model_id).rsplit("/", 1)[-1]
-    for suffix in (":free", ":cloud", "-cloud"):
-        name = name.removesuffix(suffix)
-    return name.replace(":", "-")
-
-
-def split_platform(name: str) -> tuple[str | None, str]:
-    """("groq", "openai/gpt-oss-120b") for "groq/openai/gpt-oss-120b"; (None, name) without a platform prefix."""
-    head, _, rest = name.partition("/")
-    if rest and head.lower() in PLATFORM_PREFIXES:
-        return head.lower(), rest
-    return None, name
-
-
-def ollama_platform(name: str) -> str:
-    """Ollama serves hosted models (":cloud", "-cloud") and models on your own machine under one API."""
-    lowered = name.lower()
-    return "ollama_cloud" if lowered.endswith((":cloud", "-cloud")) else "ollama_local"
-
-
-def ollama_cloud_id(name: str) -> str:
-    lowered = name
-    for suffix in (":cloud", "-cloud"):
-        if lowered.lower().endswith(suffix):
-            return lowered[: -len(suffix)]
-    return lowered
+    return (model_id or "").strip().lower().rsplit("/", 1)[-1].removesuffix(":free").replace(":", "-")
 
 
 def _num(value: Any) -> float | None:
@@ -204,7 +164,7 @@ def parse_openrouter(body: Any) -> list[MarketModel]:
         free = (True if item["id"].endswith(":free") or (input_price == 0 and output_price == 0)
                 else False if input_price is not None and output_price is not None else None)
         out.append(MarketModel(
-            platform="openrouter", model_id=item["id"], name=_text(item.get("name"), 120),
+            model_id=item["id"], name=_text(item.get("name"), 120),
             input_per_million=input_price, output_per_million=output_price,
             cached_input_per_million=_per_million(pricing.get("input_cache_read")), free=free,
             context_window=_int(item.get("context_length")) or _int(top.get("context_length")),
@@ -215,41 +175,6 @@ def parse_openrouter(body: Any) -> list[MarketModel]:
             vision=("image" in modalities) if isinstance(modalities, list) else None,
             active=True, description=_text(item.get("description")), created=_int(item.get("created")),
             sources=["openrouter"]))
-    return out
-
-
-def parse_litellm_prices(body: Any) -> list[MarketModel]:
-    out = []
-    for name, item in (body.items() if isinstance(body, dict) else []):
-        if name == "sample_spec" or not isinstance(item, dict) or item.get("mode") not in (None, "chat", "responses"):
-            continue
-        provider = item.get("litellm_provider")
-        if not isinstance(provider, str) or not provider:
-            continue
-        prefix, model_id = split_platform(name)
-        platform = provider.lower()
-        if platform in ("ollama", "ollama_chat"):
-            platform = ollama_platform(model_id)
-            model_id = ollama_cloud_id(model_id) if platform == "ollama_cloud" else model_id
-        elif prefix and prefix != platform and prefix not in ("openai",):
-            model_id = name  # an id that carries another platform's prefix is kept whole
-        input_price = _per_million(item.get("input_cost_per_token"))
-        output_price = _per_million(item.get("output_cost_per_token"))
-        out.append(MarketModel(
-            platform=platform, model_id=model_id,
-            input_per_million=input_price, output_per_million=output_price,
-            cached_input_per_million=_per_million(item.get("cache_read_input_token_cost")),
-            free=True if input_price == 0 and output_price == 0 else
-            (False if input_price is not None and output_price is not None and (input_price or output_price) else None),
-            context_window=_int(item.get("max_input_tokens")),
-            max_output_tokens=_int(item.get("max_output_tokens")) or _int(item.get("max_tokens")),
-            structured_output=item.get("supports_response_schema") if isinstance(
-                item.get("supports_response_schema"), bool) else None,
-            tools=item.get("supports_function_calling") if isinstance(
-                item.get("supports_function_calling"), bool) else None,
-            reasoning=item.get("supports_reasoning") if isinstance(item.get("supports_reasoning"), bool) else None,
-            vision=item.get("supports_vision") if isinstance(item.get("supports_vision"), bool) else None,
-            sources=["litellm_prices"]))
     return out
 
 
@@ -289,58 +214,6 @@ def parse_artificial_analysis(body: Any) -> dict[str, Benchmark]:
     return {k: v for k, v in seen.items() if v is not None}
 
 
-def parse_groq(body: Any) -> list[MarketModel]:
-    out = []
-    for item in (body or {}).get("data") or [] if isinstance(body, dict) else []:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            continue
-        out.append(MarketModel(
-            platform="groq", model_id=item["id"], name=item["id"],
-            context_window=_int(item.get("context_window")), max_output_tokens=_int(item.get("max_completion_tokens")),
-            active=item.get("active") if isinstance(item.get("active"), bool) else None,
-            pricing_note=None, sources=["groq"]))
-    return out
-
-
-def parse_ollama_cloud(body: Any) -> list[MarketModel]:
-    out = []
-    for item in (body or {}).get("models") or [] if isinstance(body, dict) else []:
-        if not isinstance(item, dict):
-            continue
-        name = item.get("name") or item.get("model")
-        if not isinstance(name, str) or not name:
-            continue
-        details = item.get("details") if isinstance(item.get("details"), dict) else {}
-        out.append(_ollama_row("ollama_cloud", ollama_cloud_id(name), details, item.get("capabilities"),
-                               "ollama_cloud"))
-    return out
-
-
-def parse_ollama_local(tags: dict[str, dict[str, Any]]) -> list[MarketModel]:
-    """Rows from app.services.litellm_client.ollama_tags. A cloud model your Ollama lists is still a cloud model."""
-    out = []
-    for name, facts in (tags or {}).items():
-        platform = ollama_platform(name)
-        row = _ollama_row(platform, ollama_cloud_id(name) if platform == "ollama_cloud" else name,
-                          {"parameter_size": facts.get("parameter_size")}, facts.get("capabilities"), "ollama_local")
-        row.context_window = _int(facts.get("context_length"))
-        out.append(row)
-    return out
-
-
-def _ollama_row(platform: str, model_id: str, details: dict[str, Any], capabilities: Any, source: str) -> MarketModel:
-    caps = {c for c in capabilities or [] if isinstance(c, str)} if isinstance(capabilities, list) else None
-    local = platform == "ollama_local"
-    return MarketModel(
-        platform=platform, model_id=model_id, name=model_id,
-        input_per_million=0.0 if local else None, output_per_million=0.0 if local else None, free=True if local else None,
-        pricing_note=("runs on your own hardware" if local else
-                      "Ollama Cloud is a subscription with usage caps, not priced per token"),
-        tools=("tools" in caps) if caps else None, reasoning=("thinking" in caps) if caps else None,
-        vision=("vision" in caps) if caps else None, parameter_size=_text(details.get("parameter_size"), 20),
-        active=True, sources=[source])
-
-
 def parse_openrouter_endpoints(body: Any) -> list[dict[str, Any]]:
     """Per-provider facts for one OpenRouter model, as reported; a figure it does not report is None."""
     data = body.get("data") if isinstance(body, dict) else None
@@ -373,29 +246,7 @@ def parse_openrouter_endpoints(body: Any) -> list[dict[str, Any]]:
     return out
 
 
-# ───────────── merging: pure ─────────────
-
-FILL = ("name", "input_per_million", "output_per_million", "cached_input_per_million", "free", "pricing_note",
-        "context_window", "max_output_tokens", "structured_output", "tools", "reasoning", "vision", "active",
-        "description", "parameter_size")
-
-
-def merge(*groups: Iterable[MarketModel]) -> dict[tuple[str, str], MarketModel]:
-    """One row per (platform, model id). Earlier groups win a figure; later ones only fill what is still unknown."""
-    rows: dict[tuple[str, str], MarketModel] = {}
-    for group in groups:
-        for row in group:
-            known = rows.get(row.key)
-            if known is None:
-                rows[row.key] = replace(row, sources=list(row.sources), gateway_names=list(row.gateway_names),
-                                        used_by=list(row.used_by))
-                continue
-            for name in FILL:
-                if getattr(known, name) is None and getattr(row, name) is not None:
-                    setattr(known, name, getattr(row, name))
-            known.sources += [s for s in row.sources if s not in known.sources]
-    return rows
-
+# ───────────── benchmarks: pure ─────────────
 
 def attach_benchmarks(rows: Iterable[MarketModel], benchmarks: dict[str, Benchmark]) -> None:
     for row in rows:
@@ -417,6 +268,7 @@ class PickCriteria:
     limit: int = 25
     free: bool = False
     structured: bool = False
+    embedding: bool = False  # the embedding models OpenRouter lists, instead of the chat ones
 
 
 def average_price(row: MarketModel) -> float | None:
@@ -485,9 +337,8 @@ def reset_cache() -> None:
         _endpoints.clear()
 
 
-LABELS = {"openrouter": "OpenRouter models API", "litellm_prices": "LiteLLM price list",
-          "artificial_analysis": "Artificial Analysis benchmarks", "groq": "Groq models API",
-          "ollama_cloud": "Ollama Cloud catalog", "ollama_local": "Your local Ollama"}
+LABELS = {"openrouter": "OpenRouter models API", "openrouter_embeddings": "OpenRouter embedding models",
+          "artificial_analysis": "Artificial Analysis benchmarks"}
 
 
 def _get_json(provider: str, operation: str, url: str, *, user_id: int | None, headers: dict[str, str] | None = None,
@@ -504,42 +355,24 @@ def _fetchers(user_id: int | None) -> dict[str, tuple[bool, Callable[[], Any], C
     """source → (configured, fetch, count)."""
     settings = get_settings()
 
-    def bearer(key: str | None) -> dict[str, str] | None:
-        return {"Authorization": f"Bearer {key}"} if key else None
-
-    def local() -> Any:
-        from app.services.litellm_client import ollama_tags
-
-        tags = ollama_tags(settings.ollama_base_url, user_id=user_id)
-        if not tags:
-            raise RuntimeError(f"no models listed by the Ollama server at {settings.ollama_base_url} (is it running?)")
-        return tags
-
     return {
         "openrouter": (True, lambda: _get_json("OPENROUTER_CATALOG", "list_models", OPENROUTER_MODELS,
                                                user_id=user_id), lambda d: len(parse_openrouter(d))),
-        "litellm_prices": (True, lambda: _get_json("LITELLM_PRICES", "price_list", LITELLM_PRICES, user_id=user_id,
-                                                   timeout=30), lambda d: len(d) if isinstance(d, dict) else 0),
+        "openrouter_embeddings": (True, lambda: _get_json("OPENROUTER_CATALOG", "list_embedding_models",
+                                                          OPENROUTER_EMBEDDING_MODELS, user_id=user_id),
+                                  lambda d: len(parse_openrouter(d))),
         "artificial_analysis": (bool(settings.artificial_analysis_api_key),
                                 lambda: _get_json("ARTIFICIAL_ANALYSIS", "list_models", ARTIFICIAL_ANALYSIS,
                                                   user_id=user_id,
                                                   headers={"x-api-key": settings.artificial_analysis_api_key or ""}),
                                 lambda d: len(parse_artificial_analysis(d))),
-        "groq": (bool(settings.groq_api_key),
-                 lambda: _get_json("GROQ_CATALOG", "list_models", GROQ_MODELS, user_id=user_id,
-                                   headers=bearer(settings.groq_api_key)), lambda d: len(parse_groq(d))),
-        "ollama_cloud": (True, lambda: _get_json("OLLAMA_CLOUD_CATALOG", "list_models", OLLAMA_CLOUD_TAGS,
-                                                 user_id=user_id, headers=bearer(settings.ollama_api_key)),
-                         lambda d: len(parse_ollama_cloud(d))),
-        "ollama_local": (bool(settings.ollama_base_url), local, lambda d: len(d) if isinstance(d, dict) else 0),
     }
 
 
 def _describe(name: str, exc: BaseException) -> str:
     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
     if status in (401, 403):
-        key = {"ollama_cloud": "OLLAMA_API_KEY", "groq": "GROQ_API_KEY",
-               "artificial_analysis": "ARTIFICIAL_ANALYSIS_API_KEY"}.get(name)
+        key = "ARTIFICIAL_ANALYSIS_API_KEY" if name == "artificial_analysis" else None
         return f"refused ({status})" + (f": needs {key} in .env" if key else "")
     if status:
         return f"answered HTTP {status}"
@@ -559,7 +392,7 @@ def load(user_id: int | None, names: Iterable[str] | None = None, *, refresh: bo
         configured, fetch, count = fetchers[name]
         with _lock:
             state = _states.setdefault(name, SourceState(name, LABELS[name]))
-        state.configured, state.enabled = configured, settings.model_market_enabled or name == "ollama_local"
+        state.configured, state.enabled = configured, settings.model_market_enabled
         if not (state.configured and state.enabled):
             state.error = None if state.configured else "not configured"
             out[name] = state
@@ -623,7 +456,7 @@ def shortlist(rows: list[MarketModel], c: Constraints, r: Requirements | None, n
         MarketModel]:
     """The OpenRouter candidates worth an uptime lookup before ranking: those passing the filters with a known cost,
     spread evenly over the price range. Bounded, so a suggestion makes at most `n` extra requests."""
-    picked = [row for row in rows if row.platform == "openrouter" and row.uptime_pct is None and matches(row, c, r)[0]]
+    picked = [row for row in rows if row.uptime_pct is None and matches(row, c, r)[0]]
     priced = sorted((row for row in picked if cost_per_request(row, r) is not None),
                     key=lambda row: (cost_per_request(row, r), row.model_id))
     if len(priced) <= n:
@@ -647,7 +480,7 @@ def enrich_uptime(rows: list[MarketModel], c: Constraints, r: Requirements | Non
     return filled
 
 
-# ───────────── your account: gateway and telemetry ─────────────
+# ───────────── your account: catalog and telemetry ─────────────
 
 def _percentile(values: list[float], pct: float) -> float | None:
     from app.services.model_health import percentile
@@ -656,20 +489,19 @@ def _percentile(values: list[float], pct: float) -> float | None:
 
 
 def telemetry(db: Session, user_id: int, *, now: datetime | None = None) -> dict[str, Any]:
-    """What this account's own gateway requests measured over the last week: per model and per worker. Bounded, and
+    """What this account's own requests measured over the last week: per model and per worker. Bounded, and
     filtered by user_id explicitly (telemetry is not tenancy-filtered automatically)."""
     from sqlalchemy import or_, select
 
     from app.models import LLMRequestLog
-    from app.services import llm_telemetry
 
     since = (now or utcnow()) - timedelta(days=TELEMETRY_DAYS)
     rows = db.execute(select(
         LLMRequestLog.requested_model, LLMRequestLog.worker_type, LLMRequestLog.status, LLMRequestLog.error_type,
         LLMRequestLog.latency_ms, LLMRequestLog.input_tokens, LLMRequestLog.output_tokens,
         LLMRequestLog.estimated_cost, LLMRequestLog.cost_source, LLMRequestLog.structured_output_valid,
-        LLMRequestLog.fallback_used,
-    ).where(LLMRequestLog.user_id == user_id, llm_telemetry.catalog_model(LLMRequestLog), LLMRequestLog.created_at >= since,
+    ).where(LLMRequestLog.user_id == user_id, LLMRequestLog.provider == "openrouter",
+            LLMRequestLog.created_at >= since,
             LLMRequestLog.requested_model.is_not(None),
             or_(LLMRequestLog.cost_source.is_(None), LLMRequestLog.cost_source != "not_sent"))
         .order_by(LLMRequestLog.created_at.desc()).limit(TELEMETRY_MAX_ROWS)).all()
@@ -697,9 +529,7 @@ def telemetry(db: Session, user_id: int, *, now: datetime | None = None) -> dict
 
 
 def _summary(items: list[Any]) -> dict[str, Any]:
-    # An answer a LiteLLM fallback gave did not come from the requested model: it counts against it, and its
-    # latency and cost are the fallback's, not this model's (as model_health.summarize counts it).
-    ok = [r for r in items if r.status == "SUCCEEDED" and not getattr(r, "fallback_used", None)]
+    ok = [r for r in items if r.status == "SUCCEEDED"]
     latencies = [r.latency_ms for r in ok if r.latency_ms is not None]
     judged = [r.structured_output_valid for r in items if r.structured_output_valid is not None]
     costs = [float(r.estimated_cost) for r in ok if r.estimated_cost is not None and r.cost_source != "unknown"]
@@ -719,12 +549,12 @@ def _tokens(items: list[Any]) -> dict[str, Any]:
             "p50_input_tokens": _percentile(ins, 50), "p50_output_tokens": _percentile(outs, 50)}
 
 
-def gateway_rows(db: Session, user_id: int, measured: dict[str, Any],
-                 by_worker: dict[str, dict[str, Any]] | None = None) -> list[MarketModel]:
-    """This account's gateway models as rows on the platform that serves them, with what your requests measured."""
+def own_rows(db: Session, user_id: int, measured: dict[str, Any],
+             by_worker: dict[str, dict[str, Any]] | None = None) -> list[MarketModel]:
+    """The chat models in this account's catalog, with who uses them and what your requests measured."""
     from sqlalchemy import select
 
-    from app.models import AIModel, ProviderRateWindow
+    from app.models import AIModel
     from app.services import model_health, model_resolution
 
     models = db.scalars(select(AIModel).where(AIModel.user_id == user_id, AIModel.removed_at.is_(None),
@@ -735,53 +565,31 @@ def gateway_rows(db: Session, user_id: int, measured: dict[str, Any],
         resolved = model_resolution.resolve(snapshot, worker)
         for name in {resolved.model, *resolved.chain()} - {None}:
             users[name].append(worker)
-    windows = {row.provider: row.tokens_limit for row in db.scalars(
-        select(ProviderRateWindow).where(ProviderRateWindow.user_id == user_id).limit(500)).all()}
-    out = []
-    for m in models:
-        if m.model_type == "EMBEDDING":
-            continue
-        provider = (m.provider or "").lower()
-        underlying = m.underlying_model or m.litellm_model_name
-        if provider in ("ollama", "ollama_chat"):
-            platform = ollama_platform(underlying)
-            model_id = ollama_cloud_id(underlying) if platform == "ollama_cloud" else underlying
-        elif provider and provider != "litellm":
-            platform, model_id = provider, underlying
-        else:  # a model whose provider nobody reported: only the gateway knows it
-            platform, model_id = "gateway", m.litellm_model_name
-        out.append(MarketModel(
-            platform=platform, model_id=model_id, name=m.display_name or m.litellm_model_name,
-            context_window=m.context_window, max_output_tokens=m.max_output_tokens,
-            structured_output=m.supports_structured_output, tools=m.supports_tools, reasoning=m.supports_reasoning,
-            vision=m.supports_vision, in_gateway=True, gateway_names=[m.litellm_model_name],
-            gateway_health=m.health_status, resting=model_health.resting(user_id, m.litellm_model_name),
-            used_by=sorted(users.get(m.litellm_model_name, [])), observed=measured.get(m.litellm_model_name),
-            observed_by_worker=(by_worker or {}).get(m.litellm_model_name),
-            observed_tpm_limit=windows.get(token_pacing.model_key(m.litellm_model_name)),
-            pricing_note=("Ollama Cloud is a subscription with usage caps, not priced per token"
-                          if platform == "ollama_cloud" else None), sources=["gateway"]))
-    return out
+    return [MarketModel(
+        model_id=m.model_name, name=m.display_name or m.model_name, context_window=m.context_window,
+        max_output_tokens=m.max_output_tokens, structured_output=m.supports_structured_output, tools=m.supports_tools,
+        reasoning=m.supports_reasoning, vision=m.supports_vision, in_catalog=True, health=m.health_status,
+        resting=model_health.resting(user_id, m.model_name), used_by=sorted(users.get(m.model_name, [])),
+        observed=measured.get(m.model_name), observed_by_worker=(by_worker or {}).get(m.model_name),
+        sources=["your_catalog"]) for m in models if m.model_type != "EMBEDDING"]
 
 
-def _attach_gateway(rows: dict[tuple[str, str], MarketModel], gateway: list[MarketModel]) -> None:
-    for g in gateway:
-        known = rows.get(g.key)
-        if known is None:
-            rows[g.key] = g
+# What OpenRouter says now wins; your catalog fills what it does not state.
+FILL = ("name", "context_window", "max_output_tokens", "structured_output", "tools", "reasoning", "vision")
+
+
+def _attach_own(rows: dict[str, MarketModel], own: list[MarketModel]) -> None:
+    for mine in own:
+        listed = rows.get(mine.key)
+        if listed is None:
+            rows[mine.key] = mine
             continue
-        for name in FILL:  # what the web says wins for prices; the gateway fills capabilities it reported
-            if getattr(known, name) is None and getattr(g, name) is not None:
-                setattr(known, name, getattr(g, name))
-        known.in_gateway = True
-        known.gateway_names += [n for n in g.gateway_names if n not in known.gateway_names]
-        known.gateway_health = known.gateway_health or g.gateway_health
-        known.resting = known.resting or g.resting
-        known.used_by = sorted({*known.used_by, *g.used_by})
-        known.observed = known.observed or g.observed  # several gateway names for one model: the first measured
-        known.observed_by_worker = known.observed_by_worker or g.observed_by_worker
-        known.observed_tpm_limit = known.observed_tpm_limit or g.observed_tpm_limit
-        known.sources.append("gateway")
+        for name in FILL:
+            if getattr(listed, name) is None:
+                setattr(listed, name, getattr(mine, name))
+        for name in ("in_catalog", "health", "resting", "used_by", "observed", "observed_by_worker"):
+            setattr(listed, name, getattr(mine, name))
+        listed.sources += mine.sources
 
 
 # ───────────── the catalog ─────────────
@@ -801,17 +609,14 @@ def catalog(db: Session, user_id: int, *, refresh: bool = False, cached_only: bo
         state = states.get(name)
         return state.data if state is not None and state.enabled and state.configured else None
 
-    # Order is precedence: a platform's own API beats the price list for what it reports about itself.
-    rows = merge(parse_openrouter(data("openrouter")), parse_groq(data("groq")),
-                 parse_ollama_cloud(data("ollama_cloud")), parse_ollama_local(data("ollama_local") or {}),
-                 parse_litellm_prices(data("litellm_prices")))
+    rows = {row.key: row for row in parse_openrouter(data("openrouter"))}
     benchmarks = parse_artificial_analysis(data("artificial_analysis"))
     measured: dict[str, Any] = {"models": {}, "model_workers": {}, "workers": {}, "days": TELEMETRY_DAYS}
     try:
         measured = telemetry(db, user_id)
-        _attach_gateway(rows, gateway_rows(db, user_id, measured["models"], measured["model_workers"]))
+        _attach_own(rows, own_rows(db, user_id, measured["models"], measured["model_workers"]))
     except Exception:
-        log.warning("model market could not read this account's gateway or telemetry", exc_info=True)
+        log.warning("model market could not read this account's catalog or telemetry", exc_info=True)
     attach_benchmarks(rows.values(), benchmarks)
     return Catalog(list(rows.values()), [s.public() for s in states.values()], measured, bool(benchmarks))
 
@@ -821,7 +626,7 @@ def catalog(db: Session, user_id: int, *, refresh: bool = False, cached_only: bo
 @dataclass(frozen=True)
 class Constraints:
     query: str | None = None
-    providers: tuple[str, ...] = ()
+    providers: tuple[str, ...] = ()  # model authors, the first part of the id
     exclude_providers: tuple[str, ...] = ()
     free_only: bool = False
     min_context: int | None = None
@@ -830,7 +635,7 @@ class Constraints:
     needs_reasoning: bool = False
     max_input_cost_per_million: float | None = None
     max_cost_per_request: float | None = None
-    in_gateway_only: bool = False
+    in_catalog_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -844,25 +649,19 @@ class Requirements:
     basis: str = "none"  # "telemetry" (your requests) | "registry" | "none"
 
 
-def _platform_matches(platform: str, wanted: Iterable[str]) -> bool:
-    platform = platform.lower()
-    return any(platform == w or platform.startswith(w + "_") or (w == "ollama" and platform.startswith("ollama"))
-               for w in (x.lower().strip() for x in wanted if x))
-
-
 def matches(row: MarketModel, c: Constraints, r: Requirements | None = None) -> tuple[bool, list[str]]:
     """Whether a row passes the hard filters, and the notes on requirements it might not meet (unknown support).
     Only a *known* shortfall excludes: unknown is kept and said."""
     notes: list[str] = []
-    if c.query and c.query.lower() not in f"{row.platform}/{row.model_id} {row.name or ''}".lower():
+    if c.query and c.query.lower() not in f"{row.model_id} {row.name or ''}".lower():
         return False, notes
-    if c.providers and not _platform_matches(row.platform, c.providers):
+    if c.providers and row.author not in c.providers:
         return False, notes
-    if c.exclude_providers and _platform_matches(row.platform, c.exclude_providers):
+    if row.author in c.exclude_providers:
         return False, notes
     if c.free_only and row.free is not True:
         return False, notes
-    if c.in_gateway_only and not row.in_gateway:
+    if c.in_catalog_only and not row.in_catalog:
         return False, notes
     need_context = max(c.min_context or 0, (r.min_context if r else None) or 0)
     if need_context:
@@ -954,7 +753,7 @@ def rank(rows: list[MarketModel], objective: str, c: Constraints, r: Requirement
     candidates: list[tuple[MarketModel, list[str]]] = []
     for row in rows:
         if row.active is False:
-            continue  # the platform says it is not served now: never suggested (search still lists it)
+            continue  # OpenRouter says it is not served now: never suggested (search still lists it)
         ok, notes = matches(row, c, r)
         if ok:
             candidates.append((row, notes))
@@ -971,10 +770,10 @@ def rank(rows: list[MarketModel], objective: str, c: Constraints, r: Requirement
             continue
         raw = sum(weights[m] * known[m] for m in known) / sum(weights[m] for m in known)
         scored.append((round(100 * raw * (0.5 + 0.5 * known_weight), 1), entry))
-    # Ties: more metrics known, then your gateway's own, then more context, then the id (stable).
-    scored.sort(key=lambda s: (-s[0], -len(s[1][3]), not s[1][0].in_gateway, -(s[1][0].context_window or 0),
-                               s[1][0].platform, s[1][0].model_id))
-    insufficient.sort(key=lambda e: (-e[4], not e[0].in_gateway, e[0].platform, e[0].model_id))
+    # Ties: more metrics known, then your catalog's own, then more context, then the id (stable).
+    scored.sort(key=lambda s: (-s[0], -len(s[1][3]), not s[1][0].in_catalog, -(s[1][0].context_window or 0),
+                               s[1][0].model_id))
+    insufficient.sort(key=lambda e: (-e[4], not e[0].in_catalog, e[0].model_id))
     top = [_suggestion(row, notes, vals, known, kw, score, r, weights, free_quota_429s)
            for score, (row, notes, vals, known, kw) in scored[:limit]]
     notes = []
@@ -988,7 +787,7 @@ def rank(rows: list[MarketModel], objective: str, c: Constraints, r: Requirement
 
 
 def _brief(row: MarketModel, known_weight: float) -> dict[str, Any]:
-    return {"id": f"{row.platform}/{row.model_id}", "in_gateway": row.in_gateway,
+    return {"id": row.model_id, "in_catalog": row.in_catalog,
             "coverage": round(known_weight, 2), "why": "too few of this objective's metrics are known to rank it"}
 
 
@@ -1001,25 +800,25 @@ def _suggestion(row: MarketModel, notes: list[str], values: dict[str, float | No
                for m, v in sorted(known.items(), key=lambda kv: -weights[kv[0]])]
     reasons += [f"{m} unknown" for m in weights if m not in known]
     if row.resting:
-        notes = [*notes, "RESTING_IN_YOUR_GATEWAY"]
-    if row.platform == "openrouter" and row.model_id.endswith(":free"):
+        notes = [*notes, "RESTING"]
+    if row.model_id.endswith(":free"):
         # OpenRouter's free models share one daily request quota per account ("free-models-per-day").
         notes = [*notes, "SHARES_OPENROUTER_FREE_DAILY_QUOTA"]
         if free_quota_429s:
             reasons.append(f"your account hit OpenRouter's free daily quota {free_quota_429s} times in "
                            f"{TELEMETRY_DAYS} days; this model draws on the same quota")
     return {
-        "id": f"{row.platform}/{row.model_id}", "platform": row.platform, "model_id": row.model_id, "name": row.name,
+        "id": row.model_id, "name": row.name,
         "score": score, "coverage": f"{len(known)} of {len(weights)} metrics known",
         "cost_per_request_usd": cost, "cost_per_1k_requests_usd": round(cost * 1000, 4) if cost is not None else None,
         "input_per_million": row.input_per_million, "output_per_million": row.output_per_million,
-        "free": row.free, "pricing_note": row.pricing_note,
+        "free": row.free,
         "latency_seconds": latency, "latency_source": latency_source, "ttft_seconds": row.ttft_seconds,
         "tokens_per_second": row.tokens_per_second, "quality_index": row.quality_index, "uptime_pct": row.uptime_pct,
         "context_window": row.context_window, "structured_output": row.structured_output, "tools": row.tools,
         "reasoning": row.reasoning, "observed": observed_for(row, r) or None,
-        "observed_tpm_limit": row.observed_tpm_limit, "active": row.active,
-        "in_gateway": row.in_gateway, "gateway_names": row.gateway_names, "used_by": row.used_by,
+        "active": row.active,
+        "in_catalog": row.in_catalog, "used_by": row.used_by,
         "reasons": reasons, "flags": notes, "sources": row.sources,
     }
 
@@ -1051,12 +850,12 @@ def current_model(rows: list[MarketModel], user_id: int, worker_type: str, r: Re
     resolved = model_resolution.get(user_id, worker_type)
     if not resolved.model:
         return None
-    row = next((x for x in rows if resolved.model in x.gateway_names), None)
+    row = next((x for x in rows if x.key == resolved.model.lower()), None)
     if row is None:
-        return {"gateway_name": resolved.model, "known": False}
+        return {"id": resolved.model, "known": False}
     cost = cost_per_request(row, r)
     latency, source = latency_seconds(row, r)
-    return {"gateway_name": resolved.model, "id": f"{row.platform}/{row.model_id}", "known": True,
+    return {"id": resolved.model, "known": True,
             "cost_per_request_usd": cost, "latency_seconds": latency, "latency_source": source,
             "quality_index": row.quality_index, "observed": observed_for(row, r) or None, "backups": resolved.chain(),
             "escalation": resolved.escalation.model if resolved.escalation else None}
@@ -1079,4 +878,4 @@ def compare(suggestions: list[dict[str, Any]], current: dict[str, Any] | None) -
         if a is not None and b is not None:
             delta["quality_index"] = round(a - b, 1)
         s["vs_current"] = delta or None
-        s["is_current"] = current.get("gateway_name") in (s.get("gateway_names") or [])
+        s["is_current"] = current["id"].lower() == s["id"].lower()

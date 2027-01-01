@@ -58,14 +58,13 @@ def test_profile_patch_rejects_invalid_fields(account, body):
     assert account[0].patch('/api/profile', json=body).status_code == 422
 
 
-def test_settings_patch_merges_stages_and_preserves_workflow(account):
+def test_settings_patch_changes_only_what_it_names(account):
     client, _, _ = account
     client.put('/api/preferences', json={'weekly_target': 15, 'warn_closing': False})
     client.put('/api/settings', json={'llm_provider': 'openrouter', 'model': 'default:free',
-                                     'stage_models': {'rank': 'rank:free', 'tailor': 'tailor:free'},
                                      'application_mode': 'automatic', 'min_review_score': 85})
-    result = client.patch('/api/settings', json={'stage_models': {'rank': ''}}).json()
-    assert result['ai']['saved']['stage_models'] == {'tailor': 'tailor:free'}
+    result = client.patch('/api/settings', json={'require_free': False}).json()
+    assert result['ai']['saved'] == {'llm_provider': 'openrouter', 'model': 'default:free', 'require_free': False}
     assert result['application_mode'] == 'automatic' and result['min_review_score'] == 85
     result = client.patch('/api/settings', json={'min_review_score': 0}).json()
     assert result['ai']['saved']['model'] == 'default:free' and result['min_review_score'] == 0
@@ -74,11 +73,10 @@ def test_settings_patch_merges_stages_and_preserves_workflow(account):
     assert result['ai']['saved']['require_free'] is None
     prefs = client.put('/api/preferences', json={'followup_days': 12}).json()
     assert prefs['weekly_target'] == 15 and prefs['warn_closing'] is False
-    assert client.get('/api/settings').json()['ai']['saved']['stage_models'] == {'tailor': 'tailor:free'}
 
 
 @pytest.mark.parametrize('body', [{'application_mode': 'auto_submit'}, {'llm_provider': 'bad'},
-                                 {'stage_models': {'unknown': 'model'}}, {'min_review_score': 101},
+                                 {'stage_models': {'rank': 'model'}}, {'min_review_score': 101},
                                  {'model': None}, {'other': True}])
 def test_settings_patch_validation(account, body):
     assert account[0].patch('/api/settings', json=body).status_code == 422

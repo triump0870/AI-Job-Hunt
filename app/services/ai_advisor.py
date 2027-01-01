@@ -309,7 +309,7 @@ def detect_findings(aggregates: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(findings, key=lambda f: order[f["priority"]])
 
 
-# Rule thresholds for model routing (LiteLLM gateway mode). Rates are shares of that worker's own requests.
+# Rule thresholds for model routing. Rates are shares of that worker's own requests.
 ROUTING_MIN_REQUESTS = 10
 ESCALATION_HIGH = 0.5
 ESCALATION_KEEP = 0.1

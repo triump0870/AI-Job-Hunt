@@ -940,7 +940,7 @@ async def rag_index_job(ctx: JobContext) -> dict[str, Any]:
     Off unless RAG_VECTOR_ENABLED. Every account is swept first (its queue is kept while it is paused); then batches
     are claimed round-robin across accounts and embedded `rag_index_concurrency` at a time (live, run_live), each
     account up to `rag_index_max_entries_per_run` entries. An account without a usable embedding model (none assigned
-    to the Embedder, or not in LiteLLM gateway mode) is skipped with the reason; a provider failure stops that
+    to the Embedder, or no OpenRouter key) is skipped with the reason; a provider failure stops that
     account's pass and its entries are retried later. A new model is built beside the serving index and replaces it
     only when complete."""
     if not get_settings().rag_vector_enabled:

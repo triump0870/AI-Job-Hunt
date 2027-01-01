@@ -1,34 +1,22 @@
+"""The account's AI settings over the server's: which models an unassigned worker asks, and the free-only guard."""
 from __future__ import annotations
 
-import sys
 from types import SimpleNamespace
 
 import pytest
 
+from app.services.ai_config import default_chain, is_free_model
 from app.services.ai_config import resolve as resolve_ai_config
-from app.services.llm import LLMClient, LLMError
+from app.services.llm import LLMClient, LLMConfigError
 from app.services.llm.client import _task_from_prompt
-from app.services.llm.providers.presets import is_free_openrouter_model
+from tests.openrouter_fake import API_KEY
 
 
-def _settings(**overrides):
-    values = dict(
-        llm_provider="openrouter",
-        openrouter_api_key="sk-or-test",
-        openrouter_base_url="https://openrouter.ai/api/v1",
-        openrouter_model="openrouter/free",
-        openrouter_model_rank=None,
-        openrouter_model_tailor=None,
-        openrouter_model_review=None,
-        openrouter_model_followup=None,
-        openrouter_fallback_models="",
-        openrouter_require_free=True,
-        openrouter_max_tokens=5000,
-        openrouter_site_url="https://example.com",
-        openrouter_app_name="Job Hunt OS",
-    )
-    values.update(overrides)
-    return SimpleNamespace(**values)
+def env(**overrides):
+    return SimpleNamespace(**{
+        "llm_provider": "openrouter", "openrouter_model": "openrouter/free", "openrouter_model_rank": None,
+        "openrouter_model_tailor": None, "openrouter_model_review": None, "openrouter_model_followup": None,
+        "openrouter_fallback_models": "", "openrouter_require_free": True, **overrides})
 
 
 def test_task_detection_and_free_model_detection():
@@ -36,75 +24,41 @@ def test_task_detection_and_free_model_detection():
     assert _task_from_prompt("TAILOR_RESUME\n...") == "tailor"
     assert _task_from_prompt("REVIEW_RESUME\n...") == "review"
     assert _task_from_prompt("FOLLOW_UP\n...") == "followup"
-    assert is_free_openrouter_model("openrouter/free")
-    assert is_free_openrouter_model("vendor/model:free")
-    assert is_free_openrouter_model("vendor/model:free:online")
-    assert not is_free_openrouter_model("vendor/paid-model")
+    assert is_free_model("openrouter/free")
+    assert is_free_model("vendor/model:free")
+    assert is_free_model("vendor/model:free:online")
+    assert not is_free_model("vendor/paid-model")
 
 
-def test_openrouter_stage_model_and_fallbacks(monkeypatch):
-    captured = {}
-
-    class FakeCompletions:
-        def create(self, **kwargs):
-            captured["request"] = kwargs
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content='{"score": 91}'))]
-            )
-
-    class FakeOpenAI:
-        def __init__(self, **kwargs):
-            captured["client"] = kwargs
-            self.chat = SimpleNamespace(completions=FakeCompletions())
-
-    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=FakeOpenAI))
-
-    client = LLMClient(overrides={}, keys={"openrouter": "sk-or-user"})
-    client.settings = _settings(
-        openrouter_model_rank="nvidia/example:free",
-        openrouter_fallback_models="vendor/backup:free,openrouter/free",
-    )
-    result = client.generate_json("system", "FIT_ANALYSIS\njob")
-
-    assert result["score"] == 91
-    assert captured["client"]["api_key"] == "sk-or-user"  # the user's own key, never the server's
-    assert captured["client"]["base_url"] == "https://openrouter.ai/api/v1"
-    assert captured["client"]["default_headers"]["HTTP-Referer"] == "https://example.com"
-    assert captured["request"]["model"] == "nvidia/example:free"
-    assert captured["request"]["extra_body"]["models"] == ["vendor/backup:free", "openrouter/free"]
-    assert captured["request"]["response_format"] == {"type": "json_object"}
+def test_saved_settings_win_and_blank_values_fall_back_to_the_servers():
+    server = env(openrouter_model_rank="env/rank:free", openrouter_fallback_models="a/one:free, b/two:free")
+    plain = resolve_ai_config(server, {})
+    assert (plain["llm_provider"], plain["model"], plain["require_free"]) == ("openrouter", "openrouter/free", True)
+    assert plain["sources"] == {"llm_provider": "env", "model": "env", "require_free": "env"}
+    saved = resolve_ai_config(server, {"llm_provider": " ", "model": "vendor/own:free", "require_free": False})
+    assert (saved["llm_provider"], saved["model"], saved["require_free"]) == ("openrouter", "vendor/own:free", False)
+    assert saved["sources"] == {"llm_provider": "env", "model": "settings", "require_free": "settings"}
+    # The server's model for a stage is that worker's default; every other worker gets the default model.
+    assert default_chain(saved, "rank") == ("env/rank:free", "a/one:free", "b/two:free")
+    assert default_chain(saved, "tailor") == default_chain(saved) == ("vendor/own:free", "a/one:free", "b/two:free")
 
 
-def test_missing_user_key_is_a_clear_error():
-    client = LLMClient(overrides={})
-    client.settings = _settings()
-    with pytest.raises(LLMError, match="add your OpenRouter API key in Settings"):
-        client.generate_json("system", "FIT_ANALYSIS\njob")
+@pytest.mark.parametrize("name", ["litellm", "ollama", "openai", "anthropic", "gemini", ""])
+def test_a_removed_provider_left_in_env_means_openrouter(name):
+    assert resolve_ai_config(env(llm_provider=name), {"llm_provider": name})["llm_provider"] == "openrouter"
 
 
-def test_require_free_blocks_accidental_paid_model():
-    client = LLMClient(overrides={}, keys={"openrouter": "sk-or-user"})
-    client.settings = _settings(openrouter_model_review="anthropic/some-paid-model")
-
-    with pytest.raises(LLMError, match="OPENROUTER_REQUIRE_FREE=true"):
-        client.generate_json("system", "REVIEW_RESUME\nresume")
+def test_the_mock_asks_only_itself():
+    config = resolve_ai_config(env(openrouter_model_rank="env/rank:free", openrouter_fallback_models="a/one:free"),
+                               {"llm_provider": "mock"})
+    assert default_chain(config, "rank") == ("mock",)
 
 
-def test_saved_settings_override_env_and_blank_values_fall_back():
-    env = _settings(openrouter_model="openrouter/free", openrouter_model_rank="env/rank:free",
-                    openrouter_model_tailor="env/tailor:free")
-    # Nothing saved: every value comes from .env.
-    plain = resolve_ai_config(env, {})
-    assert plain["stage_models"] == {"rank": "env/rank:free", "tailor": "env/tailor:free",
-                                     "review": "openrouter/free", "followup": "openrouter/free"}
-    assert plain["require_free"] is True and plain["sources"]["model"] == "env"
-
-    saved = resolve_ai_config(env, {"stage_models": {"tailor": "db/tailor:free", "review": "  "},
-                                    "require_free": False})
-    assert saved["stage_models"]["tailor"] == "db/tailor:free" and saved["stage_sources"]["tailor"] == "settings"
-    assert saved["stage_models"]["rank"] == "env/rank:free" and saved["stage_models"]["review"] == "openrouter/free"
-    assert saved["require_free"] is False
-
-    client = LLMClient(overrides={"require_free": False, "stage_models": {"review": "vendor/paid"}})
-    client.settings = env
-    assert client._config()["stage_models"]["review"] == "vendor/paid"
+def test_a_missing_key_and_a_paid_model_are_refused_before_anything_is_sent(openrouter):
+    with pytest.raises(LLMConfigError, match="OpenRouter API key"):
+        LLMClient(overrides={"llm_provider": "openrouter"}).generate_json("system", "FIT_ANALYSIS\njob")
+    paid = LLMClient(overrides={"llm_provider": "openrouter", "model": "vendor/paid", "require_free": True},
+                     keys={"openrouter": API_KEY})
+    with pytest.raises(LLMConfigError, match="free-only guard"):
+        paid.generate_json("system", "REVIEW_RESUME\nresume")
+    assert openrouter.calls == []

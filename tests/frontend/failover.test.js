@@ -100,13 +100,13 @@ describe('failover in Models & routing → Reliability', () => {
   const sent = () => JSON.parse(fetchMock.mock.calls.findLast(([u, o]) => u === '/api/failover/settings' && o.method === 'PUT')[1].body).values;
 
   it('lists only models out of service, with why and a way back', () => {
-    const view = show([route(), route({ model: 'provider:openrouter', provider: 'openrouter', worker_type: null, free_only: true, resting: false, members: ['Openrouter B4'], reason: null })]);
+    const view = show([route(), route({ model: 'provider:openrouter:free', worker_type: null, free_quota: true, resting: false, reason: null })]);
     const [one, whole] = view.querySelectorAll('.fo-route');
     expect(one.textContent).toContain('big-model'); expect(one.textContent).toContain('3 rate limits in the last 60 minutes');
     expect(one.textContent).toContain('Back at'); expect(one.textContent).toContain('Rate limited');
-    expect(whole.textContent).toContain('openrouter — whole provider (free models)'); expect(whole.textContent).toContain('Includes Openrouter B4');
+    expect(whole.textContent).toContain('All free OpenRouter models');
     expect(whole.textContent).toContain('Recovering'); expect(whole.textContent).toContain('all workers');
-    expect(whole.querySelector('[data-act="fo-reset"]').dataset.model).toBe('provider:openrouter');
+    expect(whole.querySelector('[data-act="fo-reset"]').dataset.model).toBe('provider:openrouter:free');
     expect(show().querySelector('.fo-route')).toBeNull();
   });
 

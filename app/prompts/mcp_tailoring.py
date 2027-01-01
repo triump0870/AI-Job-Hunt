@@ -16,7 +16,7 @@ from app.prompts.common import (
 # support, and the gaps), with a bullet shape.
 # v3: a length plan (page target, max_bullets per role); the resume is a foundation to select from.
 # v2: tailoring is told it is not ranking, and that the fit analysis's gaps stay gaps.
-MCP_TAILORING_PROMPT_VERSION = "v4"
+MCP_TAILORING_PROMPT_VERSION = "v5"
 
 TAILORING_RULES = (
     ("You are tailoring, not ranking: fit_analysis was computed by Job Hunt OS's Ranker. Use its strong matches, "
@@ -92,10 +92,10 @@ MCP_SERVER_INSTRUCTIONS = instructions(
     "drafts; you do each LinkedIn step in the person's browser and record it. Invites go one at a time through "
     "outreach_next_invite → outreach_confirm_invite_target → outreach_record_invite_result, only from a queue the "
     "person approved; stop on `stop`. The outreach_round prompt has the full rules.",
-    "Models: list_model_sources shows which catalogs answered; search_models lists models across OpenRouter, "
-    "Groq, Ollama, LiteLLM's price list and the user's own gateway; suggest_models ranks them for a worker "
+    "Models: list_model_sources shows which catalogs answered; search_models lists OpenRouter's models and the "
+    "ones in the user's own catalog; suggest_models ranks them for a worker "
     "(e.g. RANKER) or use case with cost, latency, quality and reliability, compared with the model it uses now; "
-    "get_model_details shows one model on every platform. They only suggest: a change is applied by the user in "
+    "get_model_details shows one model with its live providers. They only suggest: a change is applied by the user in "
     "AI Orchestration. A null figure is unknown — say so, never estimate it.",
     "Batches are limited (see the error message when a batch is too large). A rejected item comes back with "
     "validation errors: fix only that item and save it again. Never invent facts to get past validation.",

@@ -35,8 +35,14 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from app.services import backoff, token_pacing, tracing
-from app.services.redaction import redact_body, redact_headers, redact_text, redact_url, redact_value
+from app.services import backoff, tracing
+from app.services.redaction import (
+    redact_body,
+    redact_headers,
+    redact_text,
+    redact_url,
+    redact_value,
+)
 from app.settings import get_settings
 
 if TYPE_CHECKING:
@@ -49,20 +55,10 @@ MAX_PATH = 500
 MAX_METADATA_KEYS = 40
 # Response headers providers use for their rate limits, most specific first.
 REMAINING_HEADERS = ("x-ratelimit-remaining-requests", "x-ratelimit-remaining", "ratelimit-remaining",
-                     "x-rate-limit-remaining", "anthropic-ratelimit-requests-remaining")
+                     "x-rate-limit-remaining")
 RESET_HEADERS = ("x-ratelimit-reset-requests", "x-ratelimit-reset", "ratelimit-reset", "x-rate-limit-reset",
-                 "anthropic-ratelimit-requests-reset", "retry-after")
-# The LiteLLM proxy forwards every provider header with this prefix (`llm_provider-retry-after`). On a success the
-# OpenAI-named `x-ratelimit-*` headers also arrive bare; on a refusal only the remaining/limit counters do, so a 429's
-# Retry-After and resets are only ever in the prefixed form (litellm get_response_headers / process_response_headers).
-FORWARDED = "llm_provider-"
-# Groq and OpenAI split a limit into requests and tokens. Tokens are always per minute; requests are per minute at
-# OpenAI but per DAY at Groq, so a Groq response's request counter is never the figure that runs out first.
-TOKEN_LIMIT, TOKEN_REMAINING, TOKEN_RESET = ("x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens",
-                                             "x-ratelimit-reset-tokens")
-REQUEST_LIMIT, REQUEST_REMAINING, REQUEST_RESET = ("x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
-                                                   "x-ratelimit-reset-requests")
-# "7.66s", "2m59.56s", "1h2m", "120ms" (Groq, OpenAI); a plain number is seconds.
+                 "retry-after")
+# "7.66s", "2m59.56s", "1h2m", "120ms"; a plain number is seconds.
 _DURATION = re.compile(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?")
 
 
@@ -124,7 +120,7 @@ class RateLimitedCooldown(httpx.HTTPError):
     """
 
     def __init__(self, provider: str, retry_after_seconds: int, reason: str | None = None, *, paced: bool = False):
-        # paced: held by token pacing (app.services.token_pacing) — nothing was sent, and the wait is the token reset
+        # paced: nothing was sent because every model the worker can use is resting (app.services.llm.client)
         self.provider, self.retry_after_seconds, self.paced = provider, retry_after_seconds, paced
         super().__init__(reason or f"{provider} is rate limiting this account; "
                                    f"not calling again for {retry_after_seconds}s")
@@ -175,14 +171,6 @@ def _header_int(headers: Any, names: Iterable[str]) -> int | None:
     return None
 
 
-def _header(headers: Any, name: str) -> Any:
-    """A header as the provider sent it, or as the LiteLLM proxy forwarded it (`llm_provider-<name>`)."""
-    if headers is None:
-        return None
-    value = headers.get(name)
-    return value if value is not None else headers.get(FORWARDED + name)
-
-
 def duration_seconds(raw: Any) -> float | None:
     """A reset written as a duration ("7.66s", "2m59.56s", "1h2m", "120ms") or plain seconds; None when unreadable."""
     if raw is None:
@@ -199,63 +187,10 @@ def duration_seconds(raw: Any) -> float | None:
     return hours * 3600 + minutes * 60 + seconds + millis / 1000
 
 
-def _count(headers: Any, name: str) -> int | None:
-    raw = _header(headers, name)
-    try:
-        return int(float(str(raw).strip())) if raw is not None else None
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def is_groq(headers: Any, metadata: dict[str, Any] | None = None) -> bool:
-    """Whether the answer came from Groq: its own `x-groq-*` headers (forwarded or not), the deployment LiteLLM
-    reports, or a `groq/` model name. Only then is the request counter known to be per day."""
-    try:
-        if headers is not None and any("x-groq-" in str(name).lower() for name in headers):
-            return True
-        base = str(headers.get("x-litellm-model-api-base") or "") if headers is not None else ""
-        names = [headers.get("x-litellm-model-name") if headers is not None else None, (metadata or {}).get("model")]
-        return "groq.com" in base.lower() or any(isinstance(n, str) and n.lower().startswith("groq/") for n in names)
-    except Exception:  # noqa: BLE001  telemetry only
-        return False
-
-
-def rate_window(headers: Any, metadata: dict[str, Any] | None = None) -> token_pacing.Window:
-    """The token and request limits a response reported, each with its own window. Never raises."""
-    try:
-        groq = is_groq(headers, metadata)
-        return token_pacing.Window(
-            tokens_limit=_count(headers, TOKEN_LIMIT), tokens_remaining=_count(headers, TOKEN_REMAINING),
-            tokens_reset_seconds=duration_seconds(_header(headers, TOKEN_RESET)),
-            requests_limit=_count(headers, REQUEST_LIMIT), requests_remaining=_count(headers, REQUEST_REMAINING),
-            requests_reset_seconds=duration_seconds(_header(headers, REQUEST_RESET)),
-            requests_window="day" if groq else None)
-    except Exception:  # noqa: BLE001
-        return token_pacing.Window()
-
-
-def _window_note(window: token_pacing.Window) -> dict[str, Any] | None:
-    """The limits for the request row's metadata, labelled with their windows; None when the provider sent none."""
-    note = {"tokens_per_minute_limit": window.tokens_limit, "tokens_per_minute_remaining": window.tokens_remaining,
-            "tokens_reset_seconds": window.tokens_reset_seconds, "requests_limit": window.requests_limit,
-            "requests_remaining": window.requests_remaining, "requests_reset_seconds": window.requests_reset_seconds,
-            "requests_window": window.requests_window}
-    note = {k: v for k, v in note.items() if v is not None}
-    return note or None
-
-
 def _duration_reset(headers: Any, status: int | None) -> float | None:
-    """Seconds to a reset written as a duration, or forwarded by LiteLLM. A 429's Retry-After comes first, then —
-    when the tokens ran out, or for Groq, whose request reset is the daily window — the token reset."""
-    if status == 429:
-        after = duration_seconds(_header(headers, "retry-after"))
-        if after is not None:
-            return after
-    if (status == 429 and _count(headers, TOKEN_REMAINING) == 0) or is_groq(headers):
-        tokens = duration_seconds(_header(headers, TOKEN_RESET))
-        if tokens is not None:
-            return tokens
-    return next((seconds for seconds in (duration_seconds(_header(headers, name)) for name in RESET_HEADERS)
+    """Seconds to a reset written as a duration. A 429's Retry-After comes first."""
+    names = ("retry-after", *RESET_HEADERS) if status == 429 else RESET_HEADERS
+    return next((seconds for seconds in (duration_seconds(headers.get(name)) for name in names)
                  if seconds is not None), None)
 
 
@@ -263,8 +198,6 @@ def _reset_at(headers: Any, at: datetime, *, status: int | None = None) -> datet
     """A rate-limit reset, whether the provider sends seconds-from-now, an epoch timestamp or a duration ("2m59.56s")."""
     value = _header_int(headers, RESET_HEADERS)
     if value is None:
-        # Also where LiteLLM's forwarded headers arrive (`llm_provider-x-ratelimit-reset`), so an epoch comes this way
-        # too: OpenRouter sends milliseconds.
         value = _duration_reset(headers, status) if headers is not None else None
         if value is None:
             return None
@@ -306,12 +239,7 @@ def build_entry(call: ExternalCall, *, started_at: datetime, completed_at: datet
     code = status_code if status_code is not None else call.http_status_code
     failure = error_type or (_classify_exception(error) if error is not None else _classify_status(code))
     parsed = httpx.URL(url) if url else None
-    window = rate_window(headers, call.metadata) if headers is not None else token_pacing.Window()
-    noted = {**call.metadata, "rate_limits": _window_note(window)} if _window_note(window) else call.metadata
-    metadata = redact_value(dict(list(noted.items())[:MAX_METADATA_KEYS])) if noted else None
-    # Groq's request counter is per day: its row shows the per-minute tokens left, the limit that runs out first.
-    remaining = (window.tokens_remaining if window.requests_window == "day" and window.tokens_remaining is not None
-                 else _header_int(headers, REMAINING_HEADERS))
+    metadata = redact_value(dict(list(call.metadata.items())[:MAX_METADATA_KEYS])) if call.metadata else None
     return {
         "request_id": call.request_id,
         "trace_id": (call.metadata.get("trace_id") if isinstance(call.metadata.get("trace_id"), str) else None)
@@ -335,7 +263,7 @@ def build_entry(call: ExternalCall, *, started_at: datetime, completed_at: datet
         "latency_ms": max(0, int((completed_at - started_at).total_seconds() * 1000)),
         "request_size_bytes": request_bytes, "response_size_bytes": response_bytes,
         "attempt": max(1, call.attempt), "retry_count": max(0, call.attempt - 1),
-        "rate_limit_remaining": remaining,
+        "rate_limit_remaining": _header_int(headers, REMAINING_HEADERS),
         "rate_limit_reset_at": _reset_at(headers, completed_at, status=code),
         "error_type": failure,
         "error_message": redact_text(f"{type(error).__name__}: {error}") if error is not None
@@ -358,7 +286,6 @@ def record(call: ExternalCall, **measurements: Any) -> str | None:
     try:
         entry = build_entry(call, **measurements)
         _apply_backoff(entry)
-        _observe_window(entry, measurements.get("headers"))
         if not get_settings().external_api_telemetry_enabled:
             return None
         persist(entry)
@@ -394,31 +321,6 @@ def _apply_backoff(entry: dict[str, Any]) -> None:
         backoff.record_limit(user_id, provider, retry_after=entry["rate_limit_reset_at"])
     elif entry["status"] == "SUCCEEDED":
         backoff.note_success(user_id, provider)
-
-
-def _observe_window(entry: dict[str, Any], headers: Any) -> None:
-    """Keep the token window of the model that answered for pacing (app.services.token_pacing), and settle the
-    request's own reservation: taken into the answer's figure, or given back when the request brought no window of
-    its model (it failed, was refused as too large, or LiteLLM's fallback or router answered with another model)."""
-    metadata = entry["request_metadata"] or {}
-    key = cooldown_provider(entry["provider"], entry.get("service"), metadata)
-    if not token_pacing.paced(key):
-        return
-    reserved = metadata.get("tokens_reserved")
-    reserved = reserved if isinstance(reserved, int) and not isinstance(reserved, bool) else 0
-    window = (rate_window(headers, metadata) if headers is not None and not metadata.get("oversized_request")
-              else token_pacing.Window())
-    group = headers.get("x-litellm-model-group") if headers is not None else None
-    # Behind a saved connection the proxy names its own model, which may differ from the name used here.
-    answered = (token_pacing.model_key(group) if isinstance(group, str) and group and not metadata.get("connection_id")
-                else key)
-    if window.paceable() and answered == key:
-        token_pacing.observe(entry["user_id"], key, window, released=reserved, now=entry["completed_at"])
-        return
-    token_pacing.release(entry["user_id"], key, reserved,
-                         spent=entry["status"] == "SUCCEEDED" and answered == key)
-    if window.paceable():
-        token_pacing.observe(entry["user_id"], answered, window, now=entry["completed_at"])
 
 
 def _log_notable(entry: dict[str, Any]) -> None:
@@ -616,13 +518,12 @@ class InstrumentedAsyncClient(httpx.AsyncClient):
 
 
 def cooldown_provider(provider: str, service: str | None, metadata: dict[str, Any] | None) -> str:
-    """The key a 429 cooldown is kept under. A request to a catalog model, through LiteLLM or a saved
-    connection, rests only that model (`MODEL:<model>`), so one rate-limited model never blocks the gateway's other
-    models, nor its admin calls (Apply, Sync): that is what lets failover (app.services.failover) send the request
-    somewhere else. Everything else rests the whole provider."""
+    """The key a 429 cooldown is kept under. A request to an OpenRouter model rests only that model (`MODEL:<model>`),
+    so one rate-limited model never blocks the others, nor reading the model list: that is what lets failover
+    (app.services.failover) ask another one. Everything else rests the whole provider."""
     model = (metadata or {}).get("model")
-    if isinstance(model, str) and model and (provider.upper() == "LITELLM" or (metadata or {}).get("connection_id")):
-        return token_pacing.model_key(model)
+    if isinstance(model, str) and model and provider.upper() == "OPENROUTER":
+        return backoff.model_key(model)
     return provider
 
 
@@ -645,20 +546,6 @@ def hold_off(call: ExternalCall, *, method: str | None = None, url: str | None =
         record(call, started_at=moment, completed_at=moment, method=method, url=url,
                error=RateLimitedCooldown(limited.provider, limited.retry_after_seconds), error_type="RATE_LIMIT")
         raise RateLimitedCooldown(limited.provider, limited.retry_after_seconds) from limited
-    # A model request the last answer says this minute cannot take: wait for the token reset instead of a 429.
-    need = call.metadata.get("tokens_needed")
-    wait, reserved = token_pacing.reserve(owner, key, need) if token_pacing.paced(key) else (None, 0)
-    if reserved:
-        call.note(tokens_reserved=reserved)  # settled when the answer (or the failure) is recorded
-    if wait:
-        held = RateLimitedCooldown(key.upper(), wait, f"{key} has fewer tokens left this minute than this request needs "
-                                                      f"(about {need}); waiting {wait}s for the provider's reset",
-                                   paced=True)
-        call.note(skipped_by="token_pacing", retry_after_seconds=wait)
-        moment = utcnow()
-        record(call, started_at=moment, completed_at=moment, method=method, url=url, error=held,
-               error_type="RATE_LIMIT")
-        raise held
 
 
 def _finished(started: datetime, clock: float) -> datetime:
@@ -714,8 +601,8 @@ def external_operation(provider: str, *, service: str = "", operation: str = "",
                        metadata: dict[str, Any] | None = None):
     """Measure one call made by a vendor SDK that owns its own transport.
 
-        with external_operation("OPENAI", service="chat", operation="chat_completion") as call:
-            response = client.chat.completions.create(...)
+        with external_operation("VENDOR", service="search", operation="query") as call:
+            response = client.query(...)
             call.record_usage(cost=..., source="provider_reported")
 
     The call is timed, its failure classified and its row written whatever happens; the exception, if any,

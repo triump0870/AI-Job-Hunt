@@ -62,9 +62,6 @@ class ApifySearchIn(BaseModel):
 class ApiKeysIn(BaseModel):
     """The user's own provider keys. Omitted (null) keys are unchanged; an empty string removes a key."""
     openrouter: str | None = Field(default=None, max_length=500)
-    openai: str | None = Field(default=None, max_length=500)
-    anthropic: str | None = Field(default=None, max_length=500)
-    gemini: str | None = Field(default=None, max_length=500)
     apify: str | None = Field(default=None, max_length=500)
 
 
@@ -120,7 +117,6 @@ class SettingsIn(BaseModel):
     # Blank AI values mean "use the .env value".
     llm_provider: str = ""
     model: str = Field(default="", max_length=300)
-    stage_models: dict[str, str] = Field(default_factory=dict)
     require_free: bool | None = None
     application_mode: str = "manual_approval"
     min_review_score: int = Field(default=70, ge=0, le=100)

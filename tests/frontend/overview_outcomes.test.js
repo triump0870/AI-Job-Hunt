@@ -28,7 +28,6 @@ beforeEach(() => {
     runInContext(appSource, context, { filename: resolve('app/static/app.js') });
     ui = runInContext('({ S, D, renderOverview })', context);
   }
-  ui.D.gateway = null;
 });
 
 describe('overview outcome cards', () => {
