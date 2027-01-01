@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.db import Base
 from app.db_migrations import MIGRATIONS_DIR, alembic_config, head_revision, run_migrations
 from app.models import Job
+from app.services.ai_model_config import active_version, ensure_seeded
 from app.services.lifecycle import ErrorCategory, WorkflowState
 from app.services.model_resolution import resolve_model
 from tests.conftest import reset_schema
@@ -632,6 +633,11 @@ def _check_0077(engine):
             workers={"RANKER": worker(**fixed, primary_model="openrouter/vendor/mid", fallback_model="alias",
                                       temperature=0.7), "TAILOR": worker(tier="FAST"),
                      "REVIEWER": worker(tier="DEEP_REVIEW", temperature=0.7)})
+        # Saved stage models in Settings and never opened the AI screens: no catalog, tiers, workers or versions.
+        unseeded = _insert(connection, "users", email="unseeded@example.com")
+        _insert(connection, "app_settings", user_id=unseeded, llm_provider="openrouter", model="x", preferences={"ai": {
+            "llm_provider": "openrouter", "model": "vendor/default",
+            "stage_models": {"rank": "vendor/rank", "tailor": "openrouter/vendor/tailor", "review": "vendor/default"}}})
         _insert(connection, "llm_request_logs", user_id=own, provider="litellm", status="SUCCEEDED", stage="RANKER",
                 model="m", fallback_used=True)
         for name in ("MODEL:LOCAL", "GROQ", "OPENROUTER"):
@@ -666,7 +672,8 @@ def _check_0077(engine):
         blank = ("FIXED", None, None, None, [], None, None, True)
         assert models(own) == {"vendor/mid", "openrouter/free", "vendor/tailor:free"}
         assert workers(own) == {"RANKER": ("FIXED", "vendor/mid", None, "openrouter/free", [], None, 0.3, True),
-                                "TAILOR": ("FIXED", "vendor/tailor:free", None, None, [], None, None, True)}
+                                **{name: ("FIXED", "vendor/tailor:free", None, None, [], None, None, True)
+                                   for name in ("TAILOR", "EVIDENCE_EXTRACTION")}}
         kept = versions(own)
         assert [v[0] for v in kept] == [1, 2, 10], "its own history, and the stage model it took over"
         assert resolve_model(kept[0][1], "RANKER")[0] == "vendor/mid" and "route" not in kept[0][1]
@@ -687,12 +694,21 @@ def _check_0077(engine):
                                    "REVIEWER": ("TIER", None, "DEEP_REVIEW", None, [], None, None, True)}
         assert settings(direct)[2] == "kept-key"
 
+        assert models(unseeded) == {"vendor/rank", "vendor/tailor"} and versions(unseeded) == []
+        assert workers(unseeded) == {name: ("FIXED", model, None, None, [], None, None, True) for name, model in (
+            ("RANKER", "vendor/rank"), ("TAILOR", "vendor/tailor"), ("EVIDENCE_EXTRACTION", "vendor/tailor"))}
+
         assert connection.scalar(text("SELECT routing_cause FROM llm_request_logs")) == "FALLBACK"
         assert connection.execute(text("SELECT provider FROM provider_cooldowns")).scalars().all() == ["OPENROUTER"]
         assert connection.execute(text("SELECT draft_revision FROM ai_config_states")).scalars().all() == [7, 7, 7]
         differences = [d for d in compare_metadata(MigrationContext.configure(connection), Base.metadata)
                        if not isinstance(d, list)]
         assert differences == []
+    with Session(engine) as db:  # the app's first use completes the setup around the carried-over models
+        assert ensure_seeded(db, unseeded)
+        snapshot = active_version(db, unseeded).configuration_snapshot
+        assert {w: resolve_model(snapshot, w)[0] for w in ("RANKER", "TAILOR", "REVIEWER")} == {
+            "RANKER": "vendor/rank", "TAILOR": "vendor/tailor", "REVIEWER": None}
     with engine.begin() as connection:
         command.downgrade(alembic_config(connection), "0076")
         assert connection.scalar(text("SELECT count(*) FROM ai_config_versions")) == 0

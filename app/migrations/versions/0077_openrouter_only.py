@@ -9,7 +9,7 @@ which a model is named by its OpenRouter id ("vendor/model" instead of "openrout
   OpenRouter's list, an OpenRouter connection, or a LiteLLM alias of an OpenRouter model. A worker on any other model
   (Ollama, Groq, …) has no model of its own afterwards: it follows the default model from Settings.
 * A stage model saved in Settings (ranking, tailoring, review, follow-up) becomes the model of that worker, when the
-  worker has none of its own.
+  worker has none of its own. This includes an account that saved one and has no AI setup yet.
 * An OpenRouter key saved on a connection moves to Settings when Settings had none.
 
 Deleted for good: models OpenRouter does not serve, LiteLLM's address and key, saved connections, and saved OpenAI,
@@ -69,7 +69,8 @@ WORKERS = _table("worker_model_configs", route=sa.String, worker_type=sa.String,
                  primary_model=sa.String, tier_name=sa.String, fallback_model=sa.String, secondary_models=_json,
                  escalation=_json, enabled=sa.Boolean, temperature=sa.Float, max_output_tokens=sa.Integer,
                  context_window=sa.Integer, prompt_token_budget=sa.Integer, reasoning_effort=sa.String,
-                 timeout_seconds=sa.Integer, retry_count=sa.Integer, max_concurrency=sa.Integer)
+                 timeout_seconds=sa.Integer, retry_count=sa.Integer, max_concurrency=sa.Integer,
+                 use_structured_output=sa.Boolean, **STAMP)
 VERSIONS = _table("ai_config_versions", route=sa.String, version_number=sa.Integer, configuration_snapshot=sa.JSON,
                   changed_by=sa.String, source=sa.String, change_summary=sa.Text, changes=sa.JSON,
                   created_at=sa.DateTime)
@@ -178,12 +179,15 @@ def asked_directly(snapshot: dict[str, Any]) -> dict[str, Any]:
 
 
 def assign_stages(snapshot: dict[str, Any], stages: dict[str, str]) -> bool:
-    """Give a worker with no model its saved stage model. True when one was given."""
+    """Give a worker with no model its saved stage model, adding a worker the setup lacks. True when one was given."""
     changed = False
+    workers = snapshot.setdefault("workers", {})
     for stage, model in stages.items():
         for worker in STAGE_WORKERS[stage]:
-            config = (snapshot.get("workers") or {}).get(worker)
-            if config is not None and not config.get("primary_model") and not config.get("tier"):
+            config = workers.setdefault(worker, {
+                **dict.fromkeys((*ASSIGNMENT, *TUNING)), "mode": "FIXED", "secondary_models": [], "enabled": True,
+                "use_structured_output": True})
+            if not config.get("primary_model") and not config.get("tier"):
                 config.update(mode="FIXED", primary_model=model)
                 changed = True
     return changed
@@ -234,7 +238,12 @@ def _from_rows(models: list[Any], tiers: list[Any], workers: list[Any]) -> dict[
                         | {"enabled": w.enabled} | {k: getattr(w, k) for k in TUNING} for w in workers}}
 
 
-def _save_rows(bind: Any, user_id: int, setup: dict[str, Any], tiers: list[Any], workers: list[Any]) -> None:
+def _save_rows(bind: Any, user_id: int, route: str, setup: dict[str, Any], tiers: list[Any],
+               workers: list[Any], now: datetime) -> None:
+    def columns(new: dict[str, Any]) -> dict[str, Any]:
+        return {**{column: new.get(key) or None for key, column in ASSIGNMENT.items()},
+                "enabled": new.get("enabled", True), **{k: new.get(k) for k in TUNING}}
+
     for row in tiers:
         new = setup["tiers"].get(row.name) or {}
         bind.execute(sa.update(TIERS).where(TIERS.c.id == row.id).values(litellm_model_name=new.get("model")))
@@ -242,9 +251,15 @@ def _save_rows(bind: Any, user_id: int, setup: dict[str, Any], tiers: list[Any],
         new = setup["workers"].get(row.worker_type)
         if new is None:
             new = {"mode": "FIXED", "enabled": row.enabled}
-        bind.execute(sa.update(WORKERS).where(WORKERS.c.id == row.id).values(
-            **{column: new.get(key) or None for key, column in ASSIGNMENT.items()},
-            enabled=new.get("enabled", True), **{k: new.get(k) for k in TUNING}))
+        bind.execute(sa.update(WORKERS).where(WORKERS.c.id == row.id).values(**columns(new)))
+    # Only a worker that took over a stage model; the app adds the others on first use.
+    stored = {row.worker_type for row in workers}
+    for worker in sorted({w for names in STAGE_WORKERS.values() for w in names} - stored):
+        new = setup["workers"].get(worker)
+        if new and new.get("primary_model"):
+            bind.execute(sa.insert(WORKERS).values(
+                user_id=user_id, route=route, worker_type=worker, use_structured_output=True, created_at=now,
+                updated_at=now, **columns(new)))
 
 
 def _save_models(bind: Any, user_id: int, models: list[Any], ids: dict[int, str], setups: list[dict[str, Any]],
@@ -308,7 +323,7 @@ def _account(bind: Any, user_id: int, connections: set[int], stages: dict[str, s
             user_id=user_id, route=route, version_number=versions[-1].version_number + 1,
             configuration_snapshot=active, changed_by="system", source="MIGRATION", changes=[], created_at=now,
             change_summary="OpenRouter is the only AI provider: workers on other models follow the default model"))
-    _save_rows(bind, user_id, draft, tiers, workers)
+    _save_rows(bind, user_id, route, draft, tiers, workers, now)
     _save_models(bind, user_id, models, ids, [draft, *([active] if active else [])], now)
     for table in (TIERS, WORKERS):
         bind.execute(sa.delete(table).where(table.c.user_id == user_id, table.c.route != route))
@@ -334,6 +349,7 @@ def _move_data(bind: Any) -> None:
                          .values(openrouter_api_key_enc=keys[row.user_id]))
     users = {u for table in (MODELS, TIERS, WORKERS, VERSIONS)
              for u in bind.execute(sa.select(table.c.user_id).distinct()).scalars()}
+    users |= {user_id for user_id, (chosen, _direct) in stages.items() if chosen}
     for user_id in sorted(u for u in users if u is not None):
         _account(bind, user_id, connections.get(user_id, set()), *stages.get(user_id, ({}, False)), now)
     bind.execute(sa.update(LOGS).where(LOGS.c.fallback_used.is_(True), LOGS.c.routing_cause.is_(None))
