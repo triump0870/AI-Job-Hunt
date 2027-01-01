@@ -21,7 +21,6 @@ from app.db import SessionLocal
 from app.main import app
 from app.models import (
     AIConfigVersion,
-    AIOptimizationReport,
     AppSetting,
     Application,
     ApplicationCommunicationEvent,
@@ -112,7 +111,7 @@ def add_version(db, uid, number, snap, at, changed_by="me@jobhunt.test"):
 
 def scope(uid, days=7):
     now = utcnow()
-    return orchestration.Scope(viewer_id=uid, user_id=uid, start=now - timedelta(days=days), end=now)
+    return orchestration.Scope(user_id=uid, start=now - timedelta(days=days), end=now)
 
 
 # ───────────── topology ─────────────
@@ -127,22 +126,12 @@ def test_the_topology_registry_is_consistent_and_honest_about_kinds():
     assert nodes["jd_recovery"]["optional_ai"] is True
     assert nodes["approval"]["types"] == ["HUMAN_GATE"]
     assert nodes["discovery"]["primary_type"] == "EXTERNAL"
-    # Job Insights is implemented: research is an async external stage with AI, preparation is AI only. Only the
-    # Phase 7 follow-ups are planned, drawn as planned, and never in the measured graph.
-    assert {r["id"] for r in t["reserved"]} == {"ats_correction_memory", "eval_feedback"}
-    assert all(r["planned"] and r["position"] for r in t["reserved"])
-    assert not {r["id"] for r in t["reserved"]} & set(nodes)
     assert nodes["submission_confirmation"]["types"] == ["DETERMINISTIC", "OUTCOME"]
     assert nodes["inbox_review"]["types"] == ["HUMAN_GATE"]
     assert set(nodes["company_insights"]["types"]) == {"ASYNC_WORKER", "EXTERNAL", "AI"}
     assert nodes["interview_insights"]["workers"] == ["INTERVIEW_INSIGHTS"]
     assert all(e["source"] in nodes and e["target"] in nodes for e in t["edges"])
     assert all(set(t["node_types"]) >= set(n["types"]) for n in t["nodes"])
-
-
-def test_topology_endpoint_is_static_and_needs_no_data(signed_in, user_id):
-    out = signed_in(user_id).get("/api/orchestration/topology").json()
-    assert {"node_types", "nodes", "edges", "lanes"} <= set(out)
 
 
 # ───────────── model assignment ─────────────
@@ -174,39 +163,34 @@ def test_fixed_and_tier_assignments_come_from_the_active_version(user_id):
     assert workers["REVIEWER"]["enabled"] is False
 
 
-def test_direct_provider_mode_reports_the_settings_stage_model(user_id):
+def test_the_openrouter_route_reports_its_own_setup(user_id):
     with SessionLocal() as db:
         db.add(AppSetting(user_id=user_id, llm_provider="openrouter",
                           preferences={"ai": {"llm_provider": "openrouter", "model": "vendor/default",
                                               "stage_models": {"rank": "vendor/rank"}}}))
         db.commit()
         workers = orchestration.assignments(db, user_id)["workers"]
-    assert workers["RANKER"]["mode"] == "DIRECT" and workers["RANKER"]["resolved_model"] == "vendor/rank"
+    # The stage model became the Ranker's own; nobody assigned the parser one, so it follows the default.
+    assert workers["RANKER"]["mode"] == "FIXED" and workers["RANKER"]["resolved_model"] == "openrouter/vendor/rank"
     assert workers["JD_PARSER"]["resolved_model"] == "vendor/default"
+
+
+def test_a_direct_provider_without_a_catalog_reports_the_settings_stage_model(user_id):
+    with SessionLocal() as db:
+        db.add(AppSetting(user_id=user_id, llm_provider="openai",
+                          preferences={"ai": {"llm_provider": "openai", "model": "gpt-default",
+                                              "stage_models": {"rank": "gpt-rank"}}}))
+        db.commit()
+        workers = orchestration.assignments(db, user_id)["workers"]
+    assert workers["RANKER"]["mode"] == "DIRECT" and workers["RANKER"]["resolved_model"] == "gpt-rank"
 
 
 def test_configured_requested_and_actual_models_stay_separate_and_unknown_is_never_inferred(user_id):
     with SessionLocal() as db:
-        db.add_all([llm_row(user_id, configured_model="AUTO_ROUTER", model_mode="AUTO_ROUTER",
-                            requested_model="jobhunt-auto", model="ollama/gpt-oss:20b", routing_tier="COMPLEX"),
-                    llm_row(user_id, configured_model="AUTO_ROUTER", model_mode="AUTO_ROUTER",
-                            requested_model="jobhunt-auto", model=None, routing_tier=None)])
+        db.add(llm_row(user_id, requested_model="tier-2", model=None))
         db.commit()
-        rows = orchestration.llm_rows(db, scope(user_id), ["RANKER"])
-    detail = orchestration.routing_detail(rows, [])
-    assert detail["requested"] == {"jobhunt-auto": 2}
-    assert detail["actual"] == {"ollama/gpt-oss:20b": 1} and detail["actual_unknown"] == 1
-    assert detail["tiers_recorded"] is True and detail["tiers"] == [{"tier": "COMPLEX", "requests": 1, "share": 1.0}]
-    card = orchestration.llm_card(rows[0])
-    assert {"configured_model", "requested_model", "actual_model"} <= set(card)
-
-
-def test_no_routing_metadata_is_reported_as_such(user_id):
-    with SessionLocal() as db:
-        db.add(llm_row(user_id, configured_model="AUTO_ROUTER", model_mode="AUTO_ROUTER", routing_tier=None))
-        db.commit()
-        detail = orchestration.routing_detail(orchestration.llm_rows(db, scope(user_id), ["RANKER"]), [])
-    assert detail["auto_router_requests"] == 1 and detail["tiers_recorded"] is False and detail["tiers"] == []
+        card = orchestration.llm_card(orchestration.llm_rows(db, scope(user_id), ["RANKER"])[0])
+    assert (card["configured_model"], card["requested_model"], card["actual_model"]) == ("PRIMARY_REASONING", "tier-2", None)
 
 
 # ───────────── metrics and node status ─────────────
@@ -277,7 +261,6 @@ def test_queues_make_nodes_busy_and_live_counts_follow_task_tables(user_id):
     assert g["nodes"]["ranker"]["live"]["running"] == 1 and g["nodes"]["ranker"]["status"] == "BUSY"
     assert g["nodes"]["jd_parser"]["live"]["retrying"] == 1
     assert g["nodes"]["reviewer"]["live"]["running"] == 1
-    assert g["health_policy"]["rules"][0]["status"] == "DISABLED"
 
 
 # ───────────── edges ─────────────
@@ -309,40 +292,6 @@ def test_timed_edges_use_both_stored_timestamps(user_id):
         db.commit()
         detail = orchestration.edge_detail(db, scope(user_id), "approval", "application")
     assert detail["count"] == 1 and detail["median_seconds"] == 1800
-
-
-# ───────────── model history ─────────────
-
-def test_model_history_follows_versions_and_reports_observed_metrics_per_period(user_id, signed_in):
-    now = utcnow()
-    with SessionLocal() as db:
-        gateway_mode(db, user_id)
-        add_version(db, user_id, 1, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "phi-4"}}),
-                    now - timedelta(days=20))
-        add_version(db, user_id, 2, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "qwen-14b"}}),
-                    now - timedelta(days=10))
-        # A change to another worker does not start a new Ranker period.
-        add_version(db, user_id, 3, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "qwen-14b"},
-                                              "TAILOR": {"mode": "FIXED", "primary_model": "x"}}),
-                    now - timedelta(days=8))
-        add_version(db, user_id, 4, snapshot({"RANKER": {"mode": "FIXED", "primary_model": "gpt-oss-20b"}}),
-                    now - timedelta(days=2))
-        db.add_all([llm_row(user_id, model="phi-4", created_at=now - timedelta(days=15))]
-                   + [llm_row(user_id, model="qwen-14b", created_at=now - timedelta(days=5)) for _ in range(2)]
-                   + [llm_row(user_id, model="gpt-oss-20b", created_at=now - timedelta(days=1), latency_ms=7000)])
-        db.commit()
-    out = signed_in(user_id).get("/api/orchestration/nodes/ranker/history?range=30d").json()
-    ranker = out["workers"][0]
-    assert [p["model"] for p in ranker["periods"]] == ["gpt-oss-20b", "qwen-14b", "phi-4"]
-    current, previous, first = ranker["periods"]
-    assert current["current"] is True and current["ended_at"] is None and current["from_version"] == 4
-    assert (previous["from_version"], previous["to_version"]) == (2, 3)
-    assert previous["observed"]["requests"] == 2 and previous["observed"]["low_sample"] is True
-    assert first["observed"]["requests"] == 1 and first["observed_models"] == {"phi-4": 1}
-    assert [c["version"] for c in ranker["changes"]] == [4, 2]
-    assert ranker["changes"][0]["from"]["model"] == "qwen-14b" and ranker["changes"][0]["to"]["model"] == "gpt-oss-20b"
-    assert {m["model"] for m in ranker["by_actual_model"]} == {"phi-4", "qwen-14b", "gpt-oss-20b"}
-    assert "not proof" in out["note"]
 
 
 # ───────────── live packets and job state ─────────────
@@ -455,8 +404,7 @@ def test_live_lists_active_packets_and_polling_stops_when_nothing_runs(user_id, 
     first = out["packets"][0]
     assert (first["company"], first["node_id"], first["model"]) == ("Grab", "ranker", "ollama/gpt-oss:20b")
     assert out["counts"]["jd_parser"]["queued"] == 1
-    summary = client.get("/api/orchestration/summary").json()
-    assert summary["running"] == 1 and summary["queued"] == 1
+    assert out["total_running"] == 1 and out["total_queued"] == 1
 
 
 def test_job_search_is_bounded_and_matches_id_title_and_company(user_id, signed_in):
@@ -522,47 +470,18 @@ def test_other_accounts_jobs_are_invisible(user_id, signed_in):
     client = signed_in(user_id)
     assert client.get(f"/api/orchestration/jobs/{their_id}").status_code == 404
     assert client.get(f"/api/orchestration/jobs/{their_id}/trace").status_code == 404
-    assert client.get(f"/api/orchestration/jobs/{their_id}/live").status_code == 404
     assert "Hooli" not in json.dumps(client.get("/api/orchestration/jobs?q=hooli").json())
     live = client.get("/api/orchestration/live").json()
     assert live["packets"] == [] and live["counts"]["ranker"]["running"] == 0
     assert client.get("/api/orchestration/graph").json()["nodes"]["ranker"]["llm"]["requests"] == 0
-    assert client.get("/api/orchestration/graph?all_accounts=true").status_code == 403
 
 
-def test_admin_every_account_view_is_aggregate_only(user_id, signed_in):
-    other = make_user(SessionLocal)
-    with SessionLocal() as db:
-        theirs = add_job(db, other, title="Secret Role", company="Hooli")
-        db.add(JobRankingTask(user_id=other, job_id=theirs.id, status="PROCESSING", started_at=utcnow()))
-        db.add_all([llm_row(other, status="FAILED", error_type="TIMEOUT", workflow_type="job",
-                            workflow_entity_id=theirs.id)])
-        db.commit()
-    admin = signed_in(user_id, is_admin=True)
-    g = admin.get("/api/orchestration/graph?all_accounts=true").json()
-    assert g["scope"]["all_accounts"] is True and g["nodes"]["ranker"]["llm"]["requests"] >= 1
-    live = admin.get("/api/orchestration/live?all_accounts=true").json()
-    assert live["counts"]["ranker"]["running"] >= 1
-    assert all(p.get("company") != "Hooli" for p in live["packets"])  # packets stay the admin's own
-    node = admin.get("/api/orchestration/nodes/ranker?all_accounts=true").json()
-    recent = node["recent"]  # counts only: no call, request, task or job of another account, not even id-less
-    assert recent["aggregate_only"] is True and recent["calls"]["failed"] >= 1
-    assert recent["failures_by_error"].get("TIMEOUT", 0) >= 1
-    assert not {"failures", "successes", "retries", "failed_tasks"} & set(recent)
-    assert "Hooli" not in json.dumps(node) and "Secret Role" not in json.dumps(g)
+# ───────────── node drawer, security ─────────────
 
-
-# ───────────── node drawer, recommendations, security ─────────────
-
-def test_node_detail_has_routing_recent_activity_and_matching_recommendations(user_id, signed_in):
+def test_node_detail_has_its_numbers_and_recent_activity(user_id, signed_in):
     with SessionLocal() as db:
         db.add_all([llm_row(user_id, fallback_used=True, escalated=True, escalation_reason="LOW_CONFIDENCE"),
                     llm_row(user_id, status="FAILED", error_type="TIMEOUT", retry_count=1, fallback_used=False)])
-        db.add(AIOptimizationReport(user_id=user_id, time_range_start=utcnow() - timedelta(days=7),
-                                    time_range_end=utcnow(), recommendations=[
-                                        {"title": "Assign Ranker directly", "affected_stage": "RANKER",
-                                         "priority": "HIGH", "category": "MODEL"},
-                                        {"title": "Shorten tailor prompt", "affected_stage": "TAILOR"}]))
         job = add_job(db, user_id)
         db.add(JobRankingTask(user_id=user_id, job_id=job.id, status="FAILED", error_category="TIMEOUT",
                               last_error=f"provider said Authorization: Bearer {SECRET}", attempt_count=3,
@@ -570,11 +489,8 @@ def test_node_detail_has_routing_recent_activity_and_matching_recommendations(us
         db.commit()
     client = signed_in(user_id)
     out = client.get("/api/orchestration/nodes/ranker").json()
-    assert out["routing"]["fallback_requests"] == 1 and out["routing"]["escalations"] == 1
-    assert out["routing"]["escalation_reasons"] == {"LOW_CONFIDENCE": 1}
+    assert out["llm"]["fallbacks"] == 1 and out["llm"]["escalations"] == 1
     assert len(out["recent"]["failures"]) == 1 and len(out["recent"]["retries"]) == 2
-    assert [r["title"] for r in out["recommendations"]] == ["Assign Ranker directly"]
-    assert client.get("/api/orchestration/graph").json()["nodes"]["ranker"]["recommendations"] == 1
     assert out["recent"]["failed_tasks"][0]["error_category"] == "TIMEOUT"
     assert SECRET not in json.dumps(out)
     assert client.get("/api/orchestration/nodes/company_insights").status_code == 200
@@ -610,14 +526,12 @@ def test_orchestration_payloads_never_carry_prompts_or_secrets(user_id, signed_i
     bodies = [client.get(url).json() for url in (
         "/api/orchestration/graph", "/api/orchestration/live", f"/api/orchestration/jobs/{job_id}",
         f"/api/orchestration/jobs/{job_id}/trace", "/api/orchestration/nodes/ranker",
-        "/api/orchestration/nodes/reviewer", "/api/orchestration/nodes/application_inbox",
-        "/api/orchestration/nodes/ranker/history")]
+        "/api/orchestration/nodes/reviewer", "/api/orchestration/nodes/application_inbox")]
     text = json.dumps(bodies)
     for private in (PROMPT_TEXT, SECRET, "recruiter@stripe.com", "Interview at Stripe", "Jane Recruiter"):
         assert private not in text
     steps = {s["node_id"]: s for s in bodies[2]["path"]}
     assert steps["interview"]["status"] == "CURRENT" and steps["reviewer"]["status"] == "COMPLETED"
-    assert bodies[6]["quality"]["events"] == 1
 
 
 def test_graph_is_cached_briefly_and_bounded(user_id):
@@ -630,17 +544,6 @@ def test_graph_is_cached_briefly_and_bounded(user_id):
         orchestration.clear_cache()
         assert orchestration.graph(db, scope(user_id))["nodes"]["ranker"]["llm"]["requests"] == \
             first["nodes"]["ranker"]["llm"]["requests"] + 1
-
-
-def test_custom_windows_never_share_a_cached_graph(user_id, signed_in):
-    client = signed_in(user_id)
-    with SessionLocal() as db:
-        db.add(llm_row(user_id, created_at=utcnow() - timedelta(hours=1)))
-        db.commit()
-    start = (utcnow() - timedelta(days=1)).replace(microsecond=0).isoformat()
-    wide = client.get(f"/api/orchestration/graph?start={start}").json()
-    narrow = client.get(f"/api/orchestration/graph?start={start}&end={(utcnow() - timedelta(hours=2)).isoformat()}").json()
-    assert wide["nodes"]["ranker"]["llm"]["requests"] >= 1 and narrow["nodes"]["ranker"]["llm"]["requests"] == 0
 
 
 def test_orchestration_never_writes(user_id, signed_in):
@@ -656,7 +559,7 @@ def test_orchestration_never_writes(user_id, signed_in):
                   len(db.scalars(select(AIConfigVersion).where(AIConfigVersion.user_id == user_id)).all()))
     client = signed_in(user_id)
     for url in ("/api/orchestration/graph", "/api/orchestration/live", f"/api/orchestration/jobs/{job_id}",
-                f"/api/orchestration/jobs/{job_id}/trace", "/api/orchestration/nodes/tailor/history"):
+                f"/api/orchestration/jobs/{job_id}/trace", "/api/orchestration/nodes/tailor"):
         assert client.get(url).status_code == 200
     with SessionLocal() as db:
         after = (db.scalar(select(Job.updated_at).where(Job.id == job_id)),

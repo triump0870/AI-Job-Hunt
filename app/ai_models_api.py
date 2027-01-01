@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -155,6 +155,7 @@ def gateway_put(payload: GatewayIn, db: Session = Depends(get_user_db)):
     user_id = require_user_id(db)
     if payload.enabled and not config.catalog_ready(db, user_id):
         raise HTTPException(422, "Save the LiteLLM base URL or a connection before turning gateway mode on")
+    config.ensure_seeded(db, user_id)  # the setup being left, from the settings that still apply
     row = lock_settings_row(db, settings_for(db))
     preferences = dict(row.preferences or {})
     ai = dict(preferences.get("ai") or {})
@@ -171,7 +172,7 @@ def gateway_put(payload: GatewayIn, db: Session = Depends(get_user_db)):
     row.preferences = {**preferences, "ai": ai}
     config.audit(db, user_id, "GATEWAY", actor=config._actor(db, user_id),
                  changes=[{"path": "gateway", "before": current == "litellm", "after": payload.enabled}])
-    db.commit()
+    config.route_changed(db, user_id)
     return {"gateway_enabled": payload.enabled, "llm_provider": ai["llm_provider"] or get_settings().llm_provider,
             **config.gateway_status(db, user_id)}
 
@@ -207,27 +208,17 @@ def connections_test(connection_id: int, db: Session = Depends(get_user_db)):
 
 # ───────────── models ─────────────
 
-@router.get("/models")
-def models_list(db: Session = Depends(get_user_db)):
-    return {"models": _call(config.overview, db, require_user_id(db))["models"]}
-
-
 @router.post("/models/sync")
 def models_sync(db: Session = Depends(get_user_db)):
     return _call(ai_registry.discover, db, require_user_id(db))
 
 
 @router.get("/openrouter/models")
-def openrouter_models(rank: str = "cheapest", limit: int = Query(10, ge=1, le=ai_registry.OPENROUTER_MAX_PICK),
-                      free: bool = False, structured: bool = False, tools: bool = False, reasoning: bool = False,
-                      vision: bool = False, min_context: int | None = Query(None, ge=0),
-                      max_price: float | None = Query(None, ge=0), hide_in_catalog: bool = False,
-                      refresh: bool = False, db: Session = Depends(get_user_db)):
-    """The top OpenRouter models for the chosen criteria, to pick from before adding them. Adds nothing."""
-    criteria = model_market.PickCriteria(
-        rank=rank, limit=limit, free=free, structured=structured, tools=tools, reasoning=reasoning, vision=vision,
-        min_context=min_context or None, max_price=max_price, hide_in_catalog=hide_in_catalog)
-    return _call(ai_registry.openrouter_candidates, db, require_user_id(db), criteria, refresh=refresh)
+def openrouter_models(rank: str = "cheapest", free: bool = False, structured: bool = False,
+                      db: Session = Depends(get_user_db)):
+    """The top OpenRouter models not in the catalog yet, to pick from before adding them. Adds nothing."""
+    criteria = model_market.PickCriteria(rank=rank, free=free, structured=structured)
+    return _call(ai_registry.openrouter_candidates, db, require_user_id(db), criteria)
 
 
 class OpenRouterSyncIn(BaseModel):
@@ -270,11 +261,6 @@ def models_test(name: str, db: Session = Depends(get_user_db)):
 
 # ───────────── workers, tiers ─────────────
 
-@router.get("/workers")
-def workers_list(db: Session = Depends(get_user_db)):
-    return {"workers": _call(config.overview, db, require_user_id(db))["workers"]}
-
-
 @router.put("/workers/{worker_type}")
 def workers_update(worker_type: str, payload: WorkerIn, db: Session = Depends(get_user_db)):
     return _call(config.update_worker, db, require_user_id(db), worker_type.upper(), _set(payload), payload.revision)
@@ -287,22 +273,10 @@ def workers_test(worker_type: str, payload: WorkerTestIn | None = None, db: Sess
                                    use_draft=use_draft)
 
 
-@router.get("/tiers")
-def tiers_list(db: Session = Depends(get_user_db)):
-    return {"tiers": _call(config.overview, db, require_user_id(db))["tiers"]}
-
-
 @router.put("/tiers/{name}")
 def tiers_upsert(name: str, payload: TierIn, db: Session = Depends(get_user_db)):
     return _call(config.upsert_tier, db, require_user_id(db), name, _set(payload), payload.revision)
 
-
-@router.delete("/tiers/{name}")
-def tiers_delete(name: str, revision: int | None = None, db: Session = Depends(get_user_db)):
-    return _call(config.delete_tier, db, require_user_id(db), name.upper(), revision)
-
-
-# ───────────── preview, apply, history ─────────────
 
 @router.post("/preview")
 def preview(db: Session = Depends(get_user_db)):
@@ -343,8 +317,3 @@ def version_detail(version_id: int, db: Session = Depends(get_user_db)):
 def version_restore(version_id: int, payload: RestoreIn | None = None, db: Session = Depends(get_user_db)):
     return _call(config.restore, db, require_user_id(db), version_id,
                                    expected_version=(payload or RestoreIn()).base_version)
-
-
-@router.get("/audit")
-def audit_list(db: Session = Depends(get_user_db)):
-    return {"entries": config.audit_entries(db, require_user_id(db))}

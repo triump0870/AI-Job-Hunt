@@ -22,7 +22,6 @@ Rules a change has to keep:
 """
 from __future__ import annotations
 
-import math
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -313,26 +312,6 @@ def compare(items: list[Any], group_by: str, start: datetime, end: datetime,
             "cost": _rate(cost["total"], all_cost) if cost["total"] is not None and all_cost else None}})
     out.sort(key=(lambda g: g["key"]) if group_by in TIME_GROUPINGS else (lambda g: (-g["requests"], g["key"])))
     return {"group_by": group_by, "groups": out, "totals": whole, "unsupported": UNSUPPORTED}
-
-
-def compact(items: list[Any], seconds: float, limit: int = 3) -> list[dict[str, Any]]:
-    """The few numbers an AI node shows per model that actually answered: volume, success, p95, throughput,
-    schema pass rate and cost. `cost` is None when no request was priced (unknown, not free)."""
-    groups: dict[str, list[Any]] = defaultdict(list)
-    for r in items:
-        groups[GROUPINGS["model"](r)].append(r)
-    out = []
-    for model, group in groups.items():
-        b = block(group, seconds)
-        out.append({"model": model, "known": model != "unknown", "requests": b["requests"],
-                    "share": _rate(len(group), len(items)), "success_rate": b["reliability"]["success_rate"],
-                    "p95_latency_ms": b["latency"]["p95_ms"], "requests_per_min": b["throughput"]["requests_per_min"],
-                    "tokens_per_sec": b["latency"]["tokens_per_sec"],
-                    "schema_pass_rate": b["reliability"]["schema_pass_rate"], "cost": b["cost"]["total"],
-                    "unpriced_requests": b["cost"]["unpriced_requests"], "free": b["cost"]["free"],
-                    "low_sample": b["low_sample"]})
-    out.sort(key=lambda m: (-m["requests"], m["model"]))
-    return out[:limit]
 
 
 # ───────────── outcomes people and workers stored (quality, where a real signal exists) ─────────────

@@ -24,9 +24,6 @@ from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
-# Routing signals a model may add for quality escalation (app.services.model_resolution.AMBIGUITY_FIELDS). They are
-# read from the raw answer by the gateway and are never part of a worker's result.
-SIGNAL_FIELDS = frozenset({"ambiguous", "needs_escalation", "fatal_requirement_uncertain"})
 MATCH_STATUSES = ("MATCH", "PARTIAL_MATCH", "MISSING", "UNKNOWN")
 REQUIREMENT_LEVELS = ("REQUIRED", "PREFERRED", "INFORMATIONAL", "UNKNOWN")
 QUALIFICATION_RECOMMENDATIONS = ("QUALIFY", "ARCHIVE")
@@ -923,7 +920,7 @@ def diagnose(contract: type[Contract], data: Any) -> tuple[str, str | None]:
     """Why an answer failed its contract: (WRONG_OUTPUT_SCHEMA | POSSIBLE_CROSS_WORKER_OUTPUT, the likely worker)."""
     if not isinstance(data, dict):
         return "WRONG_OUTPUT_SCHEMA", None
-    extras = set(data) - set(contract.model_fields) - SIGNAL_FIELDS
+    extras = set(data) - set(contract.model_fields)
     best, overlap = None, 0
     for worker, names in owned_fields().items():
         if worker == contract.worker:

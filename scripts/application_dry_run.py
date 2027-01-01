@@ -111,7 +111,7 @@ def _run(sessions) -> int:
         result = dict(thread.result or {})
         row = workers.rows(db, user, "application")["rows"][0]
         now = datetime.now(UTC).replace(tzinfo=None)
-        scope = orchestration.Scope(viewer_id=user, user_id=user, start=now - timedelta(days=1), end=now)
+        scope = orchestration.Scope(user_id=user, start=now - timedelta(days=1), end=now)
         edges = {key: orchestration.edge_detail(db, scope, *key)["count"]
                  for key in (("approval", "application_execution"), ("application_execution", "application"))}
         node = orchestration.task_metrics(db, scope, orchestration.TASK_BY_NODE["application_execution"])

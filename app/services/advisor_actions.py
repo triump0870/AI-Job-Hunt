@@ -484,7 +484,7 @@ def brief(rec: dict[str, Any], report: AIOptimizationReport, actions: list[dict[
             "verify": ("Re-run Analyze after a few days of usage and compare the stage's failure rate and latency"
                        + (f" (now {_pct(stage_row.get('failure_rate'))} failed, p95 "
                           f"{(stage_row.get('p95_latency_ms') or 0) / 1000:.0f}s)." if stage_row else ".")),
-            "undo": ("Apply creates a new configuration version; Undo here (or AI Models → History) restores the "
+            "undo": ("Apply creates a new configuration version; Undo here (or Models & routing → Settings) restores the "
                      "version before it." if actions else "Revert the code change if the numbers get worse."),
             "notes": notes}
 
@@ -682,7 +682,7 @@ def undo(db: Session, user_id: int, decision_id: int) -> dict[str, Any]:
     active = ai_model_config.active_version(db, user_id)
     if active is None or active.version_number != decision.config_version:
         raise ActionError(f"The configuration has changed since v{decision.config_version}; restore an older version "
-                          "from AI Models → History instead.")
+                          "from Models & routing → Settings instead.")
     previous = db.scalar(select(AIConfigVersion).where(AIConfigVersion.user_id == user_id,
                                                        AIConfigVersion.version_number == decision.base_version))
     if previous is None:

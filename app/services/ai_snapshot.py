@@ -16,6 +16,8 @@ from typing import Any
 
 SCHEMA = 2
 ROUTER = "AUTO_ROUTER"
+RETIRED_WORKERS = frozenset({"RESUME_MATCHER", "JOB_NORMALIZATION"})  # never sent a request
+RETIRED_CONDITIONS = frozenset({"AMBIGUOUS", "FATAL_REQUIREMENT_UNCERTAIN", "MANUAL"})  # nothing ever raised them
 
 
 def _routers(snapshot: dict[str, Any]) -> tuple[set[str], str | None]:
@@ -67,10 +69,29 @@ def _without_router(config: dict[str, Any], tiers: dict[str, Any], models: dict[
     config["escalation"] = policy if policy and not nowhere else None
 
 
+def _without_retired(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """The snapshot without workers that no longer exist and escalation conditions that never fired. An escalation
+    left with no condition never ran either, so it goes too. The same object when there is nothing to drop."""
+    workers = snapshot.get("workers") or {}
+    kept = {}
+    for name, config in workers.items():
+        if name in RETIRED_WORKERS:
+            continue
+        policy = config.get("escalation") or {}
+        conditions = [c for c in policy.get("conditions") or [] if c not in RETIRED_CONDITIONS]
+        if conditions != list(policy.get("conditions") or []):
+            config = {**config, "escalation": {**policy, "conditions": conditions} if conditions else None}
+        kept[name] = config
+    return snapshot if kept == workers else {**snapshot, "workers": kept}
+
+
 def upgrade(snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """The snapshot in the current shape. One already in it (or an empty one) is returned as it is."""
-    if not snapshot or (snapshot.get("schema") or 1) >= SCHEMA:
-        return snapshot or {}
+    if not snapshot:
+        return {}
+    snapshot = _without_retired(snapshot)
+    if (snapshot.get("schema") or 1) >= SCHEMA:
+        return snapshot
     out = copy.deepcopy(snapshot)
     routers, stand_in = _routers(out)
     models = out.get("models") or {}

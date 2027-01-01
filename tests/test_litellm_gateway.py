@@ -280,12 +280,9 @@ def test_schema_failure_escalates_only_when_the_policy_says_so(gateway, litellm)
 
 def test_escalation_conditions_are_evaluated_centrally():
     worker = ResolvedWorker(worker_type="RANKER", mode="TIER", configured="PRIMARY", model="a",
-                            escalation=model_resolution.Escalation("b", ("LOW_CONFIDENCE", "AMBIGUOUS", "MANUAL"),
-                                                                   0.8))
+                            escalation=model_resolution.Escalation("b", ("LOW_CONFIDENCE",), 0.8))
     assert escalation_reason(worker, data={"confidence": 79}) == "LOW_CONFIDENCE"  # a 0–100 score is scaled
     assert escalation_reason(worker, data={"confidence": 0.81}) is None
-    assert escalation_reason(worker, data={"confidence": 0.9, "ambiguous": True}) == "AMBIGUOUS"
-    assert escalation_reason(worker, data={}, manual=True) == "MANUAL"
     assert escalation_reason(worker, schema_failed=True) is None  # not in this worker's policy
 
 
@@ -404,7 +401,7 @@ def test_model_test_is_tiny_and_records_health(gateway, litellm):
     litellm.unavailable.add("tier-3-review")
     failed = gateway.call("POST", "/models/tier-3-review/test")
     assert failed["success"] is False and "unavailable" in failed["error"]
-    health = {m["name"]: m["health_status"] for m in gateway.get("/models")["models"]}
+    health = {m["name"]: m["health_status"] for m in gateway.get("")["models"]}
     assert health["tier-1-fast"] == "HEALTHY" and health["tier-3-review"] == "UNHEALTHY"
 
 

@@ -1,12 +1,11 @@
 """How each model is really performing, and when a route should be rested.
 
 A *route* is a model overall (worker_type "") or a model for one worker. Health comes from what actually happened:
-`llm_request_logs` rows, judged deterministically against the account's thresholds (app.services.failover_settings).
+`llm_request_logs` rows, judged deterministically against fixed thresholds (app.services.failover_settings).
 No model is ever called, and unknown stays healthy: a route with fewer than `min_samples` requests is never judged.
 
     request outcome → record_outcome   a 429 or a run of failures rests the route at once (database row, any process)
-    scheduled sweep → evaluate         windows judged: failure rate, rate limits, schema failures, p95 latency, and
-                                       latency against the route's own 7-day history
+    scheduled sweep → evaluate         windows judged: failure rate, rate limits and schema failures
     a rested route  → COOLING until `cooling_until`, then half-open: traffic probes it, `recovery_successes`
                       successes restore it, one failure rests it again for twice as long
 
@@ -40,8 +39,6 @@ log = logging.getLogger("jobhunt.model_health")
 
 CACHE_SECONDS = 2.0
 MAX_ROWS = 3000  # rows read per route and window: bounded
-BASELINE_DAYS = 7
-BASELINE_MIN_SAMPLES = 20
 # Errors that say nothing about how a model performs: our own configuration and an oversized request.
 NOT_HEALTH = ("CONFIGURATION", "CONTEXT_OVERFLOW")
 SCHEMA_ERRORS = ("SCHEMA_VALIDATION", "INVALID_JSON")
@@ -142,7 +139,7 @@ def summarize(rows: list[dict[str, Any]]) -> Stats:
     return Stats(samples, failures, rate_limits, schema, percentile(latencies, 50), percentile(latencies, 95))
 
 
-def judge(stats: Stats, cfg: dict[str, Any], baseline_p95: int | None = None) -> tuple[str, str] | None:
+def judge(stats: Stats, cfg: dict[str, Any]) -> tuple[str, str] | None:
     """(cause, reason) when the window breaches a threshold, else None. Too few samples is never a breach."""
     if stats.samples < cfg["min_samples"]:
         return None
@@ -152,17 +149,12 @@ def judge(stats: Stats, cfg: dict[str, Any], baseline_p95: int | None = None) ->
         return "ERROR_RATE", f"{stats.failure_pct:g}% of {stats.samples} requests failed (limit {cfg['max_failure_pct']}%)"
     if stats.schema_pct > cfg["max_schema_failure_pct"]:
         return "SCHEMA", f"{stats.schema_pct:g}% of answers broke their output contract"
-    if cfg["max_p95_ms"] and stats.p95_ms and stats.p95_ms > cfg["max_p95_ms"]:
-        return "LATENCY", f"p95 latency {stats.p95_ms} ms (limit {cfg['max_p95_ms']} ms)"
-    if (cfg["degradation_pct"] and baseline_p95 and stats.p95_ms
-            and stats.p95_ms > baseline_p95 * (1 + cfg["degradation_pct"] / 100)):
-        return "LATENCY", f"p95 latency {stats.p95_ms} ms is well above its usual {baseline_p95} ms"
     return None
 
 
 def score(stats: Stats, baseline_p95: int | None = None) -> float | None:
     """0-100, higher is better; None when there is nothing to judge. Reliability counts most, then output quality
-    and speed against the route's own history. Used only to order healthy candidates."""
+    and speed against the route's own history. Used to compare models (app.services.worker_insights)."""
     if not stats.samples:
         return None
     value = 100.0 - 0.6 * stats.failure_pct - 0.25 * stats.schema_pct
@@ -200,18 +192,10 @@ def window_stats(db: Session, user_id: int, model: str, worker_type: str = "", *
                        "error_message": r[4]} for r in rows])
 
 
-def baseline_p95(db: Session, user_id: int, model: str, worker_type: str, *, now: datetime,
-                 window_minutes: int) -> int | None:
-    """The route's own typical p95: the previous days, before the window being judged."""
-    stats = window_stats(db, user_id, model, worker_type, since=now - timedelta(days=BASELINE_DAYS),
-                         until=now - timedelta(minutes=window_minutes))
-    return stats.p95_ms if stats.samples >= BASELINE_MIN_SAMPLES else None
-
-
 # ───────────── route state ─────────────
 
 def _row_view(row: Any) -> dict[str, Any]:
-    return {"state": row.state, "cooling_until": row.cooling_until, "score": row.score, "stats": row.stats or {},
+    return {"state": row.state, "cooling_until": row.cooling_until, "stats": row.stats or {},
             "consecutive_failures": row.consecutive_failures, "probe_successes": row.probe_successes,
             "reason": row.reason}
 
@@ -345,11 +329,6 @@ def _provider_until(user_id: int | None, model: str, view: dict[tuple[str, str],
     return max(untils) if untils else None
 
 
-def route_score(user_id: int | None, model: str, worker_type: str = "") -> tuple[float | None, dict[str, Any]]:
-    entry = states(user_id).get((worker_type, model)) or {}
-    return entry.get("score"), entry.get("stats") or {}
-
-
 def _row(db: Session, user_id: int, worker_type: str, model: str, create: bool = True) -> Any:
     from app.models import ModelRouteState
 
@@ -392,7 +371,7 @@ def _emit(db: Session, user_id: int, *, worker_type: str, from_model: str, to_mo
     from app.models import FailoverEvent
 
     db.add(FailoverEvent(user_id=user_id, worker_type=worker_type, from_model=from_model, to_model=to_model,
-                         cause=cause, algorithm=cfg.get("algorithm"), message=message[:400], metrics=metrics,
+                         cause=cause, message=message[:400], metrics=metrics,
                          created_at=utcnow()))
     # The Monitoring log line goes out after the commit: system_log writes through its own connection, which would
     # wait on this transaction's lock (SQLite) until the route state it describes is saved.
@@ -619,7 +598,7 @@ def candidate_routes(db: Session, user_id: int, since: datetime) -> list[tuple[s
 
 
 def evaluate(db: Session, user_id: int, *, now: datetime | None = None) -> dict[str, int]:
-    """Judge every recently used route of one account; refresh scores, rest the breaching ones. Commits."""
+    """Judge every recently used route of one account and rest the breaching ones. Commits."""
     moment = now or utcnow()
     cfg = failover_settings.for_user(db, user_id)
     out = {"routes": 0, "tripped": 0}
@@ -629,12 +608,8 @@ def evaluate(db: Session, user_id: int, *, now: datetime | None = None) -> dict[
     for worker_type, model in candidate_routes(db, user_id, since):
         out["routes"] += 1
         stats = window_stats(db, user_id, model, worker_type, since=since)
-        base = baseline_p95(db, user_id, model, worker_type, now=moment, window_minutes=cfg["window_minutes"])
-        row = _row(db, user_id, worker_type, model)
-        row.score, row.updated_at = score(stats, base), moment
-        if row.state == "HEALTHY" or (row.cooling_until and row.cooling_until <= moment):
-            row.stats = {**(row.stats or {}), **stats.public(), "baseline_p95_ms": base}
-        verdict = judge(stats, cfg, base) if row.state == "HEALTHY" else None
+        row = _row(db, user_id, worker_type, model, create=False)
+        verdict = judge(stats, cfg) if row is None or row.state == "HEALTHY" else None
         if verdict and trip(db, user_id, model, worker_type, cause=verdict[0], reason=verdict[1], cfg=cfg, stats=stats,
                             now=moment):
             out["tripped"] += 1

@@ -1,4 +1,4 @@
-"""AI Orchestration → Failover: thresholds, route health, and the switch notifications the browser polls.
+"""Model failover: its settings, the models out of service, and the switch notifications the browser polls.
 
 Reads and edits only this account's own failover settings and route overlay. It never touches the AI configuration
 (models, tiers, versions): failover is a runtime overlay (app.services.failover). Responses carry metadata only:
@@ -39,24 +39,18 @@ class AckIn(BaseModel):
 
 def _route(row: ModelRouteState, now: datetime) -> dict[str, Any]:
     cooling = bool(row.cooling_until and row.cooling_until > now and row.state != "HEALTHY")
-    stats = row.stats or {}
     return {"worker_type": row.worker_type or None, "model": row.model, "state": row.state, "resting": cooling,
-            "half_open": row.state != "HEALTHY" and not cooling, "score": row.score,
             "cooling_until": row.cooling_until.isoformat() + "Z" if row.cooling_until else None,
-            "reason": redact_text(row.reason or "", 300) or None, "samples": stats.get("samples"),
-            "failure_pct": stats.get("failure_pct"), "rate_limits": stats.get("rate_limits"),
-            "p95_ms": stats.get("p95_ms"), "baseline_p95_ms": stats.get("baseline_p95_ms"),
-            "probe_successes": row.probe_successes, "trips": stats.get("trips", 0),
+            "reason": redact_text(row.reason or "", 300) or None,
             # A provider-wide rest (model_health.PROVIDER_PREFIX): which provider, and the aliases seen using it.
             "provider": provider_name(row.model),
-            "members": [m for m in stats.get("members") or [] if isinstance(m, str)][:50],
-            "free_only": bool(stats.get("free_only")) if row.model.startswith(PROVIDER_PREFIX) else None,
-            "changed_at": row.last_changed_at.isoformat() + "Z" if row.last_changed_at else None}
+            "members": [m for m in (row.stats or {}).get("members") or [] if isinstance(m, str)][:50],
+            "free_only": bool((row.stats or {}).get("free_only")) if row.model.startswith(PROVIDER_PREFIX) else None}
 
 
 def _event(row: FailoverEvent) -> dict[str, Any]:
     return {"id": row.id, "worker_type": row.worker_type or None, "from_model": row.from_model,
-            "to_model": row.to_model, "cause": row.cause, "algorithm": row.algorithm,
+            "to_model": row.to_model, "cause": row.cause,
             "message": redact_text(row.message, 400), "created_at": row.created_at.isoformat() + "Z",
             "acknowledged": row.acknowledged_at is not None}
 
@@ -76,13 +70,12 @@ def put_settings(payload: SettingsIn, db: Session = Depends(get_user_db)):
 
 @router.get("/routes")
 def routes(db: Session = Depends(get_user_db)):
-    """Every route that has been judged or rested, worst first."""
-    user_id = require_user_id(db)
+    """The models out of service now: resting, or being tried again. Resting ones first."""
     now = model_health.utcnow()
-    rows = db.scalars(select(ModelRouteState).where(ModelRouteState.user_id == user_id)
+    rows = db.scalars(select(ModelRouteState).where(ModelRouteState.user_id == require_user_id(db),
+                                                    ModelRouteState.state != "HEALTHY")
                       .order_by(ModelRouteState.updated_at.desc()).limit(500)).all()
-    items = sorted((_route(r, now) for r in rows), key=lambda r: (not r["resting"], not r["half_open"], r["score"] or 100))
-    return {"routes": items, "resting": sum(1 for r in items if r["resting"])}
+    return {"routes": sorted((_route(r, now) for r in rows), key=lambda r: not r["resting"])}
 
 
 @router.post("/routes/reset")

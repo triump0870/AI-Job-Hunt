@@ -165,12 +165,12 @@ QUESTS: tuple[Quest, ...] = (
           "Recommended: Ollama Cloud through a local LiteLLM gateway.",
           "Ranking, tailoring and review need a real model. One Ollama account behind LiteLLM covers most of them: "
           "nemotron-3-nano:30b-cloud runs in Ollama Cloud, so you need no GPU, and LiteLLM lets you change models "
-          "later in AI Orchestration → Models without touching code.",
+          "later in AI Orchestration without touching code.",
           ("Sign in at ollama.com and create an API key under Settings → Keys.",
            "Install LiteLLM and start it with this repository's Ollama Cloud config (commands below).",
-           "In AI Orchestration → Models & routing → LiteLLM connection, enter http://localhost:4000 and your LiteLLM "
-           "master key, then press Test Connection.",
-           "Press Sync models from LiteLLM, switch on Use LiteLLM gateway, and assign nemotron-3-nano:30b-cloud to "
+           "In AI Orchestration → Models & routing → Settings, enter http://localhost:4000 and your LiteLLM "
+           "master key, then press Save and Test Connection.",
+           "Choose LiteLLM gateway as the route there, press Sync from LiteLLM in Models, and assign nemotron-3-nano:30b-cloud to "
            "every tier.",
            "Prefer a direct key? An OpenRouter, OpenAI, Anthropic or Gemini key in Settings → API keys also "
            "completes this quest."),

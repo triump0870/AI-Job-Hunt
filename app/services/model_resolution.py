@@ -8,6 +8,9 @@ Workers never name a model. Resolution reads only the latest applied configurati
 being edited), so an edit takes effect when it is applied and not a moment before, and every request records
 the version it ran under.
 
+One route is active at a time (ROUTES): LiteLLM, or OpenRouter directly. Each has its own setup — workers, tiers,
+backups and versions — made only of its own models, and a request never leaves the route it started on.
+
 Routing policy lives here and nowhere else:
 * FIXED       → the worker's primary model.
 * TIER        → the model mapped to the worker's tier.
@@ -25,7 +28,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from app.services import ai_snapshot
 from app.services.ai_workers import EMBEDDING_WORKERS, WORKERS
 from app.settings import get_settings
 
@@ -34,9 +36,18 @@ if TYPE_CHECKING:
 
 DEFAULT_WORKER = "DEFAULT"
 DEFAULT_TIER = "PRIMARY_REASONING"
-# Output fields a machine-facing prompt may use to ask for a second opinion (see app.prompts); absent = no signal.
-AMBIGUITY_FIELDS = ("ambiguous", "needs_escalation")
-FATAL_UNCERTAIN_FIELDS = ("fatal_requirement_uncertain",)
+LITELLM, OPENROUTER = "litellm", "openrouter"
+ROUTES = (LITELLM, OPENROUTER)  # the routes with models to choose from, each with its own setup
+
+
+class WrongRoute(ValueError):
+    """The setup names a model its route cannot serve."""
+
+
+def route_of(provider: str | None) -> str:
+    """The setup an AI provider uses. The other direct providers have no catalog: their workers use the models in
+    Settings, and the LiteLLM setup waits unchanged."""
+    return OPENROUTER if (provider or "").lower() == OPENROUTER else LITELLM
 
 
 @dataclass(frozen=True)
@@ -94,6 +105,12 @@ class ResolvedWorker:
         """The saved connection that serves this model; None for the account's LiteLLM."""
         return self.caps(model).get("connection_id")
 
+    def places(self) -> dict[str, int | None]:
+        """Every model this worker may ask, escalation included → what serves it (a connection; None is LiteLLM)."""
+        policy = self.escalation
+        names = (self.model, *self.chain(), *((policy.model, *policy.fallbacks) if policy else ()))
+        return {name: self.connection_of(name) for name in names if name}
+
     def context_limit(self, model: str | None) -> int | None:
         """The context this request may use: the worker's own budget, else what the model is known to run with."""
         return self.context_window or self.caps(model).get("context_window")
@@ -126,6 +143,8 @@ def resolve_model(snapshot: dict[str, Any], worker_type: str) -> tuple[str | Non
     config = (snapshot.get("workers") or {}).get(worker_type)
     if worker_type in EMBEDDING_WORKERS and (config is None or not config.get("enabled", True)):
         return None, None, "not configured"  # an embedding worker never borrows a chat tier
+    if config is None and snapshot.get("route") == OPENROUTER:
+        return None, None, "not configured"  # it follows the default model
     if config is None:
         model, note = tier_model(snapshot, DEFAULT_TIER)
         return model, DEFAULT_TIER, note
@@ -171,7 +190,7 @@ def resolve(snapshot: dict[str, Any], worker_type: str | None, version: int | No
     worker_type = worker_type or DEFAULT_WORKER
     config = (snapshot.get("workers") or {}).get(worker_type) or {}
     model, configured, note = resolve_model(snapshot, worker_type)
-    if model is None and get_settings().litellm_default_model:
+    if model is None and snapshot.get("route") != OPENROUTER and get_settings().litellm_default_model:
         model = get_settings().litellm_default_model.strip()
         note = f"{note or 'nothing assigned'}; using LITELLM_DEFAULT_MODEL"
     policy = config.get("escalation") or None
@@ -208,7 +227,8 @@ def resolve(snapshot: dict[str, Any], worker_type: str | None, version: int | No
 # ───────────── the active configuration, cached ─────────────
 
 _lock = threading.Lock()
-_cache: dict[int, tuple[float, int | None, dict[str, Any]]] = {}
+_cache: dict[tuple[int, str], tuple[float, int | None, dict[str, Any]]] = {}
+_routes: dict[int, tuple[float, str]] = {}
 _sessions: Callable[[], Session] | None = None
 
 
@@ -232,42 +252,56 @@ def invalidate(user_id: int | None = None) -> None:
     with _lock:
         if user_id is None:
             _cache.clear()
+            _routes.clear()
         else:
-            _cache.pop(user_id, None)
+            for route in ROUTES:
+                _cache.pop((user_id, route), None)
+            _routes.pop(user_id, None)
 
 
-def active_snapshot(user_id: int | None) -> tuple[int | None, dict[str, Any]]:
-    """(version number, snapshot) of the account's active configuration; ({}, None) for work with no account."""
-    if user_id is None:
-        return None, {}
-    ttl = max(0, get_settings().ai_config_cache_seconds)
+def active_route(user_id: int) -> str:
+    """The route the account's workers use now, cached like its configuration."""
     now = time.monotonic()
     with _lock:
-        hit = _cache.get(user_id)
+        hit = _routes.get(user_id)
         if hit and hit[0] > now:
-            return hit[1], hit[2]
-    from sqlalchemy import select
-
-    from app.models import AIConfigVersion
+            return hit[1]
     from app.services import ai_model_config
 
     with _session_factory()() as db:
-        row = db.execute(select(AIConfigVersion.version_number, AIConfigVersion.configuration_snapshot)
-                         .where(AIConfigVersion.user_id == user_id)
-                         .order_by(AIConfigVersion.version_number.desc()).limit(1)).first()
-        if row is None and ai_model_config.ensure_seeded(db, user_id):
-            row = db.execute(select(AIConfigVersion.version_number, AIConfigVersion.configuration_snapshot)
-                             .where(AIConfigVersion.user_id == user_id)
-                             .order_by(AIConfigVersion.version_number.desc()).limit(1)).first()
-    version, snapshot = (row[0], ai_snapshot.upgrade(row[1])) if row else (None, {})
+        route = ai_model_config.current_route(db, user_id)
     with _lock:
-        _cache[user_id] = (now + ttl, version, snapshot)
+        _routes[user_id] = (now + max(0, get_settings().ai_config_cache_seconds), route)
+    return route
+
+
+def active_snapshot(user_id: int | None, route: str | None = None) -> tuple[int | None, dict[str, Any]]:
+    """(version number, snapshot) of the account's active configuration on a route, by default the one its workers
+    use; ({}, None) for work with no account."""
+    if user_id is None:
+        return None, {}
+    route = route or active_route(user_id)
+    ttl = max(0, get_settings().ai_config_cache_seconds)
+    now = time.monotonic()
+    with _lock:
+        hit = _cache.get((user_id, route))
+        if hit and hit[0] > now:
+            return hit[1], hit[2]
+    from app.services import ai_model_config
+
+    with _session_factory()() as db:
+        row = ai_model_config.active_version(db, user_id, route)
+        if row is None and ai_model_config.ensure_seeded(db, user_id, route):
+            row = ai_model_config.active_version(db, user_id, route)
+        version, snapshot = (row.version_number, ai_model_config.snapshot_of(row)) if row else (None, {})
+    with _lock:
+        _cache[(user_id, route)] = (now + ttl, version, snapshot)
     return version, snapshot
 
 
-def get(user_id: int | None, worker_type: str | None) -> ResolvedWorker:
+def get(user_id: int | None, worker_type: str | None, route: str | None = None) -> ResolvedWorker:
     """The worker's resolved configuration, e.g. `get(user_id, "RANKER").model`."""
-    version, snapshot = active_snapshot(user_id)
+    version, snapshot = active_snapshot(user_id, route)
     return resolve(snapshot, worker_type, version)
 
 
@@ -282,41 +316,49 @@ def is_openrouter_model(name: str | None, entry: dict[str, Any] | None) -> bool:
     return entry.get("provider") == "openrouter" and bool(model) and name == OPENROUTER_PREFIX + model
 
 
-def openrouter_id(snapshot: dict[str, Any], name: str | None) -> str | None:
-    """The OpenRouter model id behind a catalog name, when it is an enabled model synced from OpenRouter."""
-    entry = (snapshot.get("models") or {}).get(name or "")
-    if not is_openrouter_model(name, entry) or not entry.get("enabled", True):
-        return None
-    return str(entry["underlying_model"]).strip()
+def on_route(name: str, entry: dict[str, Any], route: str) -> bool:
+    """Whether a catalog model belongs to a route. OpenRouter serves the models named by their OpenRouter id; LiteLLM
+    everything else, and such a model only when LiteLLM serves it too (`present_in_litellm`)."""
+    openrouter = entry.get("connection_id") is None and is_openrouter_model(name, entry)
+    if route == OPENROUTER:
+        return openrouter and entry.get("model_type") != "EMBEDDING"
+    return not openrouter or entry.get("source") != "OPENROUTER" or bool(entry.get("present_in_litellm"))
 
 
 @dataclass(frozen=True)
 class DirectRoute:
-    """A worker's assignment on the direct OpenRouter route: its model and backups as OpenRouter ids."""
+    """A worker on the direct OpenRouter route: its model and backups as OpenRouter ids."""
 
     worker: ResolvedWorker
     model: str
     backups: tuple[str, ...]
 
 
-def openrouter_route(user_id: int | None, worker_type: str | None) -> DirectRoute | None:
-    """The worker's assigned model when the direct route is OpenRouter and the assignment (fixed model or tier) is a
-    model synced from OpenRouter; None otherwise, and the request keeps the Settings model exactly as before.
+def openrouter_route(user_id: int | None, worker_type: str | None, default: str) -> DirectRoute:
+    """What the worker asks on the direct OpenRouter route. See `direct_route_for`."""
+    version, snapshot = active_snapshot(user_id, OPENROUTER)
+    return direct_route_for(snapshot, resolve(snapshot, worker_type, version), default)
+
+
+def direct_route_for(snapshot: dict[str, Any], worker: ResolvedWorker, default: str) -> DirectRoute:
+    """`worker` (resolved from an OpenRouter setup, active or draft) as OpenRouter ids. A worker nobody assigned a
+    model uses `default`. One assigned something OpenRouter cannot serve raises WrongRoute: nothing else quietly
+    answers in its place.
 
     Only the model and its backups carry over: escalation, failover resting and token pacing stay LiteLLM features.
-    The backups go to OpenRouter as its own fallbacks, so a backup that is not an OpenRouter model is left out."""
-    version, snapshot = active_snapshot(user_id)
-    return direct_route_for(snapshot, resolve(snapshot, worker_type, version))
+    The backups go to OpenRouter as its own fallbacks."""
+    def served(name: str) -> str:
+        entry = (snapshot.get("models") or {}).get(name)
+        if not is_openrouter_model(name, entry) or (entry or {}).get("connection_id") is not None:
+            raise WrongRoute(f"{name} is not an OpenRouter model, and requests go to OpenRouter directly")
+        if not entry.get("enabled", True):
+            raise WrongRoute(f"{name} is switched off")
+        return str(entry["underlying_model"]).strip()
 
-
-def direct_route_for(snapshot: dict[str, Any], worker: ResolvedWorker) -> DirectRoute | None:
-    """`worker` (resolved from `snapshot`, active or draft) on the direct OpenRouter route, or None when its model is
-    not a model synced from OpenRouter."""
-    model = openrouter_id(snapshot, worker.model)
-    if model is None:
-        return None
-    names = (worker.fallback_model, *worker.secondary_models, *worker.model_fallbacks)
-    backups = tuple(dict.fromkeys(i for i in (openrouter_id(snapshot, n) for n in names) if i and i != model))
+    if worker.model is None and worker.configured:
+        raise WrongRoute(worker.note or f"{worker.configured} has no usable model")
+    model = served(worker.model) if worker.model else default
+    backups = tuple(i for i in dict.fromkeys(served(name) for name in worker.chain()) if i != model)
     return DirectRoute(worker, model, backups)
 
 
@@ -375,26 +417,19 @@ def confidence_of(data: dict[str, Any] | None) -> float | None:
     return _confidence(data)
 
 
-def escalation_reason(worker: ResolvedWorker, *, data: dict[str, Any] | None = None, schema_failed: bool = False,
-                      manual: bool = False) -> str | None:
+def escalation_reason(worker: ResolvedWorker, *, data: dict[str, Any] | None = None,
+                      schema_failed: bool = False) -> str | None:
     """Why this answer should be escalated to the worker's escalation model, or None to keep it."""
     policy = worker.escalation
     if policy is None or not policy.model:
         return None
     conditions = set(policy.conditions)
-    if manual and "MANUAL" in conditions:
-        return "MANUAL"
     if schema_failed:
         return "SCHEMA_FAILURE" if "SCHEMA_FAILURE" in conditions else None
     if "LOW_CONFIDENCE" in conditions and policy.confidence_threshold is not None:
         confidence = _confidence(data)
         if confidence is not None and confidence < policy.confidence_threshold:
             return "LOW_CONFIDENCE"
-    if "AMBIGUOUS" in conditions and any((data or {}).get(key) is True for key in AMBIGUITY_FIELDS):
-        return "AMBIGUOUS"
-    if "FATAL_REQUIREMENT_UNCERTAIN" in conditions and any(
-            (data or {}).get(key) is True for key in FATAL_UNCERTAIN_FIELDS):
-        return "FATAL_REQUIREMENT_UNCERTAIN"
     return None
 
 

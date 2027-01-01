@@ -9,7 +9,7 @@ const names = ['S', 'D', 'A', 'AIM', 'render', 'setF', 'orchState', 'readHash', 
 let ui, context, fetchMock, routes;
 const response = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data) });
 
-const worker = (type, label, config, model, extra = {}) => ({ worker_type: type, label, description: `${label} work`, structured_output_required: true, min_context_tokens: 8192, has_prompt: true, config: { mode: 'TIER', tier: 'PRIMARY_REASONING', use_structured_output: true, enabled: true, escalation: null, ...config }, resolved: { model, assignment: config.tier || config.primary_model, note: null }, ...extra });
+const worker = (type, label, config, model, extra = {}) => ({ worker_type: type, label, description: `${label} work`, structured_output_required: true, min_context_tokens: 8192, config: { mode: 'TIER', tier: 'PRIMARY_REASONING', use_structured_output: true, enabled: true, escalation: null, ...config }, resolved: { model, assignment: config.tier || config.primary_model, note: null }, ...extra });
 const model = (name, extra = {}) => ({ name, display_name: name, enabled: true, model_type: 'CUSTOM', provider: 'ollama_chat', underlying_model: name, supports_structured_output: true, supports_tools: true, supports_reasoning: null, supports_vision: null, context_window: 24576, max_context_window: 131072, max_output_tokens: null, managed: false, present_in_litellm: true, health_status: 'UNKNOWN', used_by: [], ...extra });
 function overview() {
   return {
@@ -21,7 +21,6 @@ function overview() {
     workers: [worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING' }, 'local-reasoning'), worker('REVIEWER', 'Reviewer', { mode: 'FIXED', primary_model: 'local-deep' }, 'local-deep', { min_context_tokens: 16384 }), worker('INBOX_CLASSIFIER', 'Inbox Classifier', { tier: 'FAST' }, 'local-fast')],
     models: [model('local-fast', { context_window: 4096, supports_reasoning: false }), model('local-reasoning', { supports_reasoning: true, used_by: ['RANKER'] }), model('local-deep', { supports_reasoning: false }), model('mystery', { provider: null, supports_structured_output: null, context_window: null, max_context_window: null })],
     tiers: { FAST: { model: 'local-fast', enabled: true, description: 'quick' }, PRIMARY_REASONING: { model: 'local-reasoning', enabled: true, description: '' }, DEEP_REVIEW: { model: 'local-deep', enabled: true, description: '' } },
-    options: { model_types: ['FAST', 'CUSTOM'] },
   };
 }
 const flush = () => new Promise(r => setTimeout(r, 0));
@@ -53,7 +52,7 @@ beforeEach(() => {
   }
   context.fetch = fetchMock; context.confirm = confirm;
   ui.S.forms = {}; ui.S.busy = {};
-  Object.assign(ui.AIM, { tab: 'overview', data: undefined, loading: false, error: '', drawer: null, preview: null, versions: null, audit: null, tests: {}, more: {}, refs: {}, fbEdit: null, failed: null });
+  Object.assign(ui.AIM, { tab: 'overview', data: undefined, loading: false, error: '', drawer: null, versions: null, historyAll: false, tests: {}, more: {}, refs: {}, fbEdit: null, failed: null, orOpen: false, or: null, orPicked: null });
   Object.assign(ui.D, { profile: { name: 'A', search_preferences: {} }, prefs: {}, settings: { ai: { saved: { stage_models: {} }, env: { llm_provider: 'openrouter', models: {}, stage_models: {} }, effective: {} }, configured: {}, keys: {} }, summary: { model: 'local-reasoning', application_mode: 'manual_approval', counts: {} } });
 });
 
@@ -70,8 +69,45 @@ describe('AI Orchestration → Models & routing', () => {
     expect(direct.textContent).toContain('Model defaults');
     expect(direct.querySelector('#ai-llm_provider')).not.toBeNull();
     expect(document.querySelector('#view details[data-settings-details="aim-litellm"]')).not.toBeNull();  // LiteLLM kept for switching back
-    await open('workers');
-    expect(text()).toContain('Workers call OpenRouter directly right now');
+    expect(direct.textContent).not.toContain('models per stage');  // a model per worker replaces them
+  });
+  describe('each route shows only its own setup', () => {
+    const onOpenRouter = () => ({ ...overview(), route: 'openrouter', route_in_use: true, gateway_enabled: false, llm_provider: 'openrouter', gateway: { ...overview().gateway, gateway_enabled: false } });
+    const tabs = () => [...document.querySelectorAll('#view .aim-ws-nav button')].map(b => b.dataset.tab);
+    it('offers the default model, no LiteLLM-only settings and no Embedder on OpenRouter', async () => {
+      routes['GET /api/settings/ai'] = onOpenRouter;
+      await open('workers');
+      const pick = document.querySelector('#view select[data-worker="RANKER"]');
+      expect(pick.options[0].textContent).toBe('Default model · openrouter/free');
+      expect(document.querySelector('#view [data-worker-row="EMBEDDER"]')).toBeNull();
+      expect(tabs()).toEqual(['workers', 'models', 'settings']);
+      ui.AIM.drawer = 'RANKER'; ui.render();
+      expect(document.querySelector('[data-settings-details="aim-generation"]')).toBeNull();
+      expect(document.querySelector('[data-settings-details="aim-escalation"]')).toBeNull();
+      expect(document.querySelector('#aiw-backup_0')).not.toBeNull();
+    });
+    it('saves a worker with no model as following the default', async () => {
+      routes['GET /api/settings/ai'] = onOpenRouter;
+      await open('workers');
+      const pick = document.querySelector('#view select[data-worker="RANKER"]');
+      pick.value = ''; pick.dispatchEvent(new Event('change', { bubbles: true }));
+      await flush(); await flush();
+      expect(body('PUT', '/api/settings/ai/workers/RANKER')).toMatchObject({ model_mode: 'FIXED', primary_model: null, tier_name: null });
+    });
+    it('adds models only from the route in use', async () => {
+      const heads = () => [...document.querySelectorAll('#view .aim-section-head button')].map(b => b.textContent);
+      await open('models');
+      expect(heads()).toEqual(['Sync from LiteLLM']);
+      routes['GET /api/settings/ai'] = onOpenRouter;
+      ui.AIM.data = undefined; await open('models');
+      expect(heads()).toEqual(['Add from OpenRouter']);
+    });
+    it('has only Settings for a provider with no list of models', async () => {
+      routes['GET /api/settings/ai'] = () => ({ ...onOpenRouter(), route: 'litellm', route_in_use: false, llm_provider: 'openai', gateway: { ...overview().gateway, gateway_enabled: false, direct_provider: 'openai', direct_label: 'OpenAI' } });
+      await open('workers');
+      expect(tabs()).toEqual(['settings']);
+      expect(document.querySelector('#view .aim-hist')).toBeNull();
+    });
   });
   it('keeps provider settings off the Workers, Models and Reliability tabs', async () => {
     for (const tab of ['workers', 'models', 'reliability']) {
@@ -105,20 +141,17 @@ describe('AI Orchestration → Models & routing', () => {
     expect(direct.textContent).toContain('Not ready');
     expect(direct.textContent).toContain('Save an API key for OpenRouter in Settings → API keys first');
   });
-  it('shows the connection at a glance and folds a long version history', async () => {
+  it('shows the connection and folds a long version history', async () => {
     const versions = Array.from({ length: 9 }, (_, i) => ({ id: 20 - i, version: 9 - i, changed_by: 'me', source: 'USER', summary: `Change ${9 - i}`, created_at: '2026-09-25T10:00:00' }));
     routes['GET /api/settings/ai/versions'] = () => ({ versions });
-    routes['GET /api/settings/ai/audit'] = () => ({ entries: [] });
     await open('settings'); await flush(); await flush();
-    expect([...document.querySelectorAll('#view .aim-conn-fact small')].map(x => x.textContent)).toEqual(['Connection', 'Version', 'Models last synced']);
-    expect(document.querySelector('#view .aim-conn-status').textContent).toContain('1.102.1');
+    expect(text()).toContain('Connected');
     expect(document.querySelectorAll('#view ol.aim-hist li')).toHaveLength(6);
     expect(document.querySelector('#view ol.aim-hist li.on').textContent).toContain('Active');
-    const more = document.querySelector('#view [data-act="aim-history-all"]');
-    expect(more.textContent).toBe('Show all 9 versions');
+    expect(document.querySelector('#view [data-act="aim-history-all"]').textContent).toBe('Show all 9 versions');
     ui.A['aim-history-all']();
-    expect(document.querySelectorAll('#view ol.aim-hist li')).toHaveLength(9);
     expect(document.querySelectorAll('#view [data-act="aim-restore"]')).toHaveLength(8);  // every version but the active one
+    expect(call('GET', '/api/settings/ai/audit')).toHaveLength(0);
   });
   it('shows the route, connection, version and each worker’s model and backups in one place', async () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), workers: [worker('RANKER', 'Ranker', { tier: 'PRIMARY_REASONING', fallback_model: 'local-fast', secondary_models: ['local-deep'] }, 'local-reasoning'), ...overview().workers.slice(1)] });
@@ -152,7 +185,6 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.getElementById('aiw-reasoning_effort')).not.toBeNull(); // local-reasoning reasons
     ui.setF('aiw', 'target', 'model:local-deep'); ui.render();
     expect(document.getElementById('aiw-reasoning_effort')).toBeNull(); // local-deep does not
-    expect(text()).toContain('does not support it');
     ui.setF('aiw', 'target', 'model:mystery'); ui.render();
     expect(text()).toContain('Structured Output Required');
     ui.setF('aiw', 'target', 'model:local-fast'); ui.render();
@@ -189,7 +221,7 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.getElementById('aiw-prompt_token_budget')).toBeNull();
     ui.A['aim-worker']({ dataset: { worker: 'RANKER' } });
     expect(document.getElementById('aiw-prompt_token_budget').value).toBe('6000');
-    expect(document.querySelector('.aim-drawer').textContent).toContain('Required requirements are never left out');
+    expect(document.querySelector('.aim-drawer').textContent).toContain('Required requirements never are');
     ui.setF('aiw', 'prompt_token_budget', '7000');
     await ui.A['aim-worker-save']({ dataset: { worker: 'RANKER' } });
     expect(body('PUT', '/api/settings/ai/workers/RANKER')).toMatchObject({ prompt_token_budget: 7000 });
@@ -233,7 +265,7 @@ describe('AI Orchestration → Models & routing', () => {
   });
 
   it('sets a model for a worker added after the account was configured (no config row yet)', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), workers: [...overview().workers, { worker_type: 'BROWSER_NAVIGATOR', label: 'Browser Navigator', description: 'Next step', structured_output_required: true, min_context_tokens: 16384, has_prompt: true, config: null, resolved: { model: null, assignment: null, note: 'nothing assigned' } }] });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), workers: [...overview().workers, { worker_type: 'BROWSER_NAVIGATOR', label: 'Browser Navigator', description: 'Next step', structured_output_required: true, min_context_tokens: 16384, config: null, resolved: { model: null, assignment: null, note: 'nothing assigned' } }] });
     routes['PUT /api/settings/ai/workers/BROWSER_NAVIGATOR'] = () => ({});
     routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
@@ -282,67 +314,37 @@ describe('AI Orchestration → Models & routing', () => {
     expect(document.activeElement.dataset.model).toBe('local-deep');
     expect(view.querySelector('[data-act="aim-fix"][data-path="somewhere"]')).toBeNull();
   });
-  it('shows requests too big for their model with the fixes that fit, and applies the one a person picks', async () => {
-    const size = (extra = {}) => ({ worker_type: 'RANKER', label: 'Ranker', model: 'local-reasoning', count: 36, last_at: '2026-10-25T22:37:42',
-      limits: [{ deployment: 'openai/gpt-oss-120b', kind: 'TPM', counts: 'total', limit: 8000, requested: 10159 }, { deployment: 'qwen/qwen3.8-27b', kind: 'OTPM', counts: 'output', limit: 1000, requested: 1667 }],
-      typical_input: 6327, typical_output: 800, input_over: false, output_cap: { value: 1000, typical_output: 800, known_safe: true, applied: false, current: null },
-      models: [{ name: 'local-deep', context_window: 131072, proven: true, in_chain: false }], has_backup: false, ...extra });
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), request_size: [size(), size({ worker_type: 'REVIEWER', label: 'Reviewer', input_over: true, output_cap: null, models: [] })] });
-    routes['PUT /api/settings/ai/workers/RANKER'] = () => ({});
+  it('offers the one fix that fits for requests too big for their model', async () => {
+    const size = (extra = {}) => ({ worker_type: 'RANKER', label: 'Ranker', model: 'local-reasoning', count: 36, limits: [], typical_input: 6327,
+      output_cap: { value: 1000, typical_output: 800, known_safe: true, applied: false }, models: [{ name: 'local-deep', context_window: 131072, proven: true }], ...extra });
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), request_size: [size(), size({ worker_type: 'REVIEWER', label: 'Reviewer', input_over: true, output_cap: null, count: 1 }),
+      size({ worker_type: 'INBOX_CLASSIFIER', label: 'Inbox Classifier', output_cap: null, models: [] }), size({ label: 'Fixed', output_cap: { value: 1, applied: true } })] });
+    routes['PUT /api/settings/ai/workers/RANKER'] = () => ({}); routes['PUT /api/settings/ai/workers/REVIEWER'] = () => ({});
     routes['POST /api/settings/ai/apply'] = () => ({ status: 'APPLIED', version: 5 });
     await open('workers');
-    expect(text()).toContain('Requests too big for their model');
-    expect(text()).toContain('36 requests refused as too large');
-    expect(text()).toContain('8K prompt + answer tokens/min (TPM)');
-    expect(text()).toContain('they are not cut short');
-    expect(text()).toContain("The prompt alone (~6.2K) is over local-reasoning's limit");  // the Reviewer: no cap is offered
-    expect(text()).toContain('No model in your catalog is known to have room');
-    expect(text()).toContain('Last 7 days · 2 workers · 72 requests refused');
-    const view = document.getElementById('view');
-    const [rankerCard, reviewerCard] = view.querySelectorAll('.aim-size');
-    // The meter draws the limit these requests overrun most: 6.3K + 800 against the 8K prompt + answer limit.
-    expect(rankerCard.querySelector('.aim-size-meter').getAttribute('aria-label')).toContain('against a limit of 7.8K prompt + answer');
-    expect(rankerCard.querySelector('.aim-size-verdict.brand [data-act="aim-size-cap"]')).not.toBeNull();
-    expect(reviewerCard.querySelector('.aim-size-verdict.warn').textContent).toContain('Switch to a model with more room');
-    expect(reviewerCard.querySelector('[data-act="aim-tab"][data-tab="models"]')).not.toBeNull();
-    const switchBtn = rankerCard.querySelector('[data-act="aim-size-use"]');
-    expect(switchBtn.getAttribute('aria-label')).toBe('Use local-deep instead of local-reasoning for Ranker');
-    expect(switchBtn.classList.contains('primary')).toBe(false);  // the cap is this card's primary action
-    expect(rankerCard.textContent).toContain('Recommended');
-    await ui.A['aim-size-cap'](view.querySelector('[data-act="aim-size-cap"]'));
+    const [capped, switched, none, ...rest] = document.querySelectorAll('#view .aim-size');
+    expect(rest).toHaveLength(0);  // a worker whose answers are already capped needs nothing
+    expect(capped.textContent).toContain('36 requests refused as too large'); expect(capped.textContent).toContain('they are not cut short');
+    expect(capped.querySelector('[data-act="aim-size-use"]')).toBeNull();
+    expect(switched.textContent).toContain('1 request refused as too large'); expect(switched.textContent).toContain("is over local-reasoning's limit");
+    expect(switched.querySelector('[data-act="aim-size-use"]').getAttribute('aria-label')).toBe('Use local-deep instead of local-reasoning for Reviewer');
+    expect(none.querySelector('[data-act="aim-tab"][data-tab="models"]')).not.toBeNull();
+    await ui.A['aim-size-backup'](switched.querySelector('[data-act="aim-size-backup"]'));
+    expect(body('PUT', '/api/settings/ai/workers/REVIEWER')).toEqual({ revision: 7, fallback_model: 'local-deep', secondary_models: [] });
+    await ui.A['aim-size-cap'](capped.querySelector('[data-act="aim-size-cap"]'));
     expect(body('PUT', '/api/settings/ai/workers/RANKER')).toEqual({ revision: 7, max_output_tokens: 1000 });
-    await ui.A['aim-size-backup'](view.querySelector('[data-act="aim-size-backup"]'));
-    expect(body('PUT', '/api/settings/ai/workers/RANKER')).toEqual({ revision: 7, fallback_model: 'local-deep', secondary_models: [] });
-    await ui.A['aim-size-use'](view.querySelector('[data-act="aim-size-use"]'));
-    expect(body('PUT', '/api/settings/ai/workers/RANKER')).toMatchObject({ model_mode: 'FIXED', primary_model: 'local-deep', fallback_model: null, secondary_models: [] });
+    await ui.A['aim-size-use'](document.querySelector('[data-act="aim-size-use"]'));
+    expect(body('PUT', '/api/settings/ai/workers/REVIEWER')).toMatchObject({ model_mode: 'FIXED', primary_model: 'local-deep', fallback_model: null, secondary_models: [] });
     // A refusing backup or escalation model is replaced where it is; the worker's own model stays.
     const use = (role, replace) => ({ dataset: { worker: 'RANKER', model: 'local-deep', replace, role } });
-    const ranker = overview().workers.find(w => w.worker_type === 'RANKER');
-    ui.AIM.data.workers = ui.AIM.data.workers.map(w => w.worker_type === 'RANKER' ? { ...ranker, config: { ...ranker.config, fallback_model: 'local-fast', secondary_models: ['mystery'], escalation: { model: 'mystery', tier: null, conditions: ['LOW_CONFIDENCE'], confidence_threshold: 0.8 } } } : w);
+    const ranker = overview().workers[0], escalation = { model: 'mystery', tier: null, conditions: ['LOW_CONFIDENCE'], confidence_threshold: 0.8 };
+    const set = config => { ui.AIM.data.workers = ui.AIM.data.workers.map(w => w.worker_type === 'RANKER' ? { ...ranker, config: { ...ranker.config, ...config } } : w); };
+    set({ fallback_model: 'local-fast', secondary_models: ['mystery'] });
     await ui.A['aim-size-use'](use('backup', 'local-fast'));
     expect(body('PUT', '/api/settings/ai/workers/RANKER')).toEqual({ revision: 7, fallback_model: 'local-deep', secondary_models: ['mystery'] });
-    ui.AIM.data.workers = ui.AIM.data.workers.map(w => w.worker_type === 'RANKER' ? { ...ranker, config: { ...ranker.config, escalation: { model: 'mystery', tier: null, conditions: ['LOW_CONFIDENCE'], confidence_threshold: 0.8 } } } : w);
+    set({ escalation });
     await ui.A['aim-size-use'](use('escalation', 'mystery'));
-    expect(body('PUT', '/api/settings/ai/workers/RANKER')).toEqual({ revision: 7, escalation: { model: 'local-deep', tier: null, conditions: ['LOW_CONFIDENCE'], confidence_threshold: 0.8 } });
-  });
-  it('makes switching the primary fix when no cap helps, folds extra models away and marks existing backups', async () => {
-    const m = (name, extra = {}) => ({ name, context_window: 131072, proven: false, in_chain: false, ...extra });
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), request_size: [{ worker_type: 'RANKER', label: 'Ranker', model: 'local-reasoning', role: 'primary', count: 1, last_at: '2026-10-25T22:37:42',
-      limits: [{ deployment: 'openai/gpt-oss-120b', kind: 'ITPM', counts: 'input', limit: 6000, requested: 7000 }], typical_input: 7000, typical_output: null, input_over: true, output_cap: null,
-      models: [m('local-deep', { proven: true, in_chain: true }), m('local-fast'), m('mystery', { context_window: null })], has_backup: true }] });
-    await open('workers');
-    const card = document.querySelector('#view .aim-size');
-    expect(card.textContent).toContain('1 request refused as too large');
-    const [first, second] = card.querySelectorAll('.aim-size-model');
-    expect(first.querySelector('[data-act="aim-size-use"]').classList.contains('primary')).toBe(true);
-    expect(first.querySelector('[data-act="aim-size-backup"]')).toBeNull();
-    expect(first.textContent).toContain('Backup');
-    expect(first.textContent).toContain('Proven for this worker');
-    expect(second.querySelector('[data-act="aim-size-backup"]')).not.toBeNull();
-    const more = card.querySelector('details[data-settings-details="aim-size-more:RANKER:local-reasoning"]');
-    expect(more.textContent).toContain('1 more model');
-    expect(more.textContent).toContain('context unknown');
-    expect(card.querySelector('details[data-settings-details="aim-size-limits:RANKER:local-reasoning"]').textContent).toContain('prompt tokens/min (ITPM)');
+    expect(body('PUT', '/api/settings/ai/workers/RANKER')).toEqual({ revision: 7, escalation: { ...escalation, model: 'local-deep' } });
   });
   it('saves backups in order as the fallback and secondary models, growing the list as it fills', async () => {
     routes['PUT /api/settings/ai/workers/RANKER'] = () => ({ worker: {}, draft_revision: 8 });
@@ -430,9 +432,8 @@ describe('AI Orchestration → Models & routing', () => {
     await open('models');
     const [card, fast] = document.querySelectorAll('.aim-mcard');
     expect(card.querySelector('.aim-mcard-fb .aim-chain').textContent).toBe('1local-fast');
-    expect(card.querySelector('.aim-mcard-fb').textContent).toContain('Rests 15 minutes after a rate limit or failures');
-    expect(fast.querySelector('.aim-mcard-fb').textContent).toContain('No fallback');
-    expect(fast.querySelector('.aim-mcard-fb').textContent).toContain('Rests as set in Reliability');
+    expect(card.querySelector('.aim-mcard-fb').textContent).toContain('Rests 15 minutes after a failure');
+    expect(fast.querySelector('.aim-mcard-fb')).toBeNull();  // nothing set: nothing shown until ⋯ is open
     expect(card.querySelector('.aim-mcard-stats').textContent).toContain('147.5s');  // long latencies in seconds
     expect(fast.querySelector('.aim-mcard-stats').textContent).toContain('840ms');
     ui.A['aim-fb-edit']({ dataset: { name: 'local-reasoning' } });
@@ -462,12 +463,12 @@ describe('AI Orchestration → Models & routing', () => {
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
     expect(document.querySelector('[data-act="aim-model-remove"][data-name="local-fast"]').textContent).toBe('Delete model');
     await ui.A['aim-model-remove']({ dataset: { name: 'local-fast' } });
-    expect(confirm.mock.calls.at(-1)[0]).toContain('It stays in LiteLLM');
+    expect(confirm.mock.calls.at(-1)[0]).toContain('Its provider keeps it');
     expect(call('POST', '/api/settings/ai/apply')).toHaveLength(0);  // refused: nothing applied
     const card = [...document.querySelectorAll('.aim-mcard')].find(c => c.textContent.includes('local-fast'));
     expect(card.querySelector('[role="alert"]').textContent).toContain('Still used by: tier FAST, Ranker (backup 1)');
     await ui.A['aim-model-remove']({ dataset: { name: 'whisper' } });
-    expect(confirm.mock.calls.at(-1)[0]).toContain('It stays in LiteLLM');
+    expect(confirm.mock.calls.at(-1)[0]).toContain('Its provider keeps it');
     expect(body('POST', '/api/settings/ai/models/whisper/remove')).toEqual({ revision: 7 });
     expect(document.getElementById('toast').textContent).toBe('whisper deleted · no longer a backup for Tailor · v5');
     confirm.mockReturnValueOnce(false);
@@ -513,51 +514,28 @@ describe('AI Orchestration → Models & routing', () => {
         { model: 'local-fast', basis: 'PLATFORM', score: 97, flags: [], stats: { success_pct: 97, schema_valid_pct: null, avg_ms: 12000 }, apply: { model_mode: 'FIXED', primary_model: 'local-fast', fallback_model: null, secondary_models: [] } },
         { model: 'local-deep', basis: 'CATALOG', score: 80, flags: [], catalog_score: 80, current_catalog_score: 40, apply: { model_mode: 'FIXED', primary_model: 'local-deep', fallback_model: null, secondary_models: [] } }],
       needs: { context_tokens: 26000, typical_request_tokens: 26000, structured_output: true }, screened: { considered: 9, rejected: { CONTEXT_UNKNOWN: 2, REFUSED_AS_TOO_LARGE: 1, LOW_SUCCESS: 2, NO_EVIDENCE: 1 } } },
-    REVIEWER: { requests: 0, current: 'local-deep', context: { samples: 0, avg_input_tokens: null, p90_input_tokens: null, window: 24576, model: 'local-deep', utilization_pct: null, near_limit: false }, best: [], suggestions: [], needs: { context_tokens: 16384, typical_request_tokens: null, structured_output: true }, screened: { considered: 4, rejected: { STRUCTURED_OUTPUT_UNKNOWN: 1, NOT_BETTER: 3 } } },
-    INBOX_CLASSIFIER: { requests: 9, current: 'jobhunt-auto', context: { samples: 9, avg_input_tokens: 800, p90_input_tokens: 900, window: null, model: 'jobhunt-auto', utilization_pct: null, near_limit: false }, best: [], suggestions: [] } } });
+    REVIEWER: { requests: 0, current: 'local-deep', best: [], suggestions: [], needs: { context_tokens: 16384, typical_request_tokens: null, structured_output: true }, screened: { considered: 4, rejected: { STRUCTURED_OUTPUT_UNKNOWN: 1, NOT_BETTER: 3 } } },
+    INBOX_CLASSIFIER: { requests: 9, current: 'jobhunt-auto', best: [], suggestions: [] } } });
   const withInsights = async (data = insights()) => { routes['GET /api/settings/ai/insights'] = () => data; ui.AIM.insights = undefined; ui.AIM.insightsStale = false; ui.AIM.insightOpen = {}; await open('workers'); await flush(); };
   const row = type => document.querySelector(`[data-worker-row="${type}"]`);
 
-  it('shows each worker’s average context against its model’s window', async () => {
-    await withInsights();
-    const meter = row('RANKER').querySelector('.aim-ctx');
-    expect(meter.textContent).toBe('6.1K avg prompt · 25.2% of 24K');
-    expect(meter.className).toContain('warn');  // its larger requests are close to the window
-    expect(meter.title).toContain('9 in 10 are under 21,000');
-    expect(meter.querySelector('i').style.width).toBe('25.2%');
-    expect(row('REVIEWER').querySelector('.aim-ctx')).toBeNull();  // nothing sent lately: nothing to show
-    const unknown = row('INBOX_CLASSIFIER').querySelector('.aim-ctx');
-    expect(unknown.textContent).toBe('800 avg prompt');
-    expect(unknown.querySelector('.aim-ctx-bar')).toBeNull();  // no window known: no empty bar
-  });
 
   it('opens a worker’s insights: best models, models worth trying and why', async () => {
     await withInsights();
     const toggle = row('RANKER').querySelector('.aim-ins-toggle');
     expect(toggle.textContent).toBe('✦2');  // measured suggestions only; the catalog idea waits in the panel
     expect(toggle.getAttribute('aria-label')).toBe('Insights for Ranker, 2 suggestions');
-    expect(row('REVIEWER').querySelector('.aim-ins-toggle').textContent).toBe('Insights');
-    expect(document.querySelector('.aim-ins')).toBeNull();
+    expect(row('REVIEWER').querySelector('.aim-ins-toggle')).toBeNull();  // nothing to switch to: no button
     await ui.A['aim-insight-toggle']({ dataset: { worker: 'RANKER' } });
     const panel = document.getElementById('aim-ins-RANKER').textContent;
-    expect(panel).toContain('Average prompt6.1K');
     expect(panel).toContain('99% ok · JSON 100% · 1.4 s typical · 60 requests');
     expect(panel).toContain('In use');
     expect(panel).toContain('On requests this size in Reviewer: 100% ok · JSON 98% · 700 ms typical · 40 requests');
     expect(panel).toContain('window not reported, but it has answered requests this large');
-    // Every other model is accounted for, by the check it failed.
-    expect(panel).toContain('Not suggested: 3 not shown to fit a 25.4K-token request; 2 under 90% success on comparable requests; 1 with no requests of this size yet.');
-    expect(panel).toContain('answers at least 90% of comparable ones and beats the model in use');
     expect(panel).toContain('Across accounts on this server: 97% ok · 12 s typical');
     expect(panel).toContain('Catalog score 80 vs 40 for the current model');
     expect(panel).toContain('then local-reasoning → local-fast');
     expect(document.querySelectorAll('#aim-ins-RANKER [data-act="aim-insight-apply"]')).toHaveLength(4);  // not the model in use
-    await ui.A['aim-insight-toggle']({ dataset: { worker: 'REVIEWER' } });
-    const empty = document.getElementById('aim-ins-REVIEWER').textContent;
-    expect(empty).toContain('No answered requests in the last 30 days');
-    expect(empty).toContain('No model has 20 requests from Reviewer yet');
-    expect(empty).toContain('Nothing looks better than what it uses now');
-    expect(empty).toContain('Checked 4 other models: 1 without proven JSON output; 3 no better than the model in use.');
     await ui.A['aim-insight-toggle']({ dataset: { worker: 'RANKER' } });
     expect(document.getElementById('aim-ins-RANKER')).toBeNull();
   });
@@ -589,24 +567,6 @@ describe('AI Orchestration → Models & routing', () => {
     expect(text()).toContain('Ranker: mystery is not served by LiteLLM');
   });
 
-  it('finds workers by name or model and narrows to those with a suggestion', async () => {
-    await withInsights();
-    const shown = () => [...document.querySelectorAll('[data-worker-row]')].map(r => r.dataset.workerRow);
-    expect(shown()).toEqual(['RANKER', 'REVIEWER', 'INBOX_CLASSIFIER']);
-    expect(document.querySelector('[data-chip="suggest"] b').textContent).toBe('1');
-    expect(document.querySelector('[data-chip="near"] b').textContent).toBe('1');
-    expect(document.querySelector('[data-chip="unhealthy"]')).toBeNull();
-    ui.setF('aim-wf', 'q', 'local-deep'); ui.render();
-    expect(shown()).toEqual(['REVIEWER']);
-    expect(text()).toContain('Showing 1 of 3');
-    ui.setF('aim-wf', 'q', 'zzz'); ui.render();
-    expect(text()).toContain('No workers match');
-    await ui.A['aim-wf-clear']();
-    await ui.A['aim-wf-chip']({ dataset: { chip: 'suggest' } });
-    expect(shown()).toEqual(['RANKER']);
-    await ui.A['aim-wf-chip']({ dataset: { chip: 'suggest' } });
-    expect(shown()).toHaveLength(3);
-  });
 
   it('keeps a long backup chain to one line and flags only measured suggestions', async () => {
     routes['GET /api/settings/ai'] = () => { const o = overview(); Object.assign(o.workers[0].config, { fallback_model: 'local-fast', secondary_models: ['local-deep', 'mystery', 'spare'] }); return o; };
@@ -616,7 +576,6 @@ describe('AI Orchestration → Models & routing', () => {
     expect(chain).toEqual(['1local-fast', '2local-deep', '+2']);
     expect(row('RANKER').querySelector('.aim-chain-more').title).toBe('Backup 3: mystery\nBackup 4: spare');
     expect(row('REVIEWER').querySelector('.aim-ins-toggle').className).not.toContain('has');
-    expect(document.querySelector('[data-chip="suggest"] b').textContent).toBe('1');
     await ui.A['aim-insight-toggle']({ dataset: { worker: 'REVIEWER' } });
     expect(document.getElementById('aim-ins-REVIEWER').textContent).toContain('Catalog score 80');
   });
@@ -625,49 +584,21 @@ describe('AI Orchestration → Models & routing', () => {
     routes['GET /api/settings/ai/insights'] = () => [{ detail: 'boom' }, 500];
     ui.AIM.insights = undefined; await open('workers'); await flush();
     expect(ui.AIM.insights).toBeNull();
-    expect(document.querySelector('.aim-ctx')).toBeNull();
     expect(document.querySelector('.aim-ins-toggle')).toBeNull();
     expect(document.querySelectorAll('[data-worker-row]')).toHaveLength(3);
   });
 
-  it('searches, filters and sorts the model catalog', async () => {
-    routes['GET /api/settings/ai'] = () => { const o = overview(); o.models[0].health_status = 'UNHEALTHY'; o.models[0].hosting = 'LOCAL'; o.models[2].hosting = 'CLOUD'; o.models[2].health_status = 'HEALTHY'; o.models[2].health_latency_ms = 90; return o; };
+  it('offers a search only once the catalog is long, matching names and the workers that use a model', async () => {
+    await open('models');
+    expect(document.getElementById('aim-mf-q')).toBeNull();
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [...overview().models, ...Array.from({ length: 5 }, (_, i) => model(`extra-${i}`))] });
     await open('models');
     const cards = () => [...document.querySelectorAll('.aim-mcard')].map(c => c.dataset.model);
-    expect(cards()).toEqual(['local-fast', 'local-reasoning', 'local-deep', 'mystery']);
-    expect(document.querySelector('[data-chip="use:USED"] b').textContent).toBe('1');
-    expect(document.querySelector('.aim-mf-status')).toBeNull();
-    // A worker's name finds the model it uses; every word must match.
-    ui.setF('aim-mf', 'q', 'ranker'); ui.render();
-    expect(cards()).toEqual(['local-reasoning']);
-    expect(document.querySelector('.aim-mf-status').textContent).toContain('Showing 1 of 4');
-    ui.setF('aim-mf', 'q', 'local deep'); ui.render();
-    expect(cards()).toEqual(['local-deep']);
-    ui.setF('aim-mf', 'q', 'nothing-here'); ui.render();
-    expect(cards()).toEqual([]);
-    expect(text()).toContain('No models match');
-    await ui.A['aim-mf-clear']();
-    expect(cards()).toHaveLength(4);
-    // Chips: any within a group, all across groups.
-    await ui.A['aim-mf-chip']({ dataset: { chip: 'use:UNUSED' } });
-    expect(cards()).toEqual(['local-fast', 'local-deep', 'mystery']);
-    await ui.A['aim-mf-chip']({ dataset: { chip: 'host:LOCAL' } });
-    await ui.A['aim-mf-chip']({ dataset: { chip: 'host:CLOUD' } });
-    expect(cards()).toEqual(['local-fast', 'local-deep']);
-    expect(document.querySelector('[data-chip="host:LOCAL"]').getAttribute('aria-pressed')).toBe('true');
-    await ui.A['aim-mf-chip']({ dataset: { chip: 'use:UNUSED' } });  // off again
-    expect(cards()).toEqual(['local-fast', 'local-deep']);
-    await ui.A['aim-mf-clear']();
-    // Sorting: problems first by health, then the fastest known latency first.
-    ui.setF('aim-mf', 'sort', 'health'); ui.render();
-    expect(cards()).toEqual(['local-fast', 'local-reasoning', 'mystery', 'local-deep']);
-    ui.setF('aim-mf', 'sort', 'latency'); ui.render();
-    expect(cards()[0]).toBe('local-deep');
-    ui.setF('aim-mf', 'sort', 'used'); ui.render();
-    expect(cards()[0]).toBe('local-reasoning');
-    ui.setF('aim-mf', 'sort', 'name'); ui.render();
-    expect(cards()).toEqual(['local-deep', 'local-fast', 'local-reasoning', 'mystery']);
-    ui.setF('aim-mf', 'sort', 'catalog'); ui.render();
+    expect(cards()).toHaveLength(9);
+    ui.setF('aim-mf', 'q', 'ranker'); ui.render(); expect(cards()).toEqual(['local-reasoning']);
+    ui.setF('aim-mf', 'q', 'local deep'); ui.render(); expect(cards()).toEqual(['local-deep']);
+    ui.setF('aim-mf', 'q', 'nothing-here'); ui.render(); expect(text()).toContain('No models match');
+    await ui.A['aim-mf-clear'](); expect(cards()).toHaveLength(9);
   });
 
   it('names errors it cannot read as a plain failure', async () => {
@@ -688,15 +619,14 @@ describe('AI Orchestration → Models & routing', () => {
     await ui.A['aim-conn-save']();
     expect(body('PUT', '/api/settings/ai/connection')).toEqual({ base_url: 'http://litellm:4000' });
     await ui.A['aim-conn-test']();
-    expect(text()).toContain('✓ LiteLLM reachable'); expect(text()).toContain('✗ Authentication');
+    expect(text()).toContain('LiteLLM refused the API key');
   });
 
   it('lists version history and rolls back as a new version', async () => {
     routes['GET /api/settings/ai/versions'] = () => ({ versions: [{ id: 14, version: 4, changed_by: 'me', source: 'USER', summary: 'Reviewer', created_at: '2026-09-25T10:00:00' }, { id: 12, version: 2, changed_by: 'system', source: 'MIGRATION', summary: 'Initial', created_at: '2026-09-24T10:00:00' }] });
-    routes['GET /api/settings/ai/audit'] = () => ({ entries: [{ action: 'APPLY', result: 'REJECTED', actor: 'me', source: 'USER', error: 'bad', created_at: '2026-09-25T10:00:00' }] });
     routes['POST /api/settings/ai/versions/12/restore'] = () => ({ version: 5 });
     await open('settings'); await flush(); await flush();
-    expect(text()).toContain('v4'); expect(text()).toContain('Initial'); expect(text()).toContain('REJECTED');
+    expect(text()).toContain('v4'); expect(text()).toContain('Initial');
     expect(document.querySelectorAll('[data-act="aim-restore"]').length).toBe(1); // not on the active version
     await ui.A['aim-restore']({ dataset: { id: 12, version: 2 } });
     expect(body('POST', '/api/settings/ai/versions/12/restore')).toEqual({ base_version: 4 });
@@ -771,12 +701,12 @@ describe('Settings → AI Models actions', () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [model('local-fast', { present_in_litellm: false, health_status: 'HEALTHY', health_latency_ms: 90 }), model('bad', { enabled: false, health_status: 'UNHEALTHY' })] });
     await open('models');
     expect(text()).toContain('Not in LiteLLM'); expect(text()).toContain('Healthy'); expect(text()).toContain('Unhealthy');
-    expect(document.querySelector('[data-act-change="aim-model-type"]')).toBeNull();  // type and management sit behind ⋯
+    expect(document.querySelector('[data-act-change="aim-model-embedding"]')).toBeNull();  // management sits behind ⋯
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
-    expect(document.querySelector('[data-act-change="aim-model-type"]').dataset.name).toBe('local-fast');
+    expect(document.querySelector('[data-act-change="aim-model-embedding"]').dataset.name).toBe('local-fast');
     expect(text()).toContain('Delete model');
     ui.A['aim-model-more']({ dataset: { name: 'local-fast' } });
-    expect(document.querySelector('[data-act-change="aim-model-type"]')).toBeNull();
+    expect(document.querySelector('[data-act-change="aim-model-embedding"]')).toBeNull();
     await ui.A['aim-model-toggle']({ dataset: { name: 'local-fast', on: '' } });
     expect(body('PUT', '/api/settings/ai/models/local-fast')).toEqual({ revision: 7, enabled: false });
     expect(document.getElementById('toast').textContent).toBe('local-fast disabled · v5');
@@ -784,8 +714,8 @@ describe('Settings → AI Models actions', () => {
     await ui.A['aim-model-toggle']({ dataset: { name: 'local-fast', on: '' } });
     expect(document.getElementById('toast').textContent).toBe("local-fast disabled · no longer a backup for Ranker, Reviewer, local-deep's fallbacks · v5");
     routes['PUT /api/settings/ai/models/local-fast'] = ok;
-    await ui.A['aim-model-type']({ dataset: { name: 'local-fast' }, value: 'FAST' });
-    expect(body('PUT', '/api/settings/ai/models/local-fast')).toEqual({ revision: 7, model_type: 'FAST' });
+    await ui.A['aim-model-embedding']({ dataset: { name: 'local-fast' }, checked: true });
+    expect(body('PUT', '/api/settings/ai/models/local-fast')).toEqual({ revision: 7, model_type: 'EMBEDDING' });
     await ui.A['aim-sync']();
     expect(document.getElementById('toast').textContent).toBe('5 models discovered, 1 new · v5');
     expect(call('POST', '/api/settings/ai/apply').length).toBe(4);
@@ -793,69 +723,37 @@ describe('Settings → AI Models actions', () => {
     await open('models');
     expect(text()).toContain('No models yet');
   });
-  it('previews the top OpenRouter models by the chosen criteria and adds only the picked ones', async () => {
-    const direct = () => ({ ...overview(), gateway_enabled: false, llm_provider: 'openrouter', gateway: { ...overview().gateway, gateway_enabled: false },
-      models: [...overview().models, model('openrouter/vendor/cheap:free', { provider: 'openrouter', underlying_model: 'vendor/cheap:free', source: 'OPENROUTER', present_in_litellm: false })] });
-    routes['GET /api/settings/ai'] = direct;
-    const listed = { listed: 4, matching: 3, ranks: ['cheapest', 'context', 'newest'], models: [
-      { model_id: 'vendor/cheap:free', name: 'Cheap', input_per_million: 0, output_per_million: 0, context_window: 32000, free: true, structured_output: true, in_catalog: true },
-      { model_id: 'vendor/mid', name: 'Mid', input_per_million: 1, output_per_million: 2, context_window: 128000, structured_output: true, reasoning: true, in_catalog: false },
-      { model_id: 'vendor/big', name: 'Big', input_per_million: 5, output_per_million: 15, context_window: 1000000, in_catalog: false }] };
-    routes['GET /api/settings/ai/openrouter/models'] = () => listed;
-    const orAsked = () => fetchMock.mock.calls.map(([u]) => u).filter(u => u.startsWith('/api/settings/ai/openrouter/models?'));
-    routes['POST /api/settings/ai/models/sync-openrouter'] = () => ({ models: 1, added: ['openrouter/vendor/mid'], missing: [], facts_changed: false, draft_revision: 8 });
-    await open('workers');
-    expect(text()).toContain('A worker assigned a model you added from OpenRouter uses it');
+  it('finds OpenRouter models, by the chosen criteria, and adds only the ticked ones', async () => {
+    routes['GET /api/settings/ai'] = () => ({ ...overview(), gateway_enabled: false, llm_provider: 'openrouter', gateway: { ...overview().gateway, gateway_enabled: false },
+      models: [model('openrouter/vendor/cheap:free', { provider: 'openrouter', underlying_model: 'vendor/cheap:free', source: 'OPENROUTER', present_in_litellm: false })] });
+    routes['GET /api/settings/ai/openrouter/models'] = () => ({ listed: 4, matching: 30, ranks: ['cheapest', 'newest'], models: [
+      { model_id: 'vendor/mid', name: 'Mid', input_per_million: 1, output_per_million: 2, context_window: 128000 }, { model_id: 'vendor/free', name: 'Free', free: true }] });
+    routes['POST /api/settings/ai/models/sync-openrouter'] = () => ({ added: ['openrouter/vendor/mid'] });
+    const asked = () => fetchMock.mock.calls.map(([u]) => u).filter(u => u.startsWith('/api/settings/ai/openrouter/models?')).at(-1);
     await open('models');
-    const buttons = [...document.querySelectorAll('#view .aim-section-head button')].map(b => b.textContent);
-    expect(buttons.slice(0, 2)).toEqual(['Sync from OpenRouter', 'Sync from LiteLLM']);
-    expect(document.querySelector('#view .aim-section-head [data-act="aim-or-toggle"]').className).toContain('primary');
-    const card = document.querySelector('#view [data-model="openrouter/vendor/cheap:free"]');
-    expect(card.textContent).toContain('OpenRouter'); expect(card.textContent).not.toContain('Not in LiteLLM');
+    expect([...document.querySelectorAll('#view .aim-section-head button')].map(b => b.textContent)).toEqual(['Add from OpenRouter']);
+    expect(document.querySelector('#view [data-model="openrouter/vendor/cheap:free"]').textContent).not.toContain('Not in LiteLLM');  // this route does not need LiteLLM
     await ui.A['aim-or-toggle'](); await flush();
-    const asked = orAsked().at(-1);
-    expect(asked).toContain('rank=cheapest'); expect(asked).toContain('limit=10'); expect(asked).toContain('structured=true');
-    expect(document.querySelectorAll('#view [data-or-model]').length).toBe(3);
-    expect(text()).toContain('Top 3 of 3 matching');
-    expect([...ui.AIM.orPicked]).toEqual(['vendor/mid', 'vendor/big']);  // the one already in the catalog starts unticked
-    ui.A['aim-or-pick']({ checked: false, dataset: { id: 'vendor/big' } });
-    expect(document.querySelector('#view [data-act="aim-or-add"]').textContent).toBe('Add 1 model');
-    ui.setF('aim-or', 'rank', 'context'); ui.setF('aim-or', 'free', true); ui.setF('aim-or', 'min_context', '64000'); ui.setF('aim-or', 'limit', '99');
-    await ui.A['aim-or-preview']({ dataset: { refresh: '1' } });
-    const again = orAsked().at(-1);
-    expect(again).toContain('rank=context'); expect(again).toContain('free=true'); expect(again).toContain('min_context=64000');
-    expect(again).toContain('limit=50'); expect(again).toContain('refresh=true');
-    ui.A['aim-or-pick']({ checked: false, dataset: { id: 'vendor/big' } });
+    expect(asked()).toContain('rank=cheapest&structured=true');
+    expect(text()).toContain('$1.0 / $2.0'); expect(text()).toContain('Top 2 of 30');
+    expect(document.querySelector('[data-act="aim-or-add"]').disabled).toBe(true);  // nothing is ticked for you
+    ui.setF('aim-or', 'rank', 'newest'); ui.setF('aim-or', 'free', true);
+    await ui.A['aim-or-preview']();
+    expect(asked()).toContain('rank=newest&free=true&structured=true');
+    ui.A['aim-or-pick']({ checked: true, dataset: { id: 'vendor/mid' } });
+    expect(document.querySelector('[data-act="aim-or-add"]').textContent).toBe('Add 1 model');
     await ui.A['aim-or-add']();
     expect(body('POST', '/api/settings/ai/models/sync-openrouter')).toEqual({ ids: ['vendor/mid'] });
     expect(document.getElementById('toast').textContent).toContain('1 OpenRouter model added');
     expect(ui.AIM.orOpen).toBe(false);
   });
-  it('filters the catalog by source and by OpenRouter free models', async () => {
-    routes['GET /api/settings/ai'] = () => ({ ...overview(), models: [...overview().models,
-      model('openrouter/vendor/cheap:free', { provider: 'openrouter', underlying_model: 'vendor/cheap:free', source: 'OPENROUTER', present_in_litellm: false }),
-      model('openrouter/vendor/mid', { provider: 'openrouter', underlying_model: 'vendor/mid', source: 'OPENROUTER', present_in_litellm: false })] });
-    await open('models');
-    const chip = id => document.querySelector(`#view [data-chip="${id}"]`);
-    expect(chip('source:OPENROUTER').textContent).toContain('2'); expect(chip('price:FREE').textContent).toContain('1');
-    ui.A['aim-mf-chip']({ dataset: { chip: 'price:FREE' } });
-    expect([...document.querySelectorAll('#view .aim-mcard')].map(c => c.dataset.model)).toEqual(['openrouter/vendor/cheap:free']);
-    // On the LiteLLM route a model LiteLLM does not serve still says so.
-    expect(document.querySelector('#view [data-model="openrouter/vendor/cheap:free"]').textContent).toContain('Not in LiteLLM');
-  });
-  it('edits tiers', async () => {
+  it('changes the model behind a tier, which also turns a switched-off tier on', async () => {
     routes['PUT /api/settings/ai/tiers/FAST'] = ok;
-    routes['PUT /api/settings/ai/tiers/CHEAP'] = ok;
+    routes['GET /api/settings/ai'] = () => { const o = overview(); o.tiers.FAST.enabled = false; return o; };
     await open('models');
+    expect(document.querySelector('select[data-tier="FAST"]').value).toBe('');  // off reads as not set
     await ui.A['aim-tier-model']({ dataset: { tier: 'FAST' }, value: 'local-reasoning' });
-    expect(body('PUT', '/api/settings/ai/tiers/FAST')).toEqual({ revision: 7, litellm_model_name: 'local-reasoning' });
-    await ui.A['aim-tier-toggle']({ dataset: { tier: 'FAST', on: '' } });
-    expect(body('PUT', '/api/settings/ai/tiers/FAST')).toEqual({ revision: 7, enabled: false });
-    ui.A['aim-tier-add']();
-    expect(call('PUT', '/api/settings/ai/tiers/CHEAP').length).toBe(0);
-    ui.setF('aim-tier', 'new', 'cheap');
-    await ui.A['aim-tier-add']();
-    expect(body('PUT', '/api/settings/ai/tiers/CHEAP')).toEqual({ revision: 7, enabled: true });
+    expect(body('PUT', '/api/settings/ai/tiers/FAST')).toEqual({ revision: 7, litellm_model_name: 'local-reasoning', enabled: true });
   });
 
   it('saves a key, removes it and shows where the connection stands', async () => {
@@ -863,7 +761,7 @@ describe('Settings → AI Models actions', () => {
     routes['GET /api/settings/ai'] = () => ({ ...overview(), connection: { ...overview().connection, secret_storage: false, base_url_saved: '', base_url_env: 'http://env:4000', last_error: 'old error', status: 'AUTH_FAILED' } });
     await open('settings');
     expect(text()).toContain('Key storage is unavailable'); expect(text()).toContain('Using the server default http://env:4000');
-    expect(text()).toContain('Models last synced'); expect(text()).toContain('old error');
+    expect(text()).toContain('Authentication failed'); expect(text()).toContain('old error');
     ui.setF('aim-conn', 'api_key', 'sk-new-key-1234');
     await ui.A['aim-conn-save']();
     expect(body('PUT', '/api/settings/ai/connection')).toEqual({ api_key: 'sk-new-key-1234' });
@@ -885,7 +783,7 @@ describe('Settings → AI Models actions', () => {
   it('handles an empty history and a failed history load', async () => {
     routes['GET /api/settings/ai/versions'] = () => [{ detail: 'nope' }, 500];
     await open('settings'); await flush(); await flush();
-    expect(ui.AIM.versions).toEqual([]); expect(text()).toContain('Nothing recorded yet');
+    expect(ui.AIM.versions).toEqual([]); expect(text()).toContain('No versions yet');
     confirm.mockReturnValueOnce(false);
     ui.A['aim-restore']({ dataset: { id: 1, version: 1 } });
     expect(call('POST', '/api/settings/ai/versions/1/restore').length).toBe(0);

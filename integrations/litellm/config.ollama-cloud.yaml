@@ -2,12 +2,13 @@
 # Job Hunt OS worker. No GPU is needed; the model runs in Ollama Cloud on your Ollama account.
 #
 #   export OLLAMA_API_KEY=...                 # ollama.com → Settings → Keys
-#   export LITELLM_MASTER_KEY=sk-jobhunt-local  # any secret; enter it in Settings → AI Models → LiteLLM
+#   export LITELLM_MASTER_KEY=sk-jobhunt-local  # any secret; enter it in AI Orchestration → Models & routing → Settings
 #   pip install 'litellm[proxy]'
 #   litellm --config integrations/litellm/config.ollama-cloud.yaml --port 4000
 #
-# Then in Job Hunt OS: Settings → AI Models → LiteLLM → base URL http://localhost:4000 and the master key →
-# Test Connection → Sync models from LiteLLM → Use LiteLLM gateway → assign nemotron-3-nano:30b-cloud to the tiers.
+# Then in Job Hunt OS: AI Orchestration → Models & routing → Settings → LiteLLM route, base URL
+# http://localhost:4000 and the master key; then Models → Sync from LiteLLM and assign nemotron-3-nano:30b-cloud to
+# the tiers.
 #
 # Credentials stay environment references (os.environ/...): never paste a key into this file.
 

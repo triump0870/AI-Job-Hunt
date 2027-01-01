@@ -13,17 +13,16 @@ yet, and how to add a stage. The rules a change has to keep are in AGENTS.md ("A
 | `job_description_parse_tasks` | JD parse attempts and timing | JD parser queue and throughput, live packets, JD parser → Ranker edge |
 | `job_ranking_tasks`, `job_rankings` | Ranking attempts; the stored fit analysis with its model and config version | Ranker queue, live packets, the job path's ranking decision |
 | `tailor_tasks` (`stage`: queued / ranking / tailoring / reviewing) | Background tailoring runs | Tailor and Reviewer live counts and packets |
-| `resume_variants` (`reviewer_score`, `reviewer_notes.decision`) | Tailored versions and their reviews | Tailor → Reviewer, Reviewer → Approval / re-tailor edges; reviewer outcome quality |
+| `resume_variants` (`reviewer_score`, `reviewer_notes.decision`) | Tailored versions and their reviews | Tailor → Reviewer, Reviewer → Approval / re-tailor edges |
 | `applications`, `application_events`, `followups` | Approval, submission, tracker stage moves, follow-ups | Approval → Application → Inbox → Interview / Outcome / Follow-up edges and the job path after QUALIFIED |
-| `application_communication_events` | Inbox classification, stage decision, user corrections | Inbox correction rate; trace classification events (type only) |
+| `application_communication_events` | Inbox classification, stage decision, user corrections | Trace classification events (type only) |
 | `search_runs` | Apify runs in flight | Discovery "running" count |
-| `llm_request_logs` | Per-call stage, worker, configured / requested / actual model, model group, router tier and cause, fallback, escalation, schema result, latency, tokens, cost, trace id, job/application | AI node metrics, routing tab, recent activity, actual model on packets and steps, trace LLM events, model history per period |
+| `llm_request_logs` | Per-call stage, worker, configured / requested / actual model, model group, fallback, escalation, schema result, latency, tokens, cost, trace id, job/application | AI node metrics, recent activity, actual model on packets and steps, trace LLM events |
 | `external_api_request_logs` | Per-call provider, operation, status, latency, retries, job/application, trace id | External node health (Apify, job boards, WEB `jd_recovery_*`, Gmail), trace external events |
 | `system_logs` | Failures, scheduler runs, milestones, by trace id and entity | Trace log events |
-| `ai_config_versions` + `model_resolution.active_snapshot` / `resolve` | The applied configuration per account and its history | Current assignment (FIXED / TIER, fallback, escalation), model history periods and changes |
-| `ai_config.resolve` + `user_settings.ai_overrides` | Direct-provider mode and its stage models (Models & routing) | Assignment in direct mode (`DIRECT`) |
+| `ai_config_versions` + `model_resolution.active_snapshot` / `resolve` | The applied configuration per account | Current assignment (FIXED / TIER, fallback, escalation) |
+| `ai_config.resolve` + `user_settings.ai_overrides` | Direct-provider mode, its default and stage models (Models & routing) | Assignment on OpenAI, Anthropic and Gemini (`DIRECT`); on OpenRouter, the model of a worker with none of its own |
 | `ai_models.health_status` | The last health check of each model | DEGRADED when a worker's model failed its check |
-| `ai_optimization_reports.recommendations[].affected_stage` | Advisor recommendations | Recommendation badges and the drawer list (advice only) |
 | `monitoring.percentile`, `external_monitoring.health` | Shared aggregate helpers | Reused for every latency percentile and external health block |
 
 No database migration was needed.
@@ -47,13 +46,9 @@ or leaves the metric out rather than guessing.
 4. **Domain filter and resume matching are not timed.** `domain_checked_at` is stored, resume choice has no
    timestamp; neither has a duration.
 5. **Direct-provider mode records no worker, mode or router fields.** In that mode `llm_request_logs.worker_type`,
-   `model_mode`, `configured_model` and routing columns are NULL; orchestration attributes calls by stage (and by
-   prompt name for model history), and routing tabs show "No historical routing metadata".
-6. **Router tiers before LiteLLM routing import.** Requests made before routing metadata was imported carry no
-   `routing_tier`; their tier distribution is reported as unrecorded.
-7. **Telemetry retention.** Raw LLM rows older than `LLM_TELEMETRY_RETENTION_DAYS` are rolled into daily totals
-   without worker or config version, so model-history periods older than that show no requests.
-8. **Application answers.** Answer-drafting calls are recorded under the APPLICATION stage, but whether a person
+   `model_mode`, `configured_model` and routing columns are NULL; orchestration attributes calls by stage.
+6. **Telemetry retention.** Raw LLM rows older than `LLM_TELEMETRY_RETENTION_DAYS` are rolled into daily totals.
+7. **Application answers.** Answer-drafting calls are recorded under the APPLICATION stage, but whether a person
    corrected an answer is not stored, so no answer-correction rate is shown.
 
 ## Adding a stage (e.g. an ATS adapter, a browser worker, interview preparation)
@@ -66,8 +61,7 @@ or leaves the metric out rather than guessing.
 4. If it has a task table, add a `TaskTable` entry so its queue, live packets and throughput appear.
 5. `orchestration_topology.validate()` must stay empty (tests check it). The frontend needs no change.
 
-Designed-but-not-built stages are registered with `implemented=False`: they are listed in the legend as planned and
-never drawn as if they ran.
+Register a stage once it runs; planned stages are not listed.
 
 The LangGraph pilot (`app/agents/pilot.py`, README §9c) is not a stage. It has no job and no production effect, so it
 has no node and no `WorkerKind` (ADR-020 in `docs/architecture/agentic-roadmap.md`). A graph that does production
@@ -78,7 +72,7 @@ work joins the topology the same way as any other stage: its node, its edges, an
 AI Orchestration has two workspaces: **Pipeline** (the graph above) and **Models & routing** (`#orchestration/models`,
 `app/static/ai_models.js`), which moved here from Settings. It shows the route (LiteLLM gateway or direct provider), how
 a request finds its model (worker → fixed model or tier → model → fallback), each worker's assignment as a
-card, the model catalog, tiers, the LiteLLM connection and the version history and audit trail.
+card, the model catalog, tiers, the LiteLLM connection and the version history.
 Every edit goes to the draft; **Preview → Apply** makes it a new version. A node's **Change model** button opens its
 worker's editor there. Old `#settings/ai` links redirect.
 

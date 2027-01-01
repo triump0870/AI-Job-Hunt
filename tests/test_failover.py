@@ -74,15 +74,11 @@ def test_too_few_requests_are_never_judged():
     assert model_health.judge(model_health.summarize(rows(0, 4)), CFG) is None  # 4 < min_samples (5)
 
 
-def test_failure_rate_rate_limits_schema_and_latency_breach_thresholds():
+def test_failure_rate_rate_limits_and_schema_failures_breach_thresholds():
     assert model_health.judge(model_health.summarize(rows(2, 6)), CFG)[0] == "ERROR_RATE"
     assert model_health.judge(model_health.summarize(rows(10, 3, "RATE_LIMIT")), CFG)[0] == "RATE_LIMIT"
     assert model_health.judge(model_health.summarize(rows(2, 6, "SCHEMA_VALIDATION")), CFG)[0] == "SCHEMA"
-    slow = model_health.summarize(rows(10, 0, latency=9000))
-    assert model_health.judge(slow, CFG) is None  # no latency limit by default
-    assert model_health.judge(slow, {**CFG, "max_p95_ms": 5000})[0] == "LATENCY"
-    assert model_health.judge(slow, {**CFG, "degradation_pct": 50}, baseline_p95=2000)[0] == "LATENCY"
-    assert model_health.judge(slow, {**CFG, "degradation_pct": 50}, baseline_p95=8000) is None
+    assert model_health.judge(model_health.summarize(rows(10, 0, latency=90000)), CFG) is None  # slow is not failing
 
 
 def test_configuration_errors_and_failovers_are_counted_correctly():
@@ -197,21 +193,25 @@ def test_a_resting_primary_moves_to_the_next_healthy_model_and_keeps_the_rest_as
     assert "failover" in moved.note
 
 
-def test_priority_prefers_configured_order_and_other_algorithms_prefer_the_better_route(owner):
+def test_a_limited_model_hands_over_in_the_configured_order(owner):
     outcome(owner, status="FAILED", error_type="RATE_LIMIT")
+    assert failover.apply(worker(), owner).model == "fast"
+
+
+def test_settings_an_account_saved_before_are_ignored_and_dropped_on_the_next_save(owner):
+    """Thresholds and the routing algorithm used to be editable: an old value neither applies nor survives a save."""
+    from app.services.user_settings import settings_for
+
     with SessionLocal() as db:
-        db.add_all([ModelRouteState(user_id=owner, worker_type="RANKER", model="fast", score=60.0,
-                                    stats={"p95_ms": 900, "failure_pct": 20}, updated_at=model_health.utcnow()),
-                    ModelRouteState(user_id=owner, worker_type="RANKER", model="deep", score=95.0,
-                                    stats={"p95_ms": 300, "failure_pct": 1}, updated_at=model_health.utcnow())])
+        settings_for(db, owner).preferences = {"failover": {"algorithm": "LATENCY", "max_failure_pct": 5,
+                                                           "rate_limit_rest_minutes": 7}}
         db.commit()
-    model_health.reset_cache()
-    for algorithm, expected in (("PRIORITY", "fast"), ("LATENCY", "deep"), ("LEAST_ERRORS", "deep"),
-                                ("WEIGHTED", "deep")):
-        with SessionLocal() as db:
-            failover_settings.update(db, owner, {"algorithm": algorithm})
-        failover.reset_cache()
-        assert failover.apply(worker(), owner).model == expected, algorithm
+        values = failover_settings.for_user(db, owner)
+        assert values["max_failure_pct"] == 50 and values["rate_limit_rest_minutes"] == 7 and "algorithm" not in values
+        failover_settings.update(db, owner, {"notify": False})
+        db.expire_all()
+        assert settings_for(db, owner).preferences["failover"] == {"rate_limit_rest_minutes": 7, "notify": False}
+        failover_settings.update(db, owner, {"notify": True, "rate_limit_rest_minutes": 0})
 
 
 def test_a_worker_without_secondary_models_is_never_changed(owner):
@@ -231,32 +231,33 @@ def test_failover_fails_open(owner, monkeypatch):
 
 def test_settings_are_validated_and_defaults_are_not_stored(owner):
     with SessionLocal() as db:
-        out = failover_settings.update(db, owner, {"max_failure_pct": 30, "algorithm": "LATENCY"})
-        assert out["values"]["max_failure_pct"] == 30 and out["values"]["algorithm"] == "LATENCY"
-        for bad in ({"max_failure_pct": 0}, {"algorithm": "RANDOM"}, {"nonsense": 1}, {"enabled": "yes"},
-                    {"cooldown_seconds": 3000, "max_cooldown_seconds": 100}):
+        out = failover_settings.update(db, owner, {"usage_limit_rest_minutes": 60, "notify": False})
+        assert out["values"] == {"enabled": True, "notify": False, "rate_limit_rest_minutes": 0,
+                                 "usage_limit_rest_minutes": 60}
+        for bad in ({"usage_limit_rest_minutes": -1}, {"algorithm": "LATENCY"}, {"max_failure_pct": 30},
+                    {"nonsense": 1}, {"enabled": "yes"}):
             with pytest.raises(failover_settings.FailoverSettingError):
                 failover_settings.update(db, owner, bad)
-        failover_settings.update(db, owner, {"max_failure_pct": 50, "algorithm": "PRIORITY"})
+        failover_settings.update(db, owner, {"usage_limit_rest_minutes": 300, "notify": True})
         assert failover_settings.for_user(db, owner) == failover_settings.resolve({})
 
 
 def test_api_settings_routes_events_and_reset(owner):
-    assert client.get("/api/failover/settings").json()["values"]["algorithm"] == "PRIORITY"
-    assert client.put("/api/failover/settings", json={"values": {"max_rate_limits": 2}}).json()["values"][
-        "max_rate_limits"] == 2
-    assert client.put("/api/failover/settings", json={"values": {"max_rate_limits": 0}}).status_code == 400
-    client.put("/api/failover/settings", json={"values": {"max_rate_limits": 3}})
+    name = "usage_limit_rest_minutes"
+    assert client.get("/api/failover/settings").json()["values"][name] == 300
+    assert client.put("/api/failover/settings", json={"values": {name: 20}}).json()["values"][name] == 20
+    assert client.put("/api/failover/settings", json={"values": {name: -1}}).status_code == 400
+    client.put("/api/failover/settings", json={"values": {name: 300}})
     outcome(owner, status="FAILED", error_type="RATE_LIMIT")
     listed = client.get("/api/failover/routes").json()
-    assert listed["resting"] == 1 and listed["routes"][0]["model"] == "mid" and listed["routes"][0]["resting"]
+    assert len(listed["routes"]) == 1 and listed["routes"][0]["model"] == "mid" and listed["routes"][0]["resting"]
     feed = client.get("/api/failover/events?since_id=0").json()
     assert len(feed["events"]) == 1 and feed["latest_id"] == feed["events"][0]["id"] and feed["notify"]
     assert client.get(f"/api/failover/events?since_id={feed['latest_id']}").json()["events"] == []
     client.post("/api/failover/events/ack", json={"up_to_id": feed["latest_id"]})
     assert client.get("/api/failover/events?since_id=0").json()["events"][0]["acknowledged"]
     assert client.post("/api/failover/routes/reset", json={"model": "mid"}).status_code == 200
-    assert client.get("/api/failover/routes").json()["resting"] == 0
+    assert client.get("/api/failover/routes").json()["routes"] == []
     assert client.post("/api/failover/routes/reset", json={"model": "never-seen"}).status_code == 404
 
 
@@ -583,7 +584,7 @@ def rest(uid, model, minutes=60):
 
 
 def escalating(account, **extra):
-    account.worker("RANKER", escalation={"model": "tier-3-review", "conditions": ["LOW_CONFIDENCE", "MANUAL"],
+    account.worker("RANKER", escalation={"model": "tier-3-review", "conditions": ["LOW_CONFIDENCE"],
                                          "confidence_threshold": 0.85, **extra})
     account.apply()
 
@@ -612,14 +613,6 @@ def test_an_escalation_that_hits_a_429_keeps_the_first_answer(gateway, litellm):
     result = run(gateway, ranking_prompt())
     assert result.data["score"] == 60 and result.routing["escalation_skipped"]["cause"] == "RATE_LIMIT"
     assert [b["model"] for b in litellm.chat_bodies] == ["tier-2-reasoning", "tier-3-review"]
-
-
-def test_a_manual_escalation_still_reports_its_failure(gateway, litellm):  # noqa: F811
-    escalating(gateway)
-    litellm.answer("tier-2-reasoning", {"score": 60, "confidence": 0.99})
-    litellm.rate_limited.add("tier-3-review")
-    with pytest.raises(LLMRateLimitError):
-        run(gateway, ranking_prompt(), escalate=True)
 
 
 def test_a_schema_failure_with_nowhere_to_escalate_keeps_its_own_error(gateway, litellm):  # noqa: F811

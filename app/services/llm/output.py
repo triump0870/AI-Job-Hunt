@@ -17,27 +17,25 @@ def unwrap(contract: Any, data: Any) -> Any:
     """An answer wrapped in one outer key ({"fit_analysis": {...}}, often the prompt's marker echoed back) is its
     inner object — only when the whole answer fails the contract and that inner object passes it on its own.
     Nothing is inferred. Anything else is returned unchanged."""
-    from app.prompts.contracts import SIGNAL_FIELDS
-
     if contract is None or not isinstance(data, dict):
         return data
-    keys = [k for k in data if k not in SIGNAL_FIELDS]
+    keys = list(data)
     if len(keys) != 1 or keys[0] in contract.model_fields or not isinstance(data[keys[0]], dict):
         return data
     inner = data[keys[0]]
     try:
-        contract.model_validate({k: v for k, v in inner.items() if k not in SIGNAL_FIELDS})
+        contract.model_validate(inner)
     except ValidationError:
         return data
     return inner
 
 
 def check_contract(contract: Any, data: dict[str, Any]) -> Any:
-    """The answer as the contract's model. Escalation signals are routing hints, not part of any result."""
-    from app.prompts.contracts import SIGNAL_FIELDS, diagnose
+    """The answer as the contract's model."""
+    from app.prompts.contracts import diagnose
 
     try:
-        return contract.model_validate({k: v for k, v in data.items() if k not in SIGNAL_FIELDS})
+        return contract.model_validate(data)
     except ValidationError as exc:
         reason, looks_like = diagnose(contract, data)
         problems = [f"{'.'.join(str(p) for p in error['loc']) or 'result'}: {error['msg']}"

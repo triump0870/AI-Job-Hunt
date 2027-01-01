@@ -22,8 +22,8 @@ The dashboard is a single-page workspace served from `app/static/app.js`; every 
 | Approvals | Queue of packets to decide (new and sent back; rejected jobs only under the Rejected filter). Each row shows its reviewer and fit scores plus location, work mode, posted salary and posting date. Postings of one role (same company and title) collapse into one row, and picking that row picks them all. Shift-click picks a range. Filter by work mode; your preferred locations are listed first. The bulk bar spans the page and hides actions that apply to none of the picked jobs. Detail: the role's facts (location, flagged when outside your preferred locations; work mode; posted salary; seniority; apply route) and a decision bar that stays on screen. Pre-submit checks are split into blockers (red), nudges (amber) and passed checks, each with a fix link; the pay check follows this job's own form questions. Then the reviewer's findings, how you meet each assessed requirement (met / partial / missing), and the packet in tabs: full resume, edits you can accept or revert here, and cover letter. Then this job's own application questions (never other jobs' saved answers; a motivation answer written for another job is flagged), and company research. Notes sit beside the decision buttons, and Send back can pass them to the revision. Rows can be filtered to jobs with a posted salary and sorted by posting date; an old or closed posting gets a banner, and "Why 74?" opens the reviewer's own summary, recommendation and reasons. Edits and the cover letter can be changed in place. Approve waits five seconds with Undo before anything reaches the server. The Approve button names what it will do: Approve & auto-apply when guarded auto-submit applies to this job, otherwise Approve → apply kit. Send back asks what to fix and starts the revision pass with those requests. Reject turns the job down with an optional reason. After each decision the next job that needs one opens. Filters fit on one row (search, status, a Filters popover with every other filter, sort); the queue can collapse to a thin strip so the detail takes the width, and a wide detail splits into two columns (what to judge, then the packet). ⤢ or F opens the job full screen, with Previous / Next and decisions that move on inside it. Shortcuts: J/K, F, A, R, X, S, Space and ? | `GET /api/approvals/{job_id}`, `POST /api/jobs/{id}/revision`, `POST /api/jobs/{id}/reject` |
 | Apply kit | Files to upload, answers to paste, link to the posting, confirm "mark applied" | `GET /api/jobs/{id}/apply-kit` |
 | Tracker | Kanban by post-submission stage (drag or "move to"), optional extra stages, timeline, recruiter, interview scheduling, AI follow-up draft | `GET /api/tracker`, `POST /api/applications/{id}/stage`, `POST /api/applications/{id}/events` |
-| AI Orchestration | The pipeline as an interactive graph: every stage, what kind of work it is (AI, deterministic, external, human gate, browser, async), the model each AI worker is assigned and the one that actually answered, live packets, one job's path and trace, model history per worker. The graph is observational; its **Models & routing** workspace is where models are managed (moved from Settings): the route (LiteLLM or direct), each worker's model, the model catalog, tiers and the auto router, the LiteLLM connection and version history, all through draft → preview → apply → version | `GET /api/orchestration/graph`, `GET /api/orchestration/live`, `GET /api/orchestration/jobs/{id}`, `GET /api/orchestration/jobs/{id}/trace`, `GET /api/orchestration/nodes/{id}`, `GET /api/orchestration/nodes/{id}/history`, `GET /api/orchestration/edges/{from}/{to}` |
-| Monitoring | Nine sections — Overview, LLM usage, Model performance, External APIs, Rate limits, Apify, Application inbox, Logs and AI optimization (JD parsing and JD recovery metrics are in Running workers). Every LLM request and every third-party call: volume, success rate, latency (avg/p50/p95/p99), failures by type, retries, rate limits, tokens, context utilisation and cost, with filters, detail views, trace lookup and the AI Optimization Advisor | `GET /api/monitoring/dashboard`, `GET /api/monitoring/external/dashboard`, `GET /api/monitoring/apify/summary`, `GET /api/monitoring/logs`, `POST /api/monitoring/analyze` |
+| AI Orchestration | **Pipeline**: every stage as an interactive graph, what kind of work it is, the model each AI worker is assigned and the one that answered, live packets, and one job's path and trace. **Models & routing**: the route, each worker's model, the model catalog, tiers, the LiteLLM connection and version history, all through draft → preview → apply → version | `/api/orchestration/*`, `/api/settings/ai/*` |
+| Monitoring | Seven sections — Overview, LLM usage, External APIs, Apify, Application inbox, Logs and AI optimization (JD parsing and JD recovery metrics are in Running workers). Every LLM request and every third-party call: volume, success rate, latency (avg/p50/p95/p99), failures by type, retries, rate limits, tokens, context utilisation and cost, with filters, detail views, trace lookup and the AI Optimization Advisor | `GET /api/monitoring/dashboard`, `GET /api/monitoring/external/dashboard`, `GET /api/monitoring/apify/summary`, `GET /api/monitoring/logs`, `POST /api/monitoring/analyze` |
 | Knowledge bank | Searchable Answer library and Evidence bank, focused editors, verification filters, copy and removal | `/api/knowledge`, `/api/evidence` |
 | Settings & profile | Candidate details and chip fields, resume variants, re-parse resume into (unverified) evidence, provider/model, your own API keys (stored encrypted), approval mode, cadence | `/api/profile`, `/api/settings`, `PUT /api/settings/keys`, `/api/preferences` |
 | Setup quest | Interactive, gamified setup guide: a welcome screen for new accounts, then a quest map of ten setup tasks (profile, preferences, resume, verified facts, AI model, Apify, search setup, first run, first triage, answer bank) plus an optional Gmail bonus. The AI quest recommends Ollama Cloud's `nemotron-3-nano:30b-cloud` behind a local LiteLLM proxy, with commands to copy. Each quest links to where the work is done; quests tick off by themselves from the account's real data, earn XP and levels (Rookie → Offer Magnet) and are celebrated once. A floating tracker shows the next quest; open the guide from the sidebar or with `?` | `GET /api/setup/guide`, `PUT /api/setup/guide` |
@@ -591,7 +591,7 @@ settings). `.env` supplies the bootstrap values and secrets.
 
 For most LLM work, run a LiteLLM proxy on your machine in front of **Ollama Cloud** and give every worker
 **`nemotron-3-nano:30b-cloud`** (NVIDIA Nemotron 3 Nano). The model runs in Ollama Cloud, so no GPU is needed, and
-LiteLLM keeps the model a matter of configuration: change it later in AI Orchestration → Models. The Setup quest's
+LiteLLM keeps the model a matter of configuration: change it later in AI Orchestration → Models & routing. The Setup quest's
 *Connect an AI model* step walks through this.
 
 1. Sign in at [ollama.com](https://ollama.com) and create an API key under
@@ -608,8 +608,8 @@ LiteLLM keeps the model a matter of configuration: change it later in AI Orchest
    The direct Ollama Cloud API names the model without the `-cloud` suffix (`ollama_chat/nemotron-3-nano:30b`
    at `https://ollama.com`); the config publishes it to Job Hunt OS as `nemotron-3-nano:30b-cloud`. To use a local
    Ollama that is signed in (`ollama signin`) instead of an API key, use the commented alternative in the same file.
-3. In Job Hunt OS: **AI Orchestration → Models → LiteLLM connection**, base URL `http://localhost:4000` and the master key →
-   **Test Connection** → **Sync models from LiteLLM** → **Use LiteLLM gateway**, then assign
+3. In Job Hunt OS: **AI Orchestration → Models & routing → Settings**: enter base URL
+   `http://localhost:4000` and the master key, save, press **Test Connection** and switch the route to LiteLLM. Then **Models → Sync from LiteLLM**, and assign
    `nemotron-3-nano:30b-cloud` to the tiers. With `.env` instead:
 
    ```env
@@ -645,14 +645,14 @@ LITELLM_BASE_URL=http://localhost:4000
 LITELLM_API_KEY=sk-...            # copied (encrypted) into the first account only, like the provider keys
 ```
 
-or open **AI Orchestration → Models → LiteLLM connection**, enter the base URL and key, and use **Test Connection**. The test checks
+or open **AI Orchestration → Models & routing → Settings**, enter the base URL and key, and test it. The test checks
 that LiteLLM is reachable, that the key is accepted, that model discovery works, and measures latency. It reports
 **Connected**, **Disconnected**, **Authentication failed** or **LiteLLM unavailable**, and makes no model call.
-**Use LiteLLM gateway** in Settings → Route switches the account's workers to the gateway (and back).
+The route at the top of the same tab switches the account's workers to the gateway (and back).
 
 ### Adding models
 
-Job Hunt OS never hard-codes a model list: **Models → Sync models from LiteLLM** reads LiteLLM's `/v1/models` and
+Job Hunt OS never hard-codes a model list: **Models → Sync from LiteLLM** reads LiteLLM's `/v1/models` and
 `/model/info` (plus Ollama's `/api/tags` for local models) and fills the model registry. For each model it records
 the underlying provider and model, the context window LiteLLM runs it with (`num_ctx`) and the model's maximum,
 capabilities (structured output, tools, reasoning, vision) and health. A value neither LiteLLM nor Ollama reports is
@@ -665,9 +665,8 @@ actually answered, and whether it returned the JSON it was asked for.
 
 ### Worker model selection
 
-**Workers** lists every AI worker: Resume Parser, JD Parser, Ranker, Resume Matcher, Tailor, Reviewer, Application
-Answer, Inbox Classifier, Follow-Up, Company Insights, Interview Insights, AI Optimization, Job Normalization and
-Evidence Extraction. Selecting one opens its settings:
+**Workers** lists every AI worker that sends requests. **Edit** opens one with its model, backups and on/off;
+the rest is folded away under *Generation settings* and *Quality escalation*:
 
 | Setting | What it does |
 |---|---|
@@ -692,8 +691,8 @@ Suggested defaults, seeded once and then yours to edit:
 
 | Worker | Default |
 |---|---|
-| Inbox Classifier, Job Normalization, Follow-Up | Tier FAST |
-| Resume Parser, JD Parser, Ranker, Resume Matcher, Tailor, Application Answer, Evidence Extraction, Company Insights, Interview Insights | Tier PRIMARY_REASONING |
+| Inbox Classifier, Follow-Up | Tier FAST |
+| Resume Parser, JD Parser, Ranker, Tailor, Application Answer, Evidence Extraction, Company Insights, Interview Insights | Tier PRIMARY_REASONING |
 | Reviewer, AI Optimization | Tier DEEP_REVIEW |
 
 For an independent review, give the Reviewer a different model family than the Tailor (for example GPT-OSS for
@@ -702,8 +701,7 @@ tailoring and Qwen for review). Validation points it out when both use the same 
 ### Model modes
 
 - **FIXED** — the worker always uses one model (a LiteLLM model name).
-- **TIER** — the worker uses its tier (FAST, PRIMARY_REASONING, DEEP_REVIEW, or any tier you add on the Models
-  tab). Change the model behind a tier and every worker on it follows.
+- **TIER** — the worker uses its tier (FAST, PRIMARY_REASONING, DEEP_REVIEW). Change the model behind a tier and every worker on it follows.
 
 A router you set up in LiteLLM yourself is one more model here: sync it and assign it like any other. Accounts that
 used the auto router Job Hunt OS deployed were moved to each worker's own tier (migration `0074`), as a new version.
@@ -722,8 +720,7 @@ These are kept separate on purpose:
   share one time limit (timeout × (retries + 1), doubled when there are backups, at most an hour). A refused key or an
   unreachable gateway asks no backup: every model behind it would fail the same way.
 - **Quality escalation** — the answer arrived but is not good enough: confidence below the threshold, structured
-  output failed validation, the model flagged ambiguity or an uncertain fatal requirement, or escalation was asked
-  for explicitly. Job Hunt OS asks the worker's escalation model (a model or a tier) once, and records both
+  output failed validation. Job Hunt OS asks the worker's escalation model (a model or a tier) once, and records both
   requests; the escalated one is marked *escalated* with its reason. An escalated request gets no silent fallback
   to a weaker model.
 
@@ -737,24 +734,37 @@ version, models resting):
 
 | Tab | What you do there |
 |---|---|
-| Workers | Pick each worker's model from its row (a tier or a model). **Edit** opens the worker: model, backups (tried in order when the model is rate limited or failing) and on/off; generation settings and quality escalation are folded away. |
-| Models | The catalog from LiteLLM or OpenRouter (sync, test, enable) and the tiers. |
-| Reliability | Automatic failover: on/off, routing algorithm, browser alerts, model health; thresholds folded away. |
-| Settings | The route (LiteLLM gateway or a direct provider), the LiteLLM connection, the direct provider's models, version history with roll back, and the audit trail. |
+| Workers | Pick each worker's model from its row (a tier or a model). **Edit** opens the worker: model, backups (tried in order when the model is rate limited or failing) and on/off; generation settings and quality escalation are folded away. **Insights** appears when there is a model worth switching to. |
+| Models | One card per model (test, enable; ⋯ for its fallbacks, embedding switch and delete) and the tiers. A search box appears from nine models. |
+| Reliability | Automatic failover: on/off, notifications, how long a limited model rests, and the models out of service. |
+| Settings | The route (LiteLLM gateway or a direct provider), the LiteLLM connection, the direct provider's models, and version history with roll back. |
 
-**Sync from OpenRouter** (Models tab; the main button on the direct OpenRouter route) reads OpenRouter's public model
-list (`/api/v1/models`, cached for `MODEL_MARKET_CACHE_HOURS`, no key needed) and shows the top models for what you
-choose: rank by cheapest, largest context, newest or (with `ARTIFICIAL_ANALYSIS_API_KEY`) benchmark quality; must-haves
-free only, JSON output, tools, reasoning, vision, a minimum context and a maximum price; and how many (10 by default,
-up to 50). Only what OpenRouter states counts: a model that does not say it supports something does not pass that
-filter. You tick the ones to add; they join the catalog as `openrouter/<id>` with OpenRouter's context and
-capabilities, unassigned. A later sync refreshes them, keeps a model you removed removed, and never deletes one that
-OpenRouter stopped listing. `GET /api/settings/ai/openrouter/models`, `POST /api/settings/ai/models/sync-openrouter`.
+**Add from OpenRouter** (Models tab) reads OpenRouter's public model list (`/api/v1/models`, cached for
+`MODEL_MARKET_CACHE_HOURS`, no key needed) and shows up to 25 models you have not added: ranked by cheapest, largest
+context, newest or (with `ARTIFICIAL_ANALYSIS_API_KEY`) benchmark quality, optionally free only or with JSON output.
+Only what OpenRouter states counts: a model that does not say it supports something does not pass that filter. You tick
+the ones to add; they join the catalog as `openrouter/<id>` with OpenRouter's context and capabilities, unassigned.
+Adding more later refreshes the facts of the ones you have; one you deleted stays deleted until you restore it, and one OpenRouter
+stopped listing is never deleted for you.
+`GET /api/settings/ai/openrouter/models`, `POST /api/settings/ai/models/sync-openrouter`.
 
-**On the direct OpenRouter route**, a worker whose model (fixed or through its tier) is one you added from OpenRouter
-calls it, with its OpenRouter backups sent as OpenRouter's own fallbacks (then `OPENROUTER_FALLBACK_MODELS`); the
-free-only guard checks every one of them. A worker with nothing assigned, or assigned a LiteLLM model, uses the
-models in Settings exactly as before. Escalation, failover resting and token pacing stay LiteLLM-route features.
+**One route is active at a time, and each has its own setup.** LiteLLM and OpenRouter keep separate worker
+assignments, tiers, backups and version history (migration `0076`). Switching the route swaps the whole setup, and
+switching back brings the other one back as you left it.
+
+- The screens list only the active route's models: LiteLLM's, or the ones you added from OpenRouter.
+- A model of the other route is refused when you save, wherever it is used: main model, tier, backup or escalation.
+- If one is found while running (an old version, say), the request stops with the reason. No other model answers instead.
+- Within the LiteLLM route, everything the enabled workers use must come from one place: LiteLLM, or one saved connection.
+
+**On the OpenRouter route** a worker calls its own model, with its OpenRouter backups (then `OPENROUTER_FALLBACK_MODELS`)
+sent as OpenRouter's own fallbacks; the free-only guard checks every one. A worker with no model uses the default model
+in Settings. Escalation, generation settings, failover resting and token pacing still apply to the LiteLLM route only,
+so they are not shown here, and neither is the Embedder: without LiteLLM, search is text only.
+
+The first time an account uses the OpenRouter route, its setup is created from the models its workers already ask
+there, so nothing changes model. OpenRouter-only models are taken out of the LiteLLM setup as a new version.
+OpenAI, Anthropic and Gemini have no list of models: their workers use the models in Settings.
 
 ### Saving applies at once
 
@@ -823,7 +833,9 @@ LITELLM_TIER_DEEP=local-deep
 The first time an account's AI configuration is read, it is created from what the account already uses. In gateway
 mode, stage models saved in Settings and `RANK_MODEL`, `TAILOR_MODEL`, `REVIEW_MODEL` and `FOLLOWUP_MODEL` become
 the matching workers' FIXED assignments. `LITELLM_TIER_*` seeds the tiers. The result is version 1 (source MIGRATION), with every imported value listed in its summary. Nothing is
-discarded: the saved stage models and `OPENROUTER_MODEL_*` values keep driving the direct-provider modes, and the
+discarded. On the OpenRouter route the saved stage models, `RANK_MODEL` and the like and `OPENROUTER_MODEL_*` are read
+once, the same way: one that differs from the default model becomes that worker's model, and later changes are made per
+worker. On the other direct providers they stay in charge. The
 environment values remain the fallback (`LITELLM_DEFAULT_MODEL` answers for a worker whose tier is not mapped yet).
 
 ### Configuration caching
@@ -833,27 +845,19 @@ clears it in the process that applied it immediately; other processes see the ne
 
 ### Automatic model failover
 
-Give a worker backups (Workers → Edit → *Backup 1–4*; the first is its fallback model, the rest its
-secondary models) and turn on **Automatic failover** (Reliability). When the worker's primary model is rate limited (a 429) or fails past your
-thresholds, requests move to the best healthy model in its chain, chosen by the routing algorithm you pick:
+Give a worker backups (Workers → Edit) and leave **Automatic failover** on (Reliability). When its model is rate limited (a
+429) or keeps failing, requests move to the next backup in the order you set.
 
-| Algorithm | Picks |
-|---|---|
-| Configured order | the first healthy model in the chain |
-| Fastest | the healthy model with the lowest recent p95 latency |
-| Most reliable | the healthy model with the lowest recent failure rate |
-| Balanced | the best blend of reliability, speed and output quality |
-
-Each model's performance is tracked per model and per (worker, model) from the real request log: failure rate, rate
-limits, invalid structured output and p95 latency, optionally compared with the route's own 7-day history. A route that
-breaches a threshold rests for a cooldown (doubling each time); afterwards it is probed with live traffic and returns
-after the configured number of successes. Thresholds (window, minimum requests, failure %, rate limits, failures in a
-row, latency, cooldowns, recovery) are yours to set; a route with too few requests is never judged. A scheduled job
-(`model_health`, every 2 minutes) judges the windows. Failover is an overlay: it does not create configuration
-versions, and Route health lists every resting model with a *Put back in service* button.
+Each model's performance is tracked per model and per (worker, model) from the real request log. Over the last hour, and
+with at least 5 requests, a model rests when half of them failed, when it was rate limited 3 times, or when 60% of its
+answers were not valid structured output; 4 failures in a row rest it at once. The rest starts at a minute and doubles
+up to 15; after it the model is tried with live traffic and is trusted again after 2 successes. These figures are fixed
+(`failover_settings.TUNING`). You can change how long a model rests after a rate limit and after a usage limit. A
+scheduled job (`model_health`, every 2 minutes) judges the windows. Failover is an overlay: it creates no configuration
+version, and Reliability lists every model out of service with a *Put back in service* button.
 
 **Rate limits are shared across workers and models.**
-- **Whole provider.** A 429 that names its provider (LiteLLM's `OpenrouterException - …`) rests that whole provider for every worker, until the time the provider named, or else for your rest setting. Route health shows it as *openrouter — whole provider*.
+- **Whole provider.** A 429 that names its provider (LiteLLM's `OpenrouterException - …`) rests that whole provider for every worker, until the time the provider named, or else for your rest setting. Reliability shows it as *openrouter — whole provider*.
 - **Which models it covers.** The rest covers every model the configuration says that provider serves. It also covers each gateway alias (such as a LiteLLM complexity router) seen refusing with that provider's 429.
 - **Free quota.** OpenRouter's shared free-model quota (`free-models-per-day`) rests only its free models; paid OpenRouter models stay in use.
 - **Ollama.** Usage caps on Ollama's hosted (cloud) models never rest local Ollama models.
@@ -865,20 +869,17 @@ versions, and Route health lists every resting model with a *Put back in service
 - When every model a worker can use is rate limited, nothing is sent. The task waits for the first reset without using an attempt.
 - *Run now* still sends.
 
-**Quality escalation** goes to the escalation model, or to that model's own fallbacks while it is rate limited, never to a worker backup. If none of them can answer, or the escalated request fails, the first valid answer is kept, and Monitoring → Logs records `escalation_skipped`. A schema failure with nowhere to escalate goes to its correction retry, and a manual escalation reports its failure.
+**Quality escalation** goes to the escalation model, or to that model's own fallbacks while it is rate limited, never to a worker backup. If none of them can answer, or the escalated request fails, the first valid answer is kept, and Monitoring → Logs records `escalation_skipped`. A schema failure with nowhere to escalate goes to its correction retry.
 
-**Deleting a model.** On a model's card, ⋯ → **Delete model** removes it from Job Hunt OS: it leaves every picker and
-the configuration, and **Sync from LiteLLM** does not bring it back (it stays in
-LiteLLM). While anything still uses it (a worker, a tier, another model's
-fallbacks) the delete is refused with the list of places. **Removed models** under the grid restores one.
+**Deleting a model.** On a model's card, ⋯ → **Delete model**: it leaves every picker and the configuration, and a sync does
+not bring it back (its provider keeps it). While anything still uses it (a worker, a tier, another model's fallbacks) the
+delete is refused with the list of places. **Removed models** under the cards restores one.
 
-Models carry failover too: on a model's card (Models → **Fallbacks**) pick up to four models it falls back to, in order,
-and how long it rests after a rate limit or a run of failures (1 minute to 24 hours, or the Reliability setting, which
-doubles each time). Every worker on that model tries its own backups first, then the model's fallbacks; after the rest
-time the model is tried again and returns once it succeeds.
+**A model's own fallbacks.** On its card, ⋯ → **Fallbacks**: pick up to four models it falls back to, in order, and how long it rests after
+a rate limit or a run of failures. Every worker on that model tries its own backups first, then the model's.
 
 Every switch (and recovery) raises a browser notification, with a message in the app when notifications are blocked.
-Turn alerts on from the Failover card; the browser asks for permission only then.
+Turn alerts on in Reliability; the browser asks for permission only then.
 
 ### What is configured in LiteLLM
 
@@ -894,16 +895,15 @@ restart.
 | `PUT /api/settings/ai/connection` | Base URL, API key (write-only) |
 | `POST /api/settings/ai/test-connection` | Reachability, authentication, discovery, latency |
 | `PUT /api/settings/ai/gateway` | Turn LiteLLM gateway mode on or off |
-| `GET /api/settings/ai/models`, `POST /api/settings/ai/models/sync` | The registry; discover from LiteLLM |
+| `POST /api/settings/ai/models/sync` | Discover models from LiteLLM |
 | `PUT /api/settings/ai/models/{model}`, `POST …/{model}/remove`, `POST …/{model}/restore` | Edit, remove or restore a model |
 | `POST /api/settings/ai/models/{model}/test` | Tiny health test |
-| `GET /api/settings/ai/workers`, `PUT /api/settings/ai/workers/{worker_type}` | Worker assignments |
+| `PUT /api/settings/ai/workers/{worker_type}` | Change a worker |
 | `POST /api/settings/ai/workers/{worker_type}/test` | Run the worker's fixture task (draft or active configuration) |
-| `GET /api/settings/ai/tiers`, `PUT/DELETE /api/settings/ai/tiers/{name}` | Tiers |
+| `PUT /api/settings/ai/tiers/{name}` | Change the model behind a tier |
 | `POST /api/settings/ai/preview`, `POST /api/settings/ai/apply` | Preview; apply (with the `revision` and `base_version` it was based on) |
 | `POST /api/settings/ai/discard` | Throw away unapplied edits: the draft becomes the active version again (no new version) |
 | `GET /api/settings/ai/versions`, `GET /api/settings/ai/versions/{id}`, `POST /api/settings/ai/versions/{id}/restore` | History and rollback |
-| `GET /api/settings/ai/audit` | The audit trail |
 
 Draft edits accept `revision` and answer 409 when it is stale. Errors: 404 unknown worker/model/version,
 409 conflict or apply in progress, 422 invalid configuration (the body lists every validation error), 502 LiteLLM
@@ -1365,8 +1365,8 @@ GET  /api/jobs/{id}/rankings              every ranking version and task of a jo
 GET  /api/ranking/tracker                 the ranking tracker: counts, work in progress, the last day's results
 ```
 
-The model is `RANK_MODEL` when set (any provider), otherwise the rank-stage model from Settings or
-`OPENROUTER_MODEL_RANK`, through the provider-independent LLM layer.
+The model is the Ranker's in AI Orchestration → Models & routing, for the route in use. On a provider without its own
+list of models it is the rank-stage model from Settings, or `RANK_MODEL`.
 
 ## 9. Monitoring and the AI Optimization Advisor
 
@@ -1717,17 +1717,12 @@ cannot be rejected — the tracker owns that outcome, and nothing may rewrite th
 
 ## 9a. AI Orchestration
 
-Every AI node shows compact **model health** for the model that actually answered (not the configured one):
-requests, success rate, p95 latency, requests/min, schema pass rate and cost (`$0` for free models, `cost ?` when
-unpriced). Clicking a node opens *Performance*, which adds the full per-model comparison, a breakdown by
-configuration version and a time series for that stage (`GET /api/orchestration/nodes/{id}` → `performance`),
-computed from the same raw rows as Monitoring → Model performance.
-
-**AI Orchestration** (sidebar → SYSTEM) is a workspace of its own, next to Monitoring and separate from it:
+**AI Orchestration** (sidebar → SYSTEM) has two tabs: **Pipeline**, described here, and **Models & routing** (§3a). It sits next to
+Monitoring:
 
 | | Answers | Shows |
 | --- | --- | --- |
-| AI Orchestration | What is running? Where is this job? Which model handles this stage, and which handled it before? How did the job get here, and what happens next? | The pipeline topology, node health, live packets, one job's path and trace, model assignment history |
+| AI Orchestration | What is running? Where is this job? Which model handles this stage? How did the job get here, and what happens next? | The pipeline topology, node health, live packets, one job's path and trace |
 | Monitoring | How did each call go, in detail? | Every LLM and third-party request, costs, latency distributions, logs, the AI Optimization Advisor |
 
 Orchestration is a **projection** of state other parts of the system already own; it adds no table and no source of
@@ -1736,28 +1731,26 @@ truth, never calls a model to draw itself, and never changes anything (every end
 | Data it reads | For |
 | --- | --- |
 | `jobs`, `workflow_transitions`, the task tables (`job_description_fetch_tasks`, `job_description_parse_tasks`, `job_ranking_tasks`, `tailor_tasks`), `resume_variants`, `applications`, `application_events`, `followups`, `application_communication_events` (classification only) | Where a job is, how it moved, queues, edge throughput |
-| `llm_request_logs`, `external_api_request_logs`, `system_logs` | Node metrics, routing, the model that actually answered, traces |
-| `ai_config_versions` + the active configuration (`model_resolution`, or the Settings stage models in direct mode) | The model each worker is assigned, and how that changed over time |
-| `ai_optimization_reports` | Recommendation badges (advice only) |
+| `llm_request_logs`, `external_api_request_logs`, `system_logs` | Node metrics, the model that actually answered, traces |
+| `ai_config_versions` + the active configuration (`model_resolution`, or the Settings stage models in direct mode) | The model each worker is assigned |
 
 ### The graph
 
 Stages come from one backend registry, `app/services/orchestration_topology.py`; the frontend draws whatever it
 returns. Each node says what kind of work it is — ● AI worker, ◆ deterministic, ■ external service,
 ◇ human/policy gate, ▣ browser automation, ↻ async worker, ○ outcome — so a deterministic step (the domain filter,
-resume match, compensation) never looks like a model. Intake runs left to right (Discovery → Domain filter → Resume
+resume match) never looks like a model. Intake runs left to right (Discovery → Domain filter → Resume
 match → JD recovery → JD parser → Ranker → Archived), the packet right to left (Tailor → Reviewer → Approval →
 Application → Application inbox → Follow-up), outcomes below (Interview, Offer / rejected), and supporting workers
-above (Compensation, Resume parser, AI Optimization Advisor). Company and interview insights are reserved prompts:
-listed in the legend, never drawn as if they ran.
+above (Resume parser, AI Optimization Advisor and the background workers).
 
-Three modes: **System** (architecture, health, assignments), **Live job** (one job's path highlighted: completed,
-current, waiting, failed, retrying, skipped, blocked — always as a symbol and a word, never colour alone) and
-**History** (edge widths and labels show how many items took each transition in the range, with a median time only
-where both timestamps are stored on the same row). Pan by dragging, zoom with the wheel or `+`/`−`, `0` fits; nodes
-and edges are keyboard-focusable; clicking either opens a drawer.
+Search for a job, or pick one from **Live packets**, and its path is highlighted: completed, current, waiting, failed,
+retrying, skipped, blocked — always as a symbol and a word, never colour alone. Pan by dragging, zoom with the wheel or
+`+`/`−`, `0` fits; nodes and edges are keyboard-focusable. Clicking a node opens its assignment, its numbers in the
+range and its recent activity; clicking an edge opens how many items took it, the split with its siblings, and a median
+time only where both timestamps are stored on the same row.
 
-**Node status** is deterministic (`HealthPolicy` in `app/services/orchestration.py`, shown in the legend):
+**Node status** is deterministic (`HealthPolicy` in `app/services/orchestration.py`; the drawer gives the reason):
 DISABLED (every AI worker of an AI-first stage is off) → ERROR (the last 3 calls or finished tasks within 24 h all
 failed) → DEGRADED (≥10% failures or schema failures over at least 5 samples in 24 h, no model resolvable, or the
 model failed its health check) → BUSY (running or queued now) → HEALTHY (activity in range) → NO_DATA. One historic
@@ -1766,20 +1759,11 @@ failure never makes a node ERROR.
 ### Configured, requested and actual model
 
 A node shows the **assignment** from the active configuration: in gateway mode the worker's mode (FIXED or
-TIER), what it is configured to (a model or a tier) and what requests go to; in direct-provider mode
-the Settings stage model. What **actually answered** comes only from telemetry (`llm_request_logs.model`, with the
+TIER), what it is configured to (a model or a tier) and what requests go to; the same on the OpenRouter route, from that
+route's own setup; on another direct provider the Settings stage model. What **actually answered** comes only from telemetry (`llm_request_logs.model`, with the
 requested model, LiteLLM's model group, fallback and escalation beside it). A request that recorded no
 model is counted as unknown — it is never filled in from the configuration. A live packet's model is labelled *recorded*
 (telemetry since the stage started) or *assigned, not yet recorded*.
-
-### Model history
-
-The History tab of an AI node walks the account's applied `ai_config_versions` and starts a new period whenever that
-worker's mode, assignment, resolved model, fallback or enabled flag changed (a change to another worker does not).
-For each period it shows the requests made while it was active, success rate, p95 latency and tokens, and a second
-table groups by the model that actually answered. Sample sizes are always shown and fewer than 20 requests are marked;
-the page says these are observations, not proof that one model is better. Raw telemetry is kept
-`LLM_TELEMETRY_RETENTION_DAYS` (90), so older periods show no requests.
 
 ### Live packets and polling
 
@@ -1787,14 +1771,14 @@ A packet is a visualization of a job, not a stored entity: the live list is buil
 parsing, ranking and tailoring tasks; a tailoring task's stage says whether the Tailor or the Reviewer holds it).
 The screen loads the graph once, then polls `GET /api/orchestration/live` (and the selected job) every 4 s while
 something runs, every 30 s when idle, and not at all in a hidden tab, on another screen, or for a finished job. The
-graph's historical aggregates are refreshed at most once a minute and cached server-side for 15 s; node drawers and
-model history load only when opened.
+graph's historical aggregates are refreshed at most once a minute and cached server-side for 15 s; node drawers
+load only when opened.
 
 ### Traces
 
 `GET /api/orchestration/jobs/{id}/trace` merges, in timestamp order, the job's workflow transitions, task lifecycle
 (queued / started / finished), packet milestones (tailored, reviewed, approved, submitted, tracker moves, follow-ups),
-inbox classifications, LLM calls (requested vs actual model, mode, tier, latency, tokens, schema, fallback), external
+inbox classifications, LLM calls (requested vs actual model, latency, tokens, schema, fallback), external
 calls with the job's id, and the log lines that share their trace IDs. Each trace ID links to Monitoring → Logs.
 Monitoring links back: an LLM request or a log line about a job has **View job orchestration**.
 
@@ -1802,22 +1786,21 @@ Monitoring links back: an LLM request or a log line about a job has **View job o
 
 Payloads are metadata only: no prompt or response text (even when capture is on), no resume, cover letter, email
 subject, sender or body, no application answers, no credentials. Error text passes through `redaction.py` and is
-capped. You see your own jobs and telemetry. The admin may tick **All accounts**: node and edge numbers then cover
-every account, but packets, job titles and traces remain the admin's own. The browser never talks to LiteLLM.
+capped. You see your own jobs and telemetry only. The browser never
+talks to LiteLLM.
 
 ### Endpoints
 
 | Endpoint | Returns |
 | --- | --- |
-| `GET /api/orchestration/topology` | Node kinds, nodes, edges (static) |
-| `GET /api/orchestration/graph?range=7d` | Topology, gateway mode, per-node status, assignment, metrics, live counts, edge throughput, the health rules |
-| `GET /api/orchestration/live` · `/summary` | Queue counts per node and active packets (`/summary`: counts only) |
+| `GET /api/orchestration/graph?range=7d` | Topology, gateway mode, per-node status, assignment, metrics, live counts, edge throughput |
+| `GET /api/orchestration/live` | Queue counts per node and active packets |
 | `GET /api/orchestration/jobs?q=` | Job selector: your jobs by id, title or company |
-| `GET /api/orchestration/jobs/{id}` · `/live` · `/trace` | One job's packet and path · the packet only (polling) · its trace |
-| `GET /api/orchestration/nodes/{id}` · `/history` | Node drawer: assignment, performance, routing, recent activity, recommendations · model history |
+| `GET /api/orchestration/jobs/{id}` · `/trace` | One job's packet and path · its trace |
+| `GET /api/orchestration/nodes/{id}` | Node drawer: assignment, performance, recent activity |
 | `GET /api/orchestration/edges/{from}/{to}` | One transition: count, split with its siblings, timing where stored, recent jobs |
 
-All take `range` (`today`, `7d`, `30d`, `90d`) where it applies and `all_accounts=true` for the admin.
+All take `range` (`today`, `7d`, `30d`, `90d`) where it applies.
 
 ## 9b. Running workers
 
@@ -1986,8 +1969,8 @@ recovery, parse, browser or model call is ever made for it.
 | `QUALIFICATION_SHADOW_PAID_DAILY_LIMIT` | `0` | Shadow re-rankings (model calls) per account per day for a job the current path never ranked. 0 never spends a call on shadow runs. |
 
 Runs are `job_qualification_tasks` rows (migration 0047), shown in Running workers → Qualification, with Kill, Retry
-and Run now. Kill stops the run and its thread, and no sweep picks the job up again until someone retries it. The
-AI Orchestration node `qualification` counts them. A job waiting on a step is shown at the worker doing it.
+and Run now. Kill stops the run and its thread, and no sweep picks the job up again until someone retries it. In
+AI Orchestration a job waiting on a step is shown at the worker doing it.
 
 `python scripts/qualification_parity.py --database-url <disposable PostgreSQL>` prints the old-vs-new table: the
 representative cases through both paths, their states, histories and paid calls.
@@ -2026,8 +2009,7 @@ waiting run reads what you did. The source resume is only read; every pass is a 
 | `PREPARATION_MINUTES` / `PREPARATION_SHADOW_DAILY_LIMIT` | `1` / `50` | The `preparation` scheduler job's interval (nudged when a tailoring pass ends), and shadow runs per account per day. |
 
 Runs are `job_preparation_tasks` rows (migration 0049), shown in Running workers → Preparation with Kill, Retry and
-Run now. Kill also stops the tailoring pass the run queued. Waiting for tailoring or for you uses no attempt. The AI
-Orchestration node `preparation` counts them.
+Run now. Kill also stops the tailoring pass the run queued. Waiting for tailoring or for you uses no attempt.
 
 ### The Job Insights graph (Phase 4, off by default)
 
@@ -2322,50 +2304,17 @@ suppressed. Each sync writes one line to Monitoring → Logs (category `EMAIL`).
 | Model analysis keeps failing | The email is kept and retried `APPLICATION_INBOX_ANALYSIS_MAX_ATTEMPTS` times, then saved from the rules for review |
 | The scheduled job says it is off | Set `APPLICATION_INBOX_ENABLED=true`; Sync now works either way |
 
-## 9e. Evaluation, feedback and the application journey
+## 9e. Evaluation and feedback
 
 Phase 7 of the [agentic roadmap](docs/architecture/agentic-roadmap.md). Nothing here adds a telemetry pipeline or a
 graph-state table: it reads the facts each stage already stores.
 
-**One application journey** (`GET /api/orchestration/jobs/{id}/journey`, shown at the top of the job's trace in AI
-Orchestration). Eight stages in order, each from the row that backs it, with its ids and status; a stage with no
-stored fact is `UNKNOWN`, never guessed:
-
-| Stage | Read from |
-| --- | --- |
-| discovery | `jobs` |
-| description | `job_description_fetch_tasks`, `job_description_parse_tasks` |
-| retrieval | `llm_request_logs.retrieval_ms` / `retrieval_mode` (measured by retrieval, recorded with the call) |
-| model | `llm_request_logs`: actual vs configured model, fallback, failover, retries, reported cost |
-| packet | `resume_variants`, `approved_packets` (a 12-character digest prefix) |
-| execution | `application_execution_tasks` |
-| confirmation | `submission_intents` (the verifier's flags) or the reported submission on `applications` |
-| gmail_outcome | `application_email_messages`, `application_communication_events` |
-
-Cost is counted once: an LLM call's cost is on its `llm_request_logs` row only, and an external row adds its own
-(an embedding, an Apify run) only when no LLM row points at it. Unpriced rows leave the total unknown, not $0. An email
-the matcher could not place is `NEEDS_REVIEW` and is never this application's outcome; a person's correction wins
-over the classifier and is labelled `person`. The recruiter's decision (`recruiter_outcome`) sits beside the journey
-and is never attributed to a model, a packet or a stage. Model calls are traced to their job by the LLM gateway, so a
-gateway call made inside a scheduler sweep still carries its job on the external-call row.
-
 **Monitoring** adds, from the same raw rows: p50/p95/p99 per stage and per worker, the failover rate (a request moved
 off a resting model), the share of requests answered by a model other than the configured one (only where both are
-known; requests from when the auto router chose the model are left out), retrieval latency p50/p95, and cost per successful task on each AI node. Unknown
+known; requests from when the auto router chose the model are left out), retrieval latency p50/p95, and cost per successful task. Unknown
 cost stays unknown on every tile and day. `GET /api/monitoring/feedback` returns the account's human correction rate
 (inbox classifications corrected, approvals that overrode the reviewer, parsed postings a person edited) beside its
 recruiter outcomes, kept apart.
-
-**The orchestration graph** draws Submission confirmation (measured on `submission_intents`) and Email review
-(`NEEDS_REVIEW` mail), and draws planned stages (ATS answer memory, Evaluation feedback) dashed and labelled planned,
-with no status or metric.
-
-**The LangGraph view** (AI Orchestration → LangGraph, `GET /api/orchestration/langgraph`) draws every registered graph
-(`app/agents/runtime.GRAPHS`) from its compiled structure: its steps in order, which edges are conditional, which go
-back (a retry, a revision, a resume), the steps that pause (`interrupt`) and those that may stop the run, with each
-step's own docstring as its description. It also shows the runtime every graph shares (scheduler, lease, checkpoint,
-services, workers, interrupt, business state), each graph's mode and the account's runs per status. A run's current
-step lives only in its checkpoint, so runs are counted, never placed on a step.
 
 **Offline evaluation** (`python scripts/agent_eval.py`, `app/services/agent_eval/`): eight suites over hand-labelled,
 versioned datasets (`tests/fixtures/agent_eval/*.json`, plus the RAG and preparation benchmarks), each running the
@@ -2718,15 +2667,14 @@ replace web figures once a model has 20 requests. Without an Artificial Analysis
 rankings favour cheap, available models and say so. Free OpenRouter models are flagged as sharing one daily quota per
 account. Rows from different sources are joined only on exact ids, and each row lists its sources.
 
-The tools never change a worker's model: apply a suggestion in AI Orchestration → Models (draft → preview → apply).
+The tools never change a worker's model: apply a suggestion in AI Orchestration → Models & routing (draft → preview → apply).
 `MODEL_MARKET_ENABLED=false` stops the web fetches; your gateway, local Ollama and telemetry still answer.
 
 **Worker insights** (AI Orchestration → Models & routing → Workers, `app/services/worker_insights.py`,
-`GET /api/settings/ai/insights`). Each worker's row shows the average prompt its requests sent against its model's
-context window, and opens to:
+`GET /api/settings/ai/insights`). A worker's row gets an **Insights** button when there is a model to switch to:
 
 - **Best so far**: up to three models with at least 20 of that worker's own requests in the last 30 days, ordered by
-  the score Reliability uses (failures first, then schema failures and speed). A LiteLLM fallback's answer counts
+  a score that counts (failures first, then schema failures and speed). A LiteLLM fallback's answer counts
   against the model that was asked.
 - **Worth trying**: models the worker has not tried enough to rank. Evidence, strongest first: how the model did in
   the account's other workers; how it did across every account on this server; the model market's catalog ranking,
@@ -2747,10 +2695,10 @@ context window, and opens to:
   The typical request counts prompts the provider did not report at Job Hunt OS's own estimate. An answer a LiteLLM
   fallback gave is a failure of the model that was asked and never proof of its capacity or JSON support.
 
-  The panel says how many models fell at which gate, so an empty list explains itself.
+  The API also reports how many models fell at which gate.
 - **Switch**: one tap sends the model and its backups in one change. The model it used becomes the first backup, the
   other backups keep their order, and nothing appears twice. It goes through the normal validate → apply path, so
-  it is one version you can roll back in Settings → History, and an invalid switch is refused like any other save.
+  it is one version you can roll back in Settings, and an invalid switch is refused like any other save.
 
 No model is asked anything: the ranking is deterministic, and a suggestion never applies itself.
 
@@ -2796,8 +2744,8 @@ never worked around. The packet's approval digest is checked when the run is que
 is filled. The worker's private page shares nothing with JD recovery, keeps nothing after each step, and aborts every
 request that is not a GET, so nothing can be posted from it. Today it reads Greenhouse forms (hosted and embedded).
 
-It appears in **Running workers → Application** (Kill, Retry, Run now, settings) and in AI Orchestration as
-*Application worker*. Try it end to end, locally, with real Chromium:
+It appears in **Running workers → Application** (Kill, Retry, Run now, settings) and in AI Orchestration as the
+**Application worker**. Try it end to end, locally, with real Chromium:
 
 ```bash
 python scripts/application_dry_run.py postgresql+psycopg://localhost/jobhunt_test

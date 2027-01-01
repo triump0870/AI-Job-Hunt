@@ -580,7 +580,7 @@ def test_orchestration_counts_the_same_facts_for_both_paths(sessions, monkeypatc
         views = []
         for user_id in (legacy_user, graph_user):
             db.info["user_id"] = user_id
-            scope = orchestration.Scope(viewer_id=user_id, user_id=user_id, start=now - timedelta(days=1),
+            scope = orchestration.Scope(user_id=user_id, start=now - timedelta(days=1),
                                         end=now + timedelta(minutes=1), range_name="custom")
             built = orchestration._build_graph(db, scope)
             edges = {k: v.get("count") for k, v in built["edges"].items()} if isinstance(built["edges"], dict) \

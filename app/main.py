@@ -39,7 +39,6 @@ from app.application_inbox_api import router as application_inbox_router
 from app.auth import PASSWORD_MIN_LENGTH, CurrentUser, current_user, get_user_db
 from app.auth import router as auth_router
 from app.automation_api import router as automation_router
-from app.outreach_api import router as outreach_router
 from app.db import engine
 from app.db_migrations import run_migrations
 from app.discovery_api import router as discovery_router
@@ -63,6 +62,7 @@ from app.models import (
 )
 from app.monitoring_api import router as monitoring_router
 from app.orchestration_api import router as orchestration_router
+from app.outreach_api import router as outreach_router
 from app.rag_api import router as rag_router
 from app.resume_api import router as resume_router
 from app.scheduler import build_scheduler
@@ -106,11 +106,12 @@ from app.services.ai_config import PROVIDERS as AI_PROVIDERS
 from app.services.ai_config import STAGES as AI_STAGES
 from app.services.ai_config import env_defaults as ai_env_defaults
 from app.services.ai_config import resolve as resolve_ai_config
-from app.services.ai_model_config import catalog_ready
+from app.services.ai_model_config import catalog_ready, route_changed
 from app.services.approval import ApprovalRefused
 from app.services.contacts import recruiters_of, set_primary_recruiter
 from app.services.exports import markdown_to_simple_pdf
 from app.services.knowledge import question_key
+from app.services.model_resolution import route_of
 from app.services.sources import (
     board_teams,
     import_greenhouse,
@@ -423,9 +424,12 @@ def settings_put(payload: SettingsIn, db: Session = Depends(get_user_db)):
                          "processing": limits, "auto_tailor": auto_tailor, "tailoring": tailoring,
                          "rate_limits": {k: v for k, v in rate_limits.public().items() if k != "ladder"}}
     effective = resolve_ai_config(settings, ai)
+    moved = route_of(resolve_ai_config(settings, saved_ai)["llm_provider"]) != route_of(effective["llm_provider"])
     value.llm_provider, value.model = effective["llm_provider"], effective["model"][:300]
     value.application_mode, value.min_review_score = payload.application_mode, payload.min_review_score
     db.commit()
+    if moved:
+        route_changed(db, value.user_id)
     return settings_get(db)
 
 
@@ -985,7 +989,6 @@ async def resume_upload(file: UploadFile = File(...), version_of: int | None = F
     try:
         if resume_parsing.extraction_v2(db, require_user_id(db)):
             from app.services.resume_extraction import pipeline
-
             from app.services.resume_extraction import store as extraction_store
 
             extraction = pipeline.extract(file.content_type, data,

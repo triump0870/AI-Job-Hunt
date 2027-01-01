@@ -10,10 +10,11 @@ import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import AIConnection, AIModel, ModelRouteState, ProviderCooldown
+from app.models import AIConfigAuditEntry, AIConnection, AIModel, ModelRouteState, ProviderCooldown
 from app.services import failover, model_health, model_resolution
 from app.services.ai_connections import ready_connections
-from app.services.llm import LLMConfigError, LLMRateLimitError
+from app.services.ai_workers import WORKERS
+from app.services.llm import LLMConfigError, LLMError, LLMRateLimitError
 from app.services.llm.providers import connections as served
 from app.services.user_settings import ai_ready
 from app.settings import get_settings
@@ -67,7 +68,11 @@ def provider(monkeypatch):
 
 @pytest.fixture
 def gateway(account):  # noqa: F811
+    """Only the Ranker on: a setup is served from one place, and these tests move the Ranker's models."""
     account.call("POST", "/models/sync")
+    for worker in WORKERS:
+        if worker != "RANKER":
+            account.worker(worker, enabled=False)
     account.apply()
     account.gateway(True)
     return account
@@ -90,7 +95,9 @@ def test_moving_a_model_changes_only_who_answers(gateway, litellm, provider):  #
     run(gateway, ranking_prompt())
     before = model_resolution.get(gateway.user_id, "RANKER")
 
-    serve(gateway, "tier-2-reasoning", connect(gateway), "vendor/reasoner")
+    connection = connect(gateway)
+    serve(gateway, "tier-2-reasoning", connection, "vendor/reasoner")
+    serve(gateway, "tier-3-review", connection, "vendor/reviewer")
     run(gateway, ranking_prompt())
     assert not provider.bodies, "a move is not live until it is applied"
     gateway.apply()
@@ -140,20 +147,40 @@ def test_a_litellm_sync_leaves_a_moved_model_alone(gateway, provider):
 
 # ───────────── backups across providers ─────────────
 
-@pytest.mark.parametrize("failure", ["unreachable", 401, 429, 503, 402])
-def test_a_backup_elsewhere_answers_when_a_provider_cannot(gateway, litellm, provider, failure):  # noqa: F811
+def test_a_setup_never_mixes_litellm_and_a_connection(gateway, litellm, provider):  # noqa: F811
+    """Not as a backup, not as an escalation, and not one worker here and another there."""
     serve(gateway, "tier-2-reasoning", connect(gateway), "vendor/reasoner")
+    for changes in ({"fallback_model": "tier-3-review"}, {"fallback_model": None, "secondary_models": ["tier-3-review"]},
+                    {"secondary_models": None, "escalation": {"model": "tier-3-review",
+                                                              "conditions": ["SCHEMA_FAILURE"]}}):
+        gateway.worker("RANKER", **changes)
+        refused = gateway.apply(422)["detail"]["validation"]["errors"]
+        assert any("Serve every model from one place" in e["message"] for e in refused), changes
+    gateway.worker("RANKER", escalation=None)
+    gateway.worker("REVIEWER", enabled=True)
+    assert any("Serve every model from one place" in e["message"]
+               for e in gateway.apply(422)["detail"]["validation"]["errors"])
+
+
+def test_a_mixed_setup_that_got_through_sends_nothing(gateway, litellm, provider):  # noqa: F811
+    from app.models import AIConfigVersion
+
+    connection = connect(gateway)
+    serve(gateway, "tier-2-reasoning", connection, "vendor/reasoner")
+    serve(gateway, "tier-3-review", connection, "vendor/reviewer")
     gateway.worker("RANKER", fallback_model="tier-3-review")
     gateway.apply()
-    if failure == "unreachable":
-        provider.down.add("openrouter.ai")
-    else:
-        provider.status["openrouter.ai"] = failure
-    assert run(gateway, ranking_prompt()).provider == "litellm"
-    failed, answered = logs(gateway)
-    assert (failed.status, failed.requested_model) == ("FAILED", "tier-2-reasoning")
-    assert (answered.requested_model, answered.routing_cause, answered.connection_id) == (
-        "tier-3-review", "FALLBACK", None)
+    with SessionLocal() as db:
+        row = db.scalar(select(AIConfigVersion).where(AIConfigVersion.user_id == gateway.user_id)
+                        .order_by(AIConfigVersion.version_number.desc()).limit(1))
+        stored = json.loads(json.dumps(row.configuration_snapshot))
+        stored["models"]["tier-3-review"].update(connection_id=None, upstream_model=None)
+        row.configuration_snapshot = stored
+        db.commit()
+    model_resolution.invalidate()
+    with pytest.raises(LLMConfigError, match="mixes models"):
+        run(gateway, ranking_prompt())
+    assert not provider.bodies and not litellm.chat_bodies
 
 
 def test_every_model_behind_a_refused_key_is_skipped(gateway, provider):
@@ -295,18 +322,25 @@ def test_a_second_litellm_can_serve_a_model(gateway, litellm, provider):  # noqa
 
 
 def test_an_upstream_failure_inside_a_200_is_a_failure(gateway, provider):
-    serve(gateway, "tier-2-reasoning", connect(gateway), "vendor/reasoner")
+    connection = connect(gateway)
+    serve(gateway, "tier-2-reasoning", connection, "vendor/reasoner")
+    serve(gateway, "tier-3-review", connection, "vendor/reviewer")
     gateway.worker("RANKER", fallback_model="tier-3-review")
     gateway.apply()
     provider.body = {"error": {"code": 502, "message": "upstream is down"}}
-    assert run(gateway, ranking_prompt()).provider == "litellm"
+    with pytest.raises(LLMError, match="upstream is down"):
+        run(gateway, ranking_prompt())
+    assert [b["model"] for b in provider.bodies] == ["vendor/reasoner", "vendor/reviewer"]
 
 
 # ───────────── keys ─────────────
 
 def test_a_key_is_stored_encrypted_and_never_returned(gateway, provider):
     connection = connect(gateway)
-    assert KEY not in json.dumps([connection, gateway.get("/connections"), gateway.get(""), gateway.get("/audit")])
+    assert KEY not in json.dumps([connection, gateway.get("/connections"), gateway.get("")])
+    with SessionLocal() as db:
+        audit = db.scalars(select(AIConfigAuditEntry).where(AIConfigAuditEntry.user_id == gateway.user_id)).all()
+        assert audit and KEY not in json.dumps([[row.changes, row.sync_result, row.error] for row in audit])
     assert connection["api_key_hint"] == "…1234"
     with SessionLocal() as db:
         assert KEY not in db.get(AIConnection, connection["id"]).api_key_enc

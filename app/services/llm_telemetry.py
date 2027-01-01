@@ -153,10 +153,9 @@ class LLMCall:
     context_stats: dict[str, Any] | None = None
     # LiteLLM gateway mode (app.services.model_resolution). The worker is normally read from the prompt's name;
     # `worker_type` names it explicitly (configuration tests), `resolved` runs an unapplied configuration (worker
-    # tests), and `escalate` asks for the worker's escalation model when its policy allows MANUAL escalation.
+    # tests).
     worker_type: str | None = None
     resolved: Any = None
-    escalate: bool = False
     # Direct OpenRouter route chosen by the caller (a model or worker test: model_resolution.DirectRoute); real
     # requests leave it None and the route comes from the active configuration.
     direct: Any = None

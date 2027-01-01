@@ -414,15 +414,9 @@ class PickCriteria:
     """How to pick OpenRouter models before adding them: one ranking, some must-haves, and how many."""
 
     rank: str = "cheapest"
-    limit: int = 10
+    limit: int = 25
     free: bool = False
     structured: bool = False
-    tools: bool = False
-    reasoning: bool = False
-    vision: bool = False
-    min_context: int | None = None
-    max_price: float | None = None  # $ per million tokens, input and output averaged
-    hide_in_catalog: bool = False
 
 
 def average_price(row: MarketModel) -> float | None:
@@ -432,20 +426,8 @@ def average_price(row: MarketModel) -> float | None:
 
 
 def _pick_matches(row: MarketModel, c: PickCriteria) -> bool:
-    """Only what OpenRouter states counts: an unknown capability or price never passes a must-have."""
-    if c.free and row.free is not True:
-        return False
-    if any(want and getattr(row, name) is not True for want, name in (
-            (c.structured, "structured_output"), (c.tools, "tools"), (c.reasoning, "reasoning"),
-            (c.vision, "vision"))):
-        return False
-    if c.min_context and (row.context_window or 0) < c.min_context:
-        return False
-    if c.max_price is not None:
-        price = average_price(row)
-        if price is None or price > c.max_price:
-            return False
-    return True
+    """Only what OpenRouter states counts: an unknown price or capability never passes a must-have."""
+    return (not c.free or row.free is True) and (not c.structured or row.structured_output is True)
 
 
 def _pick_order(row: MarketModel, rank: str) -> tuple[Any, ...]:
@@ -462,12 +444,12 @@ def _pick_order(row: MarketModel, rank: str) -> tuple[Any, ...]:
 
 def pick_top(rows: list[MarketModel], c: PickCriteria, in_catalog: set[str], *,
              max_pick: int = 50) -> tuple[list[dict[str, Any]], int]:
-    """The best `c.limit` rows for the criteria (list prices reported for choosing, never a recorded cost), each with
-    whether the account already has it; and how many matched in all."""
-    matching = [row for row in rows if _pick_matches(row, c) and not (c.hide_in_catalog and row.model_id in in_catalog)]
+    """The best `c.limit` rows for the criteria (list prices reported for choosing, never a recorded cost); and how
+    many matched in all. Models the account already has are left out."""
+    matching = [row for row in rows if _pick_matches(row, c) and row.model_id not in in_catalog]
     matching.sort(key=lambda row: _pick_order(row, c.rank))
     limit = max(1, min(max_pick, int(c.limit or 10)))
-    return ([{**row.public(), "average_per_million": average_price(row), "in_catalog": row.model_id in in_catalog}
+    return ([{**row.public(), "average_per_million": average_price(row)}
              for row in matching[:limit]], len(matching))
 
 
